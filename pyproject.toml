@@ -1,0 +1,40 @@
+[project]
+name = "model-genealogy-artifacts"
+version = "0.1.0"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "accelerate==1.16.0",
+  "datasets>=4.7,<5",
+  "huggingface-hub>=1.0,<2",
+  "numpy>=1.26,<3",
+  "pyarrow>=21,<25",
+  "pyyaml>=6,<7",
+  "requests>=2.32,<3",
+  "safetensors>=0.6,<1",
+  "torch==2.14.1",
+  "transformers @ https://github.com/swiss-ai/transformers/archive/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884.tar.gz",
+  "trl==1.14.0",
+]
+
+[project.optional-dependencies]
+zero3 = ["deepspeed==0.20.0"]
+
+[project.scripts]
+synth = "genealogy_artifacts.synth:main"
+distill = "genealogy_artifacts.distill:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.14,<0.15"]
+
+[tool.setuptools.packages.find]
+include = ["genealogy_artifacts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

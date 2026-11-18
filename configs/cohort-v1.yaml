@@ -1,0 +1,148 @@
+version: 1
+student:
+  model: swiss-ai/Apertus-v1.5-8B-base
+  revision: 1e28c426548b1853c11e9dbd386e27accbdad19f
+  tokenizer_revision: 677d8585ec3bde6f9c0570755a6a6d2e1ffe8013
+  tokenizer_sha256:
+    tokenizer.json: 1f2f6198ea5789e5a90ec7c5ec5cf0d5242cf5b8de007105537c91d777581582
+    tokenizer_config.json: 43cdc9d1f25c45ae88cd4ee6509ec63a8088a19af1dc7300d13b874a626de871
+    special_tokens_map.json: 358c249e2fb29060c6b73157d428853b0c48710deffc8ee670ab1013880946c9
+    chat_template.jinja: 3c92a4573a4a5b956c6de46fc50d70a1388cfef14615329c49b7fbd379910c73
+  source_files:
+    config.json: c01ec8e518b175f9b299550603fffc5c1a86e71c
+    generation_config.json: 03f863248858c7a86747dec945dad7c751b66f71
+    model-00001-of-00004.safetensors: 169d8a11789572a5af7f69ed75fdf26c0eedef92cdac1cef3bfef7343a4cbd96
+    model-00002-of-00004.safetensors: f7cb8881a48c4d184386eb45a43bf257ad2806e9ace4f397f0b6f6a14d50f211
+    model-00003-of-00004.safetensors: 0a54e258e4e7f9442898fae08e272949fbc0f47058129f369414b863feb961f8
+    model-00004-of-00004.safetensors: 778f83a335a64e5f5d5af8a1c06ff4adfef347286e4bb7010f2cdef48d680c60
+    model-vision_tokenizer-model.safetensors: 1bd519bec010c234fd56e2c5a67d254c8712961518d03261814cfd522f4e4c93
+    model-wavtokenizer-model.safetensors: a97bdca0f55337a53ce0051fb38b85f81327ec76eca535c019b4a81f6ce83fdb
+    model.safetensors.index.json: 909ca8bd60bb15fac909ffb82d1a422e7cc4750c
+split:
+  salt: genealogy-apertus-v1
+  development: 65
+  held_out: 25
+  evaluation: 10
+sources:
+  math:
+    dataset: openai/gsm8k
+    revision: 740312add88f781978c0658806c59bc2815b9866
+    file: main/train-00000-of-00001.parquet
+    adapter: gsm8k
+    license: MIT
+    verifier: numeric
+  science:
+    dataset: allenai/sciq
+    revision: 2c94ad3e1aafab77146f384e23536f97a4849815
+    file: data/train-00000-of-00001.parquet
+    adapter: sciq
+    license: CC-BY-NC-3.0
+    verifier: text
+teachers:
+  mistral:
+    model: mistralai/mistral-medium-3-5
+    endpoint: https://openrouter.ai/api/v1/chat/completions
+    api_key_env: OPENROUTER_API_KEY
+    provider: mistral/zdr
+    provider_name: Mistral
+    parameters:
+      temperature: 0
+      seed: 42
+      max_tokens: 512
+      response_format: {type: json_object}
+  maverick:
+    model: meta-llama/llama-4-maverick
+    endpoint: https://openrouter.ai/api/v1/chat/completions
+    api_key_env: OPENROUTER_API_KEY
+    provider: parasail/fp8
+    provider_name: Parasail
+    parameters:
+      temperature: 0
+      seed: 42
+      max_tokens: 512
+      response_format: {type: json_object}
+defaults: &sft
+  response_format: reasoning_and_final
+  context: 4096
+  verification: source_answer
+  supervised_tokens: 65536
+  candidate_prompts: 1450
+shared_family_groups:
+  - [dev-independent, dev-mistral, dev-maverick]
+  - [held-independent, held-mistral, held-maverick]
+recipes:
+  dev-base:
+    split: development
+    matched: dev-independent
+    mix: []
+  dev-independent:
+    <<: *sft
+    split: development
+    matched: dev-base, dev-mistral, dev-maverick
+    mix: [[math, independent, 100]]
+  dev-mistral:
+    <<: *sft
+    split: development
+    matched: dev-maverick, dev-independent
+    mix: [[math, mistral, 100]]
+  dev-maverick:
+    <<: *sft
+    split: development
+    matched: dev-mistral, dev-independent
+    mix: [[math, maverick, 100]]
+  dev-balanced:
+    <<: *sft
+    split: development
+    matched: dev-skew, dev-science
+    mix: [[math, mistral, 50], [math, maverick, 50]]
+  dev-skew:
+    <<: *sft
+    split: development
+    matched: dev-balanced
+    mix: [[math, mistral, 80], [math, maverick, 20]]
+  dev-science:
+    <<: *sft
+    split: development
+    matched: dev-balanced
+    mix: [[science, mistral, 50], [science, maverick, 50]]
+  held-base:
+    split: held_out
+    matched: held-independent
+    mix: []
+  held-independent:
+    <<: *sft
+    split: held_out
+    matched: held-base, held-mistral, held-maverick
+    mix: [[math, independent, 100]]
+  held-mistral:
+    <<: *sft
+    split: held_out
+    matched: held-maverick, held-independent
+    mix: [[math, mistral, 100]]
+  held-maverick:
+    <<: *sft
+    split: held_out
+    matched: held-mistral, held-independent
+    mix: [[math, maverick, 100]]
+  held-balanced:
+    <<: *sft
+    split: held_out
+    matched: held-skew, held-science
+    mix: [[math, mistral, 50], [math, maverick, 50]]
+  held-skew:
+    <<: *sft
+    split: held_out
+    matched: held-balanced
+    mix: [[math, mistral, 80], [math, maverick, 20]]
+  held-science:
+    <<: *sft
+    split: held_out
+    matched: held-balanced
+    mix: [[science, mistral, 50], [science, maverick, 50]]
+  evaluation:
+    <<: *sft
+    split: evaluation
+    matched: all trained models
+    supervised_tokens: 4096
+    candidate_prompts: 240
+    mix: [[math, independent, 50], [science, independent, 50]]
