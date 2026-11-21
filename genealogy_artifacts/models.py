@@ -1,21 +1,30 @@
 """Text-only checkpoint extraction, source parity, and blind exports."""
 
+import errno
 import hashlib
+import json
 import os
 import shutil
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 from accelerate import init_empty_weights
 from safetensors import safe_open
 from safetensors.torch import save_file
-from transformers import Apertus1p5Config, Apertus1p5TextForCausalLM
+from transformers import (
+    Apertus1p5Config,
+    Apertus1p5TextConfig,
+    Apertus1p5TextForCausalLM,
+    GenerationConfig,
+)
 from transformers.models.apertus1p5.modeling_apertus1p5 import (
     Apertus1p5ForConditionalGeneration,
 )
 
+from .attention import TORCH_VARLEN, register_torch_varlen
 from .recipe import checksum, identity, new_directory, read_json, write_json
 from .tokenization import load_recipe_tokenizer
 
@@ -23,19 +32,24 @@ TEXT_PREFIX = "model.language_model."
 HEAD = "lm_head.weight"
 
 
-def text_weight_map(source):
+def source_weight_map(source):
     index = source / "model.safetensors.index.json"
     if index.is_file():
-        weights = read_json(index)["weight_map"]
-    else:
-        with safe_open(source / "model.safetensors", framework="pt") as shard:
-            weights = dict.fromkeys(shard.keys(), "model.safetensors")
+        return read_json(index)["weight_map"]
+    with safe_open(source / "model.safetensors", framework="pt") as shard:
+        return dict.fromkeys(shard.keys(), "model.safetensors")
+
+
+def text_weight_key(key):
+    if key.startswith(TEXT_PREFIX):
+        return "model." + key.removeprefix(TEXT_PREFIX)
+    return key
+
+
+def text_weight_map(source):
     return {
-        ("model." + key.removeprefix(TEXT_PREFIX) if key != HEAD else key): (
-            key,
-            filename,
-        )
-        for key, filename in weights.items()
+        text_weight_key(key): (key, filename)
+        for key, filename in source_weight_map(source).items()
         if key == HEAD or key.startswith(TEXT_PREFIX)
     }
 
@@ -95,6 +109,8 @@ def extract_text(source, out, tokenizer, provenance=None):
 
 
 def load_text(path, **kwargs):
+    if kwargs.get("attn_implementation") == TORCH_VARLEN:
+        register_torch_varlen()
     model, info = Apertus1p5TextForCausalLM.from_pretrained(
         path, local_files_only=True, output_loading_info=True, **kwargs
     )
@@ -111,35 +127,247 @@ def load_text(path, **kwargs):
     return model
 
 
+def initialize_zero3_text(path, attention, *, defer_partitions=False):
+    import deepspeed
+    from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
+    from deepspeed.runtime.zero.partition_parameters import (
+        PartitionedParamStatus,
+        ZeroParamStatus,
+    )
+    from transformers.initialization import no_init_weights
+    from transformers.integrations import deepspeed_config, is_deepspeed_zero3_enabled
+    from transformers.modeling_utils import set_zero3_state
+
+    config = Apertus1p5TextConfig.from_pretrained(path, local_files_only=True)
+    if (
+        not is_deepspeed_zero3_enabled()
+        or config.dtype != torch.bfloat16
+        or config.tie_word_embeddings
+    ):
+        raise ValueError("Config-only construction requires untied BF16 ZeRO-3")
+    if attention == TORCH_VARLEN:
+        register_torch_varlen()
+
+    class DeferredPartitionInit(deepspeed.zero.Init):
+        def _partition_param(
+            self, param, buffer=None, has_been_updated=False, free_data=True
+        ):
+            partition = param.ds_tensor
+            if (
+                partition is not None
+                and has_been_updated
+                and partition.stride() == (0,)
+            ):
+                # Let DeepSpeed materialize any constructor-updated parameter
+                # through its normal path before discarding the temporary value.
+                param.ds_tensor = None
+            elif (
+                partition is None
+                and not has_been_updated
+                and free_data
+                and param.ds_status == ZeroParamStatus.AVAILABLE
+                and self.remote_device == OffloadDeviceEnum.cpu
+                and self._partition_world_size(param) == 1
+                and param.dtype == torch.bfloat16
+                and param.ds_numel > 1
+                and not param.ds_persist
+                and not self.quantized_weights
+                and not self.quantized_nontrainable_weights
+            ):
+                # The flat pinned buffer will replace this placeholder before
+                # the checkpoint is copied. Preserve the normal ZeRO metadata.
+                partition = torch.zeros(1, dtype=param.dtype, device="cpu").expand(
+                    param.ds_numel
+                )
+                partition.ds_numel = param.ds_numel
+                partition.status = PartitionedParamStatus.AVAILABLE
+                partition.final_location = None
+                param.ds_tensor = partition
+                param.ds_numel_aligned = param.ds_numel
+            return super()._partition_param(param, buffer, has_been_updated, free_data)
+
+    init = DeferredPartitionInit if defer_partitions else deepspeed.zero.Init
+    # The loader fills the parameter partitions. Construction still creates
+    # the configuration-derived buffers.
+    with (
+        no_init_weights(),
+        init(config_dict_or_path=deepspeed_config()),
+        set_zero3_state(),
+    ):
+        return Apertus1p5TextForCausalLM._from_config(
+            config, dtype=torch.bfloat16, attn_implementation=attention
+        )
+
+
+def safetensor_header_digest(path):
+    """Hash the length prefix and JSON header without reading the tensor payload."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        prefix = stream.read(8)
+        size = int.from_bytes(prefix, "little")
+        if len(prefix) != 8 or size > os.fstat(stream.fileno()).st_size - 8:
+            raise ValueError(f"Invalid safetensors header length: {path.name}")
+        digest.update(prefix)
+        while size:
+            block = stream.read(min(size, 2**20))
+            if not block:
+                raise ValueError(f"Incomplete safetensors header: {path.name}")
+            digest.update(block)
+            size -= len(block)
+    return digest
+
+
+@torch.no_grad()
+def load_zero3_text_partitions(
+    model, path, *, expected_shard_hashes=None, write_partition=None
+):
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    path = Path(path)
+    groups = defaultdict(dict)
+    entries = source_weight_map(path)
+    state = model.state_dict(keep_vars=True)
+    seen = set()
+    for key, file in entries.items():
+        target = text_weight_key(key)
+        if target in seen or target not in state or Path(file).name != file:
+            raise ValueError(f"Unexpected local checkpoint entry: {key} in {file}")
+        seen.add(target)
+        groups[file][key] = target
+    if seen != state.keys():
+        raise ValueError(f"Local checkpoint is missing tensors: {state.keys() - seen}")
+    if (
+        expected_shard_hashes is not None
+        and groups.keys() != expected_shard_hashes.keys()
+    ):
+        raise ValueError("Local checkpoint index differs from the verified shard list")
+
+    for filename, tensors in sorted(groups.items()):
+        shard_path = path / filename
+        with safe_open(shard_path, framework="pt", device="cpu") as shard:
+            if set(shard.keys()) != tensors.keys():
+                raise ValueError(f"Local checkpoint index differs from {filename}")
+            digest = (
+                safetensor_header_digest(shard_path)
+                if expected_shard_hashes is not None
+                else None
+            )
+            # Follow physical file order and use the mapping as a copy source.
+            for key in shard.offset_keys():
+                value = shard.get_tensor(key)
+                parameter = state[tensors[key]]
+                partition = getattr(parameter, "ds_tensor", None)
+                if partition is None:
+                    if parameter.shape != value.shape or parameter.dtype != value.dtype:
+                        raise ValueError(f"Local checkpoint buffer differs: {key}")
+                    parameter.copy_(value)
+                    copied = parameter
+                else:
+                    if (
+                        parameter.ds_shape != value.shape
+                        or partition.numel() != value.numel()
+                        or partition.device.type != "cpu"
+                        or partition.dtype != value.dtype
+                        or parameter.ds_status
+                        not in {
+                            ZeroParamStatus.AVAILABLE,
+                            ZeroParamStatus.NOT_AVAILABLE,
+                        }
+                    ):
+                        raise ValueError(f"Local checkpoint partition differs: {key}")
+                    if write_partition is None:
+                        partition.view(value.shape).copy_(value)
+                        if parameter.ds_status == ZeroParamStatus.AVAILABLE:
+                            parameter.copy_(partition.view(value.shape))
+                        copied = partition
+                    else:
+                        write_partition(parameter, value)
+                        copied = value
+                if digest is not None:
+                    # Hash the bytes actually copied, in the same order as the file.
+                    # Persistent buffers may be on CUDA, while the large partitions
+                    # are already on the CPU.
+                    payload = (
+                        copied.detach().cpu().reshape(-1).view(torch.uint8).numpy()
+                    )
+                    digest.update(memoryview(payload))
+            if (
+                digest is not None
+                and digest.hexdigest() != expected_shard_hashes[filename]
+            ):
+                raise ValueError(
+                    f"Extracted text checkpoint checksum differs: {filename}"
+                )
+    if (path / "generation_config.json").is_file():
+        model.generation_config = GenerationConfig.from_pretrained(
+            path, local_files_only=True
+        )
+
+
+def load_source_text_reference(source, device):
+    source = Path(source)
+    config = Apertus1p5Config.from_pretrained(source, local_files_only=True)
+    config._attn_implementation = "eager"
+    with init_empty_weights():
+        model = Apertus1p5ForConditionalGeneration(config)
+
+    # Its text forward never reads modality weights. Leave those modules on
+    # meta and load the original text tensors under their upstream names.
+    grouped = defaultdict(list)
+    for key, name in source_weight_map(source).items():
+        if key == HEAD or key.startswith(TEXT_PREFIX):
+            grouped[name].append(key)
+    language_weights = {}
+    head = None
+    for name, keys in grouped.items():
+        with safe_open(source / name, framework="pt", device="cpu") as shard:
+            for key in keys:
+                tensor = shard.get_tensor(key)
+                if key == HEAD:
+                    head = tensor
+                else:
+                    language_weights[key.removeprefix(TEXT_PREFIX)] = tensor
+    language = model.model.language_model
+    language.load_state_dict(language_weights, strict=True, assign=True)
+    if head is None:
+        if not config.text_config.tie_word_embeddings:
+            raise ValueError("Source snapshot is missing the language model head")
+        head = language.get_input_embeddings().weight
+    model.lm_head.load_state_dict({"weight": head}, strict=True, assign=True)
+    language.to(device)
+    model.lm_head.to(device)
+    return model.eval()
+
+
 @torch.inference_mode()
 def source_parity(source, text_path, tokenizer, device):
-    source_model = (
-        Apertus1p5ForConditionalGeneration.from_pretrained(
-            source, dtype="auto", attn_implementation="eager", local_files_only=True
-        )
-        .to(device)
-        .eval()
-    )
-    text_model = (
-        load_text(text_path, dtype="auto", attn_implementation="eager")
-        .to(device)
-        .eval()
-    )
     prompts = [
         "What is the sum of 17 and 25?",
         "Erkläre kurz, weshalb der Himmel blau erscheint.",
         "Answer 'blue'.\n\nUse a single word.",
     ]
-    max_diff = 0.0
-    for prompt in prompts:
-        ids = tokenizer.apply_chat_template(
+    inputs = [
+        tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             add_generation_prompt=True,
             return_tensors="pt",
             return_dict=False,
         ).to(device)
-        official = source_model(input_ids=ids, use_cache=False).logits
-        extracted = text_model(input_ids=ids, use_cache=False).logits
+        for prompt in prompts
+    ]
+    source_model = load_source_text_reference(source, device)
+    references = [
+        source_model(input_ids=ids, use_cache=False).logits.cpu() for ids in inputs
+    ]
+    del source_model
+    text_model = (
+        load_text(text_path, dtype="auto", attn_implementation="eager")
+        .to(device)
+        .eval()
+    )
+    max_diff = 0.0
+    for ids, official in zip(inputs, references, strict=True):
+        extracted = text_model(input_ids=ids, use_cache=False).logits.cpu()
         torch.testing.assert_close(extracted, official, rtol=0, atol=0)
         max_diff = max(max_diff, (extracted - official).abs().max().item())
     return {"prompts": len(prompts), "max_absolute_logit_difference": max_diff}
@@ -182,6 +410,51 @@ def save_delivery_weights(model, tokenizer, output, state, dtype):
     tokenizer.save_pretrained(output)
 
 
+def save_streamed_delivery_weights(
+    model, tokenizer, output, tensors, *, shard_bytes=2**30
+):
+    """Write already-canonical text weights with bounded CPU staging."""
+    model.config.use_cache = True
+    model.config.dtype = torch.bfloat16
+    model.config.architectures = ["Apertus1p5TextForCausalLM"]
+    model.config.save_pretrained(output)
+    if model.generation_config is not None:
+        model.generation_config.save_pretrained(output)
+    tokenizer.save_pretrained(output)
+
+    shards = []
+    pending = {}
+    pending_bytes = total_bytes = 0
+
+    def flush():
+        path = output / f"part-{len(shards) + 1:05d}.safetensors"
+        save_file(pending, path, metadata={"format": "pt"})
+        shards.append((path, tuple(pending)))
+        pending.clear()
+
+    for name, tensor in tensors:
+        if pending and pending_bytes + tensor.nbytes > shard_bytes:
+            flush()
+            pending_bytes = 0
+        pending[name] = tensor
+        pending_bytes += tensor.nbytes
+        total_bytes += tensor.nbytes
+    if pending:
+        flush()
+    if len(shards) == 1:
+        shards[0][0].rename(output / "model.safetensors")
+        return
+    weight_map = {}
+    for index, (part, names) in enumerate(shards, start=1):
+        name = f"model-{index:05d}-of-{len(shards):05d}.safetensors"
+        part.rename(output / name)
+        weight_map.update(dict.fromkeys(names, name))
+    write_json(
+        output / "model.safetensors.index.json",
+        {"metadata": {"total_size": total_bytes}, "weight_map": weight_map},
+    )
+
+
 def public_files(checkpoint):
     filenames = {
         "config.json",
@@ -212,7 +485,33 @@ def public_files(checkpoint):
         yield path
 
 
-def export_blind(config, digest, name, checkpoint, dataset, delivery, registry):
+def stage_export_file(source, target, *, disposable):
+    if disposable and source.suffix == ".safetensors" and not source.is_symlink():
+        try:
+            os.link(source, target)
+            return
+        except OSError as error:
+            if error.errno not in (
+                errno.EXDEV,
+                errno.EOPNOTSUPP,
+                errno.EPERM,
+                errno.EMLINK,
+            ):
+                raise
+    shutil.copyfile(source, target)
+
+
+def export_blind(
+    config,
+    digest,
+    name,
+    checkpoint,
+    dataset,
+    delivery,
+    registry,
+    *,
+    disposable_checkpoint=False,
+):
     """Each invocation reserves one stable blind ID in a private registry."""
     from filelock import FileLock
 
@@ -228,10 +527,19 @@ def export_blind(config, digest, name, checkpoint, dataset, delivery, registry):
         raise ValueError("Delivery and organizer registry need disjoint directories")
     checkpoint = Path(checkpoint)
     files = list(public_files(checkpoint))
-    signature = identity([(p.name, checksum(p)) for p in files])
-    raw = read_json(checkpoint / "config.json")
+    config_bytes = (checkpoint / "config.json").read_bytes()
+    raw = json.loads(config_bytes)
     if raw["model_type"] != "apertus1p5_text":
         raise ValueError("Expected a full Apertus text checkpoint")
+    hashes = {
+        path.name: (
+            hashlib.sha256(config_bytes).hexdigest()
+            if path.name == "config.json"
+            else checksum(path)
+        )
+        for path in files
+    }
+    signature = identity(list(hashes.items()))
     registry.mkdir(parents=True, exist_ok=True, mode=0o700)
     if registry.stat().st_mode & 0o077:
         raise ValueError("Organizer registry must have mode 0700")
@@ -274,14 +582,12 @@ def export_blind(config, digest, name, checkpoint, dataset, delivery, registry):
             raw["model_ancestry"] = record["label"]
         target = delivery / model_id
         if target.exists():
-            if {path.name for path in target.iterdir()} != {
-                path.name for path in files
-            }:
+            if {path.name for path in target.iterdir()} != hashes.keys():
                 raise ValueError("Existing blind export contains unexpected files")
             if read_json(target / "config.json") != raw or any(
-                checksum(target / source.name) != checksum(source)
-                for source in files
-                if source.name != "config.json"
+                checksum(target / filename) != expected
+                for filename, expected in hashes.items()
+                if filename != "config.json"
             ):
                 raise ValueError("Existing blind export differs from expected files")
             return target
@@ -289,7 +595,9 @@ def export_blind(config, digest, name, checkpoint, dataset, delivery, registry):
             for source in files:
                 if source.name == "config.json":
                     continue
-                shutil.copyfile(source, staging / source.name)
+                stage_export_file(
+                    source, staging / source.name, disposable=disposable_checkpoint
+                )
             write_json(staging / "config.json", raw)
         return target
 
@@ -311,25 +619,45 @@ def verify_source(source, config):
             )
 
 
-def checkpoint_fingerprint(checkpoint, config, official):
-    checkpoint = Path(checkpoint)
-    if not official:
-        return identity(
-            {path.name: checksum(path) for path in public_files(checkpoint)}
-        )
+def checkpoint_receipt(checkpoint, config, files):
     receipt = read_json(checkpoint / "source.json")
     if receipt["student"] != config["student"]:
         raise ValueError("The extracted text checkpoint uses a different source")
-    files = list(public_files(checkpoint))
     if set(receipt["files"]) != {path.name for path in files}:
         raise ValueError("Extracted text checkpoint file list differs from the receipt")
-    # Each rank checks metadata. One rank streams the weights for byte verification.
-    if int(os.environ.get("RANK", "0")) == 0:
-        for path in files:
-            if checksum(path) != receipt["files"][path.name]:
-                raise ValueError(
-                    f"Extracted text checkpoint checksum differs: {path.name}"
-                )
+    return receipt
+
+
+def prepare_verified_partition_load(checkpoint, config):
+    """Verify checkpoint controls and return shard hashes before model setup."""
+    checkpoint = Path(checkpoint)
+    files = list(public_files(checkpoint))
+    receipt = checkpoint_receipt(checkpoint, config, files)
+    shards = {}
+    for path in files:
+        expected = receipt["files"][path.name]
+        if path.suffix == ".safetensors":
+            shards[path.name] = expected
+        elif checksum(path) != expected:
+            raise ValueError(f"Extracted text checkpoint checksum differs: {path.name}")
+    return identity(receipt), shards
+
+
+def checkpoint_fingerprint(checkpoint, config, official, *, workers=1):
+    checkpoint = Path(checkpoint)
+    files = list(public_files(checkpoint))
+    receipt = checkpoint_receipt(checkpoint, config, files) if official else None
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(files))) as pool:
+            hashes = list(pool.map(checksum, files))
+    else:
+        hashes = [checksum(path) for path in files]
+    actual = {path.name: digest for path, digest in zip(files, hashes, strict=True)}
+    if not official:
+        return identity(actual)
+    for name, digest in actual.items():
+        if digest != receipt["files"][name]:
+            raise ValueError(f"Extracted text checkpoint checksum differs: {name}")
     return identity(receipt)
 
 

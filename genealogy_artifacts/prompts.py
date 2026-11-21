@@ -3,7 +3,6 @@
 import json
 import re
 import unicodedata
-from collections import Counter
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -47,11 +46,29 @@ def family_split(family_id, partition):
 
 
 def adapt(source, row, row_index):
-    prompt = row["question"].strip()
-    if source["adapter"] == "gsm8k":
+    adapter = source["adapter"]
+    if adapter == "columns":
+        columns = source["columns"]
+        prompt = row[columns["question"]]
+        final = row[columns["answer"]]
+        reasoning = row[columns["reasoning"]] if "reasoning" in columns else None
+        if not (
+            isinstance(prompt, str)
+            and prompt.strip()
+            and isinstance(final, str)
+            and final.strip()
+        ):
+            return None
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise ValueError("Reference reasoning must be text")
+        prompt = prompt.strip()
+        reasoning = reasoning or ""
+    elif adapter == "gsm8k":
+        prompt = row["question"].strip()
         reasoning, final = row["answer"].rsplit("####", 1)
         reasoning = re.sub(r"<<[^>]*>>", "", reasoning).strip()
-    elif source["adapter"] == "sciq":
+    elif adapter == "sciq":
+        prompt = row["question"].strip()
         reasoning, final = row["support"], row["correct_answer"]
     else:
         raise ValueError(f"Unknown adapter {source['adapter']}")
@@ -76,10 +93,19 @@ def prompt_pool(source, partition, split, require_reasoning):
     )
     seen = set()
     index = 0
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=4096):
+    columns = (
+        sorted(set(source["columns"].values()))
+        if source["adapter"] == "columns"
+        else ["question", "answer"]
+        if source["adapter"] == "gsm8k"
+        else ["question", "support", "correct_answer"]
+    )
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=4096, columns=columns):
         for raw in batch.to_pylist():
             prompt = adapt(source, raw, index)
             index += 1
+            if prompt is None:
+                continue
             family = prompt["family_id"]
             if family in seen or family_split(family, partition) != split:
                 continue
@@ -118,33 +144,44 @@ def request_row(config, recipe, domain, teacher, prompt):
     )
 
 
-def manifest_rows(config, recipe):
-    offsets = Counter()
+def manifest_rows(config, recipe, *, match_independent=False):
     pools = {}
-    require_reasoning = recipe["response_format"] == "reasoning_and_final"
+    assigned = set()
     mix = recipe["mix"]
+    independent_domains = {
+        domain for domain, teacher, _ in mix if teacher == "independent"
+    }
     for (domain, teacher, _), count in zip(
         mix, allocate(recipe["candidate_prompts"], mix), strict=True
     ):
         if domain not in pools:
-            pools[domain] = sorted(
-                prompt_pool(
-                    config["sources"][domain],
-                    config["split"],
-                    recipe["split"],
-                    require_reasoning,
-                ),
-                key=lambda row: row["family_id"],
+            require_reasoning = recipe["response_format"] == "reasoning_and_final" and (
+                match_independent or domain in independent_domains
             )
-        start = offsets[domain]
-        selected = pools[domain][start : start + count]
-        if len(selected) != count:
-            raise ValueError(
-                f"{recipe['split']}/{domain} has {len(pools[domain])} usable families, "
-                f"needs {start + count}"
+            pools[domain] = iter(
+                sorted(
+                    prompt_pool(
+                        config["sources"][domain],
+                        config["split"],
+                        recipe["split"],
+                        require_reasoning,
+                    ),
+                    key=lambda row: row["family_id"],
+                )
             )
-        offsets[domain] += count
-        for prompt in selected:
+        accepted = 0
+        while accepted < count:
+            prompt = next(pools[domain], None)
+            if prompt is None:
+                raise ValueError(
+                    f"{recipe['split']}/{domain} has only {accepted} remaining "
+                    f"unique families for {teacher}, needs {count}"
+                )
+            family = prompt["family_id"]
+            if family in assigned:
+                continue
+            assigned.add(family)
+            accepted += 1
             yield request_row(config, recipe, domain, teacher, prompt)
 
 
@@ -152,10 +189,19 @@ def write_manifest(config, digest, name, out):
     recipe = config["recipes"][name]
     if not recipe["mix"]:
         raise ValueError("The base anchor has no dataset")
+    matched = next(
+        (group for group in config.get("shared_family_groups", []) if name in group),
+        (),
+    )
+    match_independent = any(
+        config["recipes"][member]["mix"][0][1] == "independent" for member in matched
+    )
     with new_directory(out) as staging:
         path = staging / "prompts.jsonl"
         with path.open("w") as stream:
-            for row in manifest_rows(config, recipe):
+            for row in manifest_rows(
+                config, recipe, match_independent=match_independent
+            ):
                 stream.write(canonical(row) + "\n")
         write_json(
             staging / "manifest.json",

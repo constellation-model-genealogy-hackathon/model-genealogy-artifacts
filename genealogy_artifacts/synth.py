@@ -3,10 +3,13 @@
 import argparse
 import json
 import os
-from contextlib import closing
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
+from queue import SimpleQueue
 
 import requests
 
+from .cli_args import positive
 from .frozen import account, freeze, matched_family_quotas
 from .prompts import manifest_metadata, read_manifest, write_manifest
 from .recipe import read_recipe, require_approval, review
@@ -22,50 +25,84 @@ from .responses import (
 from .tokenization import load_recipe_tokenizer
 
 
+def collect_live(config, rows, db, limit, workers):
+    attempted = 0
+    failure = None
+    pending = {}
+    sessions = SimpleQueue()
+    workers = min(workers, limit)
+
+    def send(route, row):
+        session = sessions.get()
+        try:
+            return api_response(session, route, row)
+        finally:
+            sessions.put(session)
+
+    def reap():
+        nonlocal failure
+        finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in finished:
+            row = pending.pop(future)
+            request_id = row["request_id"]
+            try:
+                payload = future.result()
+                save_response(db, row, payload, expected_state="in_flight")
+            except requests.HTTPError as error:
+                status = getattr(error.response, "status_code", None)
+                if status in {400, 401, 402, 403, 404, 422, 429}:
+                    clear_claim(db, request_id)
+                failure = failure or RuntimeError(
+                    f"Request {request_id} returned HTTP {status}"
+                )
+            except Exception as error:
+                failure = failure or RuntimeError(
+                    f"Request {request_id} is in-flight and needs "
+                    f"reconciliation ({type(error).__name__})"
+                )
+
+    with ExitStack() as resources:
+        for _ in range(workers):
+            sessions.put(resources.enter_context(requests.Session()))
+        pool = resources.enter_context(ThreadPoolExecutor(max_workers=workers))
+        for row in rows:
+            if attempted == limit:
+                break
+            if len(pending) == workers:
+                reap()
+            if failure is not None:
+                break
+            route = config["teachers"][row["teacher"]]
+            if not os.environ.get(route["api_key_env"]):
+                failure = ValueError(
+                    f"Missing API credential environment {route['api_key_env']}"
+                )
+                break
+            if claim(db, row["request_id"]):
+                pending[pool.submit(send, route, row)] = row
+                attempted += 1
+        while pending:
+            reap()
+    if failure is not None:
+        raise failure
+    return attempted
+
+
 def collect(config, rows, args):
     attempted = 0
-    with closing(response_store(args.store)) as db, requests.Session() as session:
+    with closing(response_store(args.store)) as db:
         if args.import_file:
             with open(args.import_file) as stream:
                 import_responses(db, rows, stream, config)
         for row in rows:
-            teacher = row["teacher"]
-            if teacher == "independent":
+            if row["teacher"] == "independent":
                 save_response(db, row, independent_response(row, config))
-                continue
-            if not args.live_requests or attempted == args.live_requests:
-                continue
-            route = config["teachers"][teacher]
-            if not os.environ.get(route["api_key_env"]):
-                raise ValueError(
-                    f"Missing API credential environment {route['api_key_env']}"
-                )
-            if not claim(db, row["request_id"]):
-                continue
-            attempted += 1
-            try:
-                payload = api_response(session, route, row)
-            except requests.HTTPError as error:
-                if error.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
-                    clear_claim(db, row["request_id"])
-                raise RuntimeError(
-                    f"Request {row['request_id']} returned HTTP "
-                    f"{error.response.status_code}"
-                ) from None
-            except Exception as error:
-                raise RuntimeError(
-                    f"Request {row['request_id']} is in-flight and needs "
-                    f"reconciliation ({type(error).__name__})"
-                ) from None
-            save_response(db, row, payload, expected_state="in_flight")
+        if args.live_requests:
+            candidates = (row for row in rows if row["teacher"] != "independent")
+            attempted = collect_live(
+                config, candidates, db, args.live_requests, args.workers
+            )
     return {"live_requests_attempted": attempted}
-
-
-def positive(value):
-    integer = int(value)
-    if integer < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return integer
 
 
 def parser():
@@ -87,6 +124,7 @@ def parser():
         if name == "collect":
             command.add_argument("--import-file")
             command.add_argument("--live-requests", type=positive)
+            command.add_argument("--workers", type=positive, default=1)
         elif name == "freeze":
             command.add_argument("--out", required=True)
             command.add_argument("--tokenizer-cache", default="data/tokenizer")

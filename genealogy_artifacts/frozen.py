@@ -208,26 +208,38 @@ def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quota
         return report
 
 
-def checked_dataset(directory):
-    path = Path(directory)
-    report = read_json(path / "dataset.json")
+def frozen_shards(directory, report):
     for shard in report["shards"]:
         filename = shard["file"]
-        if (
-            Path(filename).name != filename
-            or checksum(path / filename) != shard["sha256"]
-        ):
+        if Path(filename).name != filename:
+            raise ValueError(f"Invalid frozen shard filename: {filename}")
+        yield Path(directory) / filename, shard
+
+
+def verify_frozen_shards(directory, report):
+    for path, shard in frozen_shards(directory, report):
+        if checksum(path) != shard["sha256"]:
+            filename = shard["file"]
             raise ValueError(f"Shard checksum mismatch for {filename}")
+
+
+def checked_dataset(directory):
+    report = read_json(Path(directory) / "dataset.json")
+    verify_frozen_shards(directory, report)
     return report
 
 
-def frozen_rows(directory, report, columns=None):
-    for shard in report["shards"]:
-        parquet = pq.ParquetFile(Path(directory) / shard["file"])
+def frozen_batches(directory, report, columns=None):
+    for path, shard in frozen_shards(directory, report):
+        parquet = pq.ParquetFile(path)
         if parquet.metadata.num_rows != shard["rows"]:
             raise ValueError(f"Shard row count mismatch for {shard['file']}")
-        for batch in parquet.iter_batches(batch_size=1024, columns=columns):
-            yield from batch.to_pylist()
+        yield from parquet.iter_batches(batch_size=1024, columns=columns)
+
+
+def frozen_rows(directory, report, columns=None):
+    for batch in frozen_batches(directory, report, columns):
+        yield from batch.to_pylist()
 
 
 def account(directories, scratch):

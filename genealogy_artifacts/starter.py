@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .models import public_files
 from .qualification import read_benchmark
-from .recipe import checksum, read_json
+from .recipe import checksum, identity, read_json
 
 PREDICT = """
 import json
@@ -92,6 +92,7 @@ def verify_export(starter, model, registry, run, device):
         "status": "passed",
         "backend": benchmark["backend"],
         "contract": benchmark["contract"],
+        "run_sha256": identity(benchmark),
         "blind_id": model.name,
         "probe_nll": json.loads(prediction.stdout)["probe_nll"],
         "scores": json.loads(scores.stdout),
