@@ -1,13 +1,24 @@
 """Deterministic packed batch schedules shared by both distributed backends."""
 
 import random
+from bisect import bisect_left, insort
 from dataclasses import dataclass
+from functools import cached_property
 
+import numpy as np
 import torch
 
-from .frozen import frozen_rows
+from .attention import is_varlen_attention
+from .frozen import frozen_batches
 from .recipe import identity
 from .tokenization import IGNORE
+
+STAT_FIELDS = (
+    "examples",
+    "input_tokens",
+    "supervised_tokens",
+    "causal_attention_pairs",
+)
 
 
 @dataclass
@@ -15,62 +26,202 @@ class PackedData:
     rows: list
     packs: list
     digest: str
+    epochs: int = 1
+
+    def __len__(self):
+        return len(self.packs) * self.epochs
 
     def steps(self, width):
-        return (len(self.packs) + width - 1) // width
+        return (len(self) + width - 1) // width
+
+    def pack_window(self, position, count):
+        if self.epochs == 1:
+            return self.packs[position : position + count]
+        count = min(count, len(self) - position)
+        if count <= 0:
+            return []
+        size = len(self.packs)
+        start = position % size
+        end = start + count
+        if end <= size:
+            return self.packs[start:end]
+        passes, tail = divmod(end - size, size)
+        return self.packs[start:] + self.packs * passes + self.packs[:tail]
 
     def microbatch(self, position, count):
-        packs = self.packs[position : position + count]
-        return [self.rows[index] for pack in packs for index in pack]
+        return [
+            self.rows[index]
+            for pack in self.pack_window(position, count)
+            for index in pack
+        ]
+
+    @cached_property
+    def _cumulative_statistics(self):
+        # The pack schedule stays fixed when the caller extends the epoch count.
+        totals = [(0, 0, 0, 0)]
+        for pack in self.packs:
+            examples, tokens, targets, pairs = totals[-1]
+            examples += len(pack)
+            for index in pack:
+                row = self.rows[index]
+                length = len(row["input_ids"])
+                tokens += length
+                targets += row["supervised_tokens"]
+                pairs += length * (length + 1) // 2
+            totals.append((examples, tokens, targets, pairs))
+        return totals
 
     def statistics(self, position, width):
-        lengths, targets = [], 0
-        for row in self.microbatch(position, width):
-            lengths.append(len(row["input_ids"]))
-            targets += row["supervised_tokens"]
+        stop = position + width
+        if self.epochs == 1:
+            position, stop, _ = slice(position, stop).indices(len(self.packs))
+        else:
+            stop = min(stop, len(self))
+        if stop <= position or not self.packs:
+            return dict.fromkeys(STAT_FIELDS, 0)
+        cycles, tail = divmod(stop, len(self.packs))
+        start_cycles, start = divmod(position, len(self.packs))
+        cumulative = self._cumulative_statistics
+        # Count complete epochs plus the difference between the two partial epochs.
+        visits = cycles - start_cycles
         return {
-            "examples": len(lengths),
-            "input_tokens": sum(lengths),
-            "supervised_tokens": targets,
-            "causal_attention_pairs": sum(n * (n + 1) // 2 for n in lengths),
+            field: visits * full + right - left
+            for field, full, right, left in zip(
+                STAT_FIELDS,
+                cumulative[-1],
+                cumulative[tail],
+                cumulative[start],
+                strict=True,
+            )
         }
 
     def next_request(self, position):
-        if position >= len(self.packs):
+        if position >= len(self):
             return None
-        return self.rows[self.packs[position][0]]["request_id"]
+        return self.rows[self.packs[position % len(self.packs)][0]]["request_id"]
 
 
-def prepare_packs(directory, report, context, seed, vocab_size, output_vocab_size):
+def next_fit_packs(lengths, context):
+    packs, used = [], context
+    for index, length in enumerate(lengths):
+        if used + length > context:
+            packs.append([])
+            used = 0
+        packs[-1].append(index)
+        used += length
+    return packs
+
+
+def best_fit_packs(lengths, context, window=128):
+    packs = []
+    for start in range(0, len(lengths), window):
+        end = min(len(lengths), start + window)
+        bins, remaining = [], []
+        # Stable sorting retains the seeded order for equal-length examples.
+        for index in sorted(range(start, end), key=lengths.__getitem__, reverse=True):
+            length = lengths[index]
+            # Order by residual capacity, then by the original bin index to
+            # retain the first-bin tie break and exact restart schedule.
+            position = bisect_left(remaining, (length, 0))
+            if position == len(remaining):
+                space, slot = context, len(bins)
+                bins.append([])
+            else:
+                space, slot = remaining.pop(position)
+            bins[slot].append(index)
+            insort(remaining, (space - length, slot))
+        packs.extend(bins)
+    return packs
+
+
+def token_column(column):
+    offsets = column.offsets.to_numpy(zero_copy_only=True)
+    start = int(offsets[0])
+    tokens = column.values.slice(start, int(offsets[-1]) - start)
+    if tokens.null_count:
+        raise ValueError("Packed examples cannot contain missing tokens")
+    return tokens.to_numpy(zero_copy_only=True), offsets - start if start else offsets
+
+
+def validate_packed_batch(request_ids, counts, inputs, targets, limits):
+    context, vocab_size, output_vocab_size = limits
+    ids, offsets = inputs
+    labels, label_offsets = targets
+    lengths = np.diff(offsets)
+    invalid = (lengths <= 0) | (lengths > context) | (lengths != np.diff(label_offsets))
+    if invalid.any():
+        raise ValueError(f"Invalid packed example {request_ids[invalid.argmax()]}")
+
+    supervised = labels != IGNORE
+    invalid = (
+        (labels[offsets[:-1]] != IGNORE)
+        | (counts <= 0)
+        | (np.add.reduceat(supervised, offsets[:-1], dtype=np.int32) != counts)
+    )
+    if invalid.any():
+        raise ValueError(f"Invalid packed example {request_ids[invalid.argmax()]}")
+
+    invalid = (ids < 0) | (supervised & (labels != ids))
+    if vocab_size is not None:
+        invalid |= ids >= vocab_size
+    if output_vocab_size is not None:
+        invalid |= supervised & (labels >= output_vocab_size)
+    if invalid.any():
+        row = np.searchsorted(offsets, invalid.argmax(), side="right") - 1
+        raise ValueError(f"Invalid packed example {request_ids[row]}")
+
+
+def packed_rows(directory, report, *, limits=None):
     columns = ["request_id", "input_ids", "labels", "supervised_tokens"]
-    rows = list(frozen_rows(directory, report, columns))
+    for batch in frozen_batches(directory, report, columns):
+        if not len(batch):
+            continue
+        array_columns = [batch.column(column) for column in columns]
+        if any(column.null_count for column in array_columns):
+            raise ValueError("Packed examples cannot contain missing fields")
+        id_column, input_column, label_column, count_column = array_columns
+        request_ids = id_column.to_pylist()
+        counts = count_column.to_numpy(zero_copy_only=True)
+        inputs, targets = token_column(input_column), token_column(label_column)
+        if limits is not None:
+            validate_packed_batch(request_ids, counts, inputs, targets, limits)
+        ids, offsets = inputs
+        labels, label_offsets = targets
+        for i, request_id in enumerate(request_ids):
+            yield {
+                "request_id": request_id,
+                "input_ids": ids[offsets[i] : offsets[i + 1]],
+                "labels": labels[label_offsets[i] : label_offsets[i + 1]],
+                "supervised_tokens": int(counts[i]),
+            }
+
+
+def prepare_packs(
+    directory,
+    report,
+    context,
+    seed,
+    vocab_size=None,
+    output_vocab_size=None,
+    *,
+    packing="next-fit",
+):
+    rows = list(
+        packed_rows(directory, report, limits=(context, vocab_size, output_vocab_size))
+    )
     if len({row["request_id"] for row in rows}) != len(rows):
         raise ValueError("Dataset contains duplicate request IDs")
     if sum(row["supervised_tokens"] for row in rows) != report["supervised_tokens"]:
         raise ValueError("Dataset supervised-token accounting differs from rows")
     random.Random(seed).shuffle(rows)
-    packs, used = [], context
-    for index, row in enumerate(rows):
-        ids, labels = row["input_ids"], row["labels"]
-        if (
-            not ids
-            or len(ids) > context
-            or len(ids) != len(labels)
-            or labels[0] != IGNORE
-            or any(token < 0 or token >= vocab_size for token in ids)
-            or any(
-                label != IGNORE and (label != token or label >= output_vocab_size)
-                for token, label in zip(ids, labels, strict=True)
-            )
-            or row["supervised_tokens"] != sum(x != IGNORE for x in labels)
-            or row["supervised_tokens"] == 0
-        ):
-            raise ValueError(f"Invalid packed example {row['request_id']}")
-        if used + len(ids) > context:
-            packs.append([])
-            used = 0
-        packs[-1].append(index)
-        used += len(ids)
+    lengths = [len(row["input_ids"]) for row in rows]
+    packs = next_fit_packs(lengths, context)
+    if packing == "best-fit":
+        candidate = best_fit_packs(lengths, context)
+        if len(candidate) < len(packs):
+            packs = candidate
+    elif packing != "next-fit":
+        raise ValueError(f"Unknown packing strategy {packing!r}")
     if not packs:
         raise ValueError("No packed examples")
     fingerprint = identity(
@@ -85,23 +236,115 @@ def prepare_packs(directory, report, context, seed, vocab_size, output_vocab_siz
     return PackedData(rows, packs, fingerprint)
 
 
-def collate(rows, device, attention, dummy_token=0):
+def synthetic_packs(count, seed, vocab_size, length_profile="short"):
+    """Generate deterministic 4,032-token packs with assistant-only labels."""
+    if length_profile not in {"short", "mixed"}:
+        raise ValueError(f"Unknown synthetic length profile {length_profile!r}")
+    rng = random.Random(seed)
+    token_rng = np.random.default_rng(seed)
+    rows, packs, lengths = [], [], []
+    # Reserve space for a long and a medium sequence in each mixed pack.
+    prefix = ((1280, 2176), (448, 1024)) if length_profile == "mixed" else ()
+    for _ in range(count):
+        pack = []
+        remaining = 4032
+        while remaining:
+            low, high = prefix[len(pack)] if len(pack) < len(prefix) else (128, 318)
+            length = min(remaining, rng.randint(low, high))
+            if remaining - length < 128:
+                length = remaining
+            targets = length * 43 // 100
+            ids = token_rng.integers(
+                256, min(28000, vocab_size), length, dtype=np.int32
+            )
+            labels = ids.copy()
+            labels[:-targets] = IGNORE
+            pack.append(len(rows))
+            lengths.append(length)
+            rows.append(
+                {
+                    "request_id": str(len(rows)),
+                    "input_ids": ids,
+                    "labels": labels,
+                    "supervised_tokens": targets,
+                }
+            )
+            remaining -= length
+        packs.append(pack)
+    fingerprint = ["synthetic-v1", seed, vocab_size, lengths]
+    if length_profile != "short":
+        fingerprint.append(length_profile)
+    return PackedData(rows, packs, identity(fingerprint))
+
+
+def collate(
+    rows, device, attention, dummy_token=0, *, preselect_labels=False, pin_memory=False
+):
     """Flatten whole examples and give FlashAttention explicit varlen boundaries."""
-    rows = rows or [{"input_ids": [dummy_token], "labels": [IGNORE]}]
-    ids, labels, positions, boundaries = [], [], [], [0]
-    for row in rows:
-        ids.extend(row["input_ids"])
-        labels.extend(row["labels"])
-        positions.extend(range(len(row["input_ids"])))
-        boundaries.append(len(ids))
-    batch = {
-        "input_ids": torch.tensor([ids], dtype=torch.long, device=device),
-        "labels": torch.tensor([labels], dtype=torch.long, device=device),
-        "position_ids": torch.tensor([positions], dtype=torch.long, device=device),
-    }
-    if attention.startswith("flash_attention_") or "flash-attn" in attention:
-        cumulative = torch.tensor(boundaries, dtype=torch.int32, device=device)
-        maximum = max(end - start for start, end in zip(boundaries, boundaries[1:]))
+    rows = list(rows or ()) or [{"input_ids": [dummy_token], "labels": [IGNORE]}]
+    lengths = [len(row["input_ids"]) for row in rows]
+    total, maximum = sum(lengths), max(lengths)
+    varlen = is_varlen_attention(attention)
+    token_planes = 2 if preselect_labels else 3
+    token_end = token_planes * total
+    boundary_count = len(rows) + 1
+    # Each int64 slot holds two int32 offsets. Keep the rest int64 for
+    # embedding and loss indexing and transfer the whole batch together.
+    boundary_end = token_end + ((boundary_count + 1) // 2 if varlen else 0)
+    loss_capacity = 2 * total if preselect_labels else 0
+    capacity = boundary_end + loss_capacity
+    pinned = None
+    if pin_memory:
+        pinned = torch.empty(capacity, device="cpu", dtype=torch.int64, pin_memory=True)
+        staging = pinned.numpy()
+    else:
+        staging = np.empty(capacity, dtype=np.int64)
+    tokens = staging[:token_end].reshape(token_planes, total)
+    labels = (
+        staging[boundary_end : boundary_end + total] if preselect_labels else tokens[2]
+    )
+    positions = np.arange(maximum, dtype=np.int64)
+    boundaries = [0]
+    for row, length in zip(rows, lengths, strict=True):
+        if len(row["labels"]) != length:
+            raise ValueError("Packed example has different token and label lengths")
+        start = boundaries[-1]
+        end = start + length
+        tokens[0, start:end] = row["input_ids"]
+        tokens[1, start:end] = positions[:length]
+        labels[start:end] = row["labels"]
+        boundaries.append(end)
+    if varlen:
+        offsets = staging[token_end:boundary_end].view(np.int32)
+        offsets[-1] = 0  # Initialize the unused slot when the count is odd.
+        offsets[:boundary_count] = boundaries
+    target_end = end = boundary_end
+    hidden_span = None
+    if preselect_labels:
+        selected = np.flatnonzero(labels != IGNORE)
+        target_end += len(selected)
+        staging[boundary_end:target_end] = labels[selected]
+        # Targets at contiguous positions can use a view of the preceding
+        # hidden states. Other targets use explicit predictor positions.
+        if len(selected) and selected[-1] - selected[0] + 1 == len(selected):
+            hidden_span = slice(int(selected[0]) - 1, int(selected[-1]))
+            end = target_end
+        else:
+            end = target_end + len(selected)
+            np.subtract(selected, 1, out=staging[target_end:end])
+    host = pinned[:end] if pinned is not None else torch.from_numpy(staging[:end])
+    packed = host.to(device=device, non_blocking=True)
+    tokens = packed[:token_end].view(token_planes, total)
+    batch = {"input_ids": tokens[:1], "position_ids": tokens[1:2]}
+    if preselect_labels:
+        batch["loss_hidden_positions"] = (
+            hidden_span if hidden_span is not None else packed[target_end:]
+        )
+        batch["loss_targets"] = packed[boundary_end:target_end]
+    else:
+        batch["labels"] = tokens[2:3]
+    if varlen:
+        cumulative = packed[token_end:boundary_end].view(torch.int32)[:boundary_count]
         batch.update(
             cu_seq_lens_q=cumulative,
             cu_seq_lens_k=cumulative,
@@ -110,7 +353,7 @@ def collate(rows, device, attention, dummy_token=0):
         )
     else:
         # Offline reference for the exact same pack, with an additive block mask.
-        mask = torch.full((len(ids), len(ids)), float("-inf"), device=device)
+        mask = torch.full((total, total), float("-inf"), device=device)
         for start, end in zip(boundaries, boundaries[1:]):
             mask[start:end, start:end] = torch.full(
                 (end - start, end - start), float("-inf"), device=device

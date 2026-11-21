@@ -2,9 +2,9 @@
 
 **Status: proposed for organizer approval.**
 
-Recipe SHA-256 `94da4c5b4d695b07d019fba5f1273b8996db65d3cc4a029842988a87acc489c6`
+Recipe SHA-256 `85018de986acb1bc61c4fbf399b2943ee49273a0a350a96d437631fb01e10b54`
 
-Student initialization for every row is `swiss-ai/Apertus-v1.5-8B-base` at `1e28c426548b1853c11e9dbd386e27accbdad19f`. Tokenizer source revision is `677d8585ec3bde6f9c0570755a6a6d2e1ffe8013`.
+Student initialization for every row is `swiss-ai/Apertus-v1.5-8B` at `1519de0ae7f3d114879291810a58259966f64c99`. Tokenizer source revision is `677d8585ec3bde6f9c0570755a6a6d2e1ffe8013`.
 
 | Recipe | Split | Prompt sources and teacher mix | Format | Verifier | Context | Candidate prompts | Supervised tokens | Matched comparison |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |

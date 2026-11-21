@@ -18,6 +18,8 @@ dependencies = [
 
 [project.optional-dependencies]
 zero3 = ["deepspeed==0.20.0"]
+fused-loss = ["liger-kernel==0.8.5; sys_platform == 'linux'"]
+serving = ["transformers[serving] @ https://github.com/swiss-ai/transformers/archive/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884.tar.gz"]
 
 [project.scripts]
 synth = "genealogy_artifacts.synth:main"
@@ -32,6 +34,9 @@ dev = ["pytest>=8,<10", "ruff>=0.14,<0.15"]
 
 [tool.setuptools.packages.find]
 include = ["genealogy_artifacts*"]
+
+[tool.setuptools.package-data]
+genealogy_artifacts = ["fused_cpu_adam.cpp", "adam_moment_codec.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

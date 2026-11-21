@@ -60,6 +60,19 @@ def read_recipe(path):
         raise ValueError("Family split percentages must sum to 100")
     if "independent" in config["teachers"]:
         raise ValueError("independent is reserved for source-authored responses")
+    for domain, source in config["sources"].items():
+        if source["adapter"] == "columns":
+            columns = source.get("columns")
+            if (
+                not isinstance(columns, dict)
+                or not {"question", "answer"} <= columns.keys()
+                or not columns.keys() <= {"question", "answer", "reasoning"}
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in columns.values()
+                )
+            ):
+                raise ValueError(f"{domain}: invalid source column mapping")
     for name, recipe in config["recipes"].items():
         if recipe["split"] not in SPLITS or not recipe["matched"]:
             raise ValueError(f"{name}: invalid split or missing matched comparison")

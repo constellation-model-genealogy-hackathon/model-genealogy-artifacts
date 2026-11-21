@@ -1,7 +1,7 @@
 version: 1
 student:
-  model: swiss-ai/Apertus-v1.5-8B-base
-  revision: 1e28c426548b1853c11e9dbd386e27accbdad19f
+  model: swiss-ai/Apertus-v1.5-8B
+  revision: 1519de0ae7f3d114879291810a58259966f64c99
   tokenizer_revision: 677d8585ec3bde6f9c0570755a6a6d2e1ffe8013
   tokenizer_sha256:
     tokenizer.json: 1f2f6198ea5789e5a90ec7c5ec5cf0d5242cf5b8de007105537c91d777581582
@@ -9,15 +9,15 @@ student:
     special_tokens_map.json: 358c249e2fb29060c6b73157d428853b0c48710deffc8ee670ab1013880946c9
     chat_template.jinja: 3c92a4573a4a5b956c6de46fc50d70a1388cfef14615329c49b7fbd379910c73
   source_files:
-    config.json: c01ec8e518b175f9b299550603fffc5c1a86e71c
+    config.json: c07b7c03d8ec3196de2e51716a8990aa5ef39a50
     generation_config.json: 03f863248858c7a86747dec945dad7c751b66f71
-    model-00001-of-00004.safetensors: 169d8a11789572a5af7f69ed75fdf26c0eedef92cdac1cef3bfef7343a4cbd96
-    model-00002-of-00004.safetensors: f7cb8881a48c4d184386eb45a43bf257ad2806e9ace4f397f0b6f6a14d50f211
-    model-00003-of-00004.safetensors: 0a54e258e4e7f9442898fae08e272949fbc0f47058129f369414b863feb961f8
-    model-00004-of-00004.safetensors: 778f83a335a64e5f5d5af8a1c06ff4adfef347286e4bb7010f2cdef48d680c60
-    model-vision_tokenizer-model.safetensors: 1bd519bec010c234fd56e2c5a67d254c8712961518d03261814cfd522f4e4c93
-    model-wavtokenizer-model.safetensors: a97bdca0f55337a53ce0051fb38b85f81327ec76eca535c019b4a81f6ce83fdb
-    model.safetensors.index.json: 909ca8bd60bb15fac909ffb82d1a422e7cc4750c
+    model-apertus-model-00001-of-00004.safetensors: 60d31e2d767d389ba990972a21cd0524e18c1ed39b65fcc727285db613ea81dc
+    model-apertus-model-00002-of-00004.safetensors: 8a0ae0ba1c37a5571276f042085c8f782b6f02c68a888acf1ae35c33b8253bd9
+    model-apertus-model-00003-of-00004.safetensors: 17f4ce43b67eacee899b6f23664d6b457259b2fbc89f5561cd69831d34a412c0
+    model-apertus-model-00004-of-00004.safetensors: 40bf7c8ba48bfe6748b6cf796bfe65cea0115fe74d0aa38ad5fcdb6af2cf3e0d
+    model-vision_tokenizer-model.safetensors: 0f358b3c908d216172675cd57184ff6ce310705e385fedfd31c6f34e8197f9c8
+    model-wavtokenizer-model.safetensors: b2632390709c3cb1319d1a0c1387d5364587b8a78a00efa2e93f15185ae82c02
+    model.safetensors.index.json: b73f2c52f058410e95a520a255bb1da2987f9bbf
 split:
   salt: genealogy-apertus-v1
   development: 65
