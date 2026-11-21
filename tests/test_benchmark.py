@@ -628,8 +628,6 @@ def test_arena_bootstrap_keeps_native_samples_and_confidence_intervals():
 def test_arena_thinking_adapter_honors_and_reuses_each_endpoint(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    import openai
-
     from genealogy_artifacts import arena_runtime
 
     created, closed = [], []
@@ -639,7 +637,7 @@ def test_arena_thinking_adapter_honors_and_reuses_each_endpoint(tmp_path, monkey
         return SimpleNamespace(options=options, close=lambda: closed.append(options))
 
     def upstream(model, api_dict):
-        return model, openai.OpenAI(api_key=api_dict["api_key"])
+        return model, create(api_key=api_dict["api_key"])
 
     role = "judge"
     adapter = "openai_thinking"
@@ -674,7 +672,7 @@ def test_arena_thinking_adapter_honors_and_reuses_each_endpoint(tmp_path, monkey
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", sys.path[:])
-    monkeypatch.setattr(openai, "OpenAI", create)
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=create))
     answer_dir = tmp_path / "data/bench/model_answer"
     judge_dir = tmp_path / "data/bench/model_judgment" / role
     for directory, files in (
