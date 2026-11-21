@@ -636,8 +636,11 @@ def test_arena_thinking_adapter_honors_and_reuses_each_endpoint(tmp_path, monkey
         created.append(options)
         return SimpleNamespace(options=options, close=lambda: closed.append(options))
 
+    openai = SimpleNamespace(OpenAI=create)
+    monkeypatch.setitem(sys.modules, "openai", openai)
+
     def upstream(model, api_dict):
-        return model, create(api_key=api_dict["api_key"])
+        return model, openai.OpenAI(api_key=api_dict["api_key"])
 
     role = "judge"
     adapter = "openai_thinking"
@@ -672,7 +675,6 @@ def test_arena_thinking_adapter_honors_and_reuses_each_endpoint(tmp_path, monkey
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", sys.path[:])
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=create))
     answer_dir = tmp_path / "data/bench/model_answer"
     judge_dir = tmp_path / "data/bench/model_judgment" / role
     for directory, files in (
