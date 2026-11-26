@@ -1,0 +1,329 @@
+"""Run, evaluate, and resume a staged local SFT/RL recipe."""
+
+import argparse
+import fcntl
+import json
+import random
+import tempfile
+from collections import Counter
+from importlib import metadata
+from pathlib import Path
+
+import requests
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from .lora import adapter_parameters, attach_lora, save_adapter
+from .posttrain_data import load_source, source_identity, stage_batches
+from .posttrain_recipe import read_posttrain_recipe
+from .posttrain_rollouts import request_worker, rollout
+from .posttrain_updates import schedule_lr, update_rl, update_sft
+from .recipe import checksum, new_directory, read_json, write_json
+
+
+def base_identity(checkpoint):
+    path = Path(checkpoint)
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.suffix in {".json", ".jinja", ".safetensors", ".txt"}
+    )
+    if not (path / "config.json").is_file() or not any(
+        p.suffix == ".safetensors" for p in files
+    ):
+        raise ValueError("Use a local Hugging Face checkpoint with safetensors weights")
+    return {p.name: checksum(p) for p in files}
+
+
+def load_policy(settings, device):
+    path = settings["checkpoint"]
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    if tokenizer.pad_token_id is None or tokenizer.chat_template is None:
+        raise ValueError("The tokenizer must have a chat template and pad or EOS token")
+    model = AutoModelForCausalLM.from_pretrained(
+        path,
+        local_files_only=True,
+        dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+    ).to(device)
+    if settings["method"] == "lora":
+        attach_lora(model, settings["lora"])
+        for parameter in adapter_parameters(model).values():
+            parameter.data = parameter.data.float()
+    if settings["activation_checkpointing"]:
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+    return model, tokenizer
+
+
+def atomic_save(path, value):
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".checkpoint-") as scratch:
+        temporary = Path(scratch) / path.name
+        torch.save(value, temporary)
+        temporary.replace(path)
+
+
+def save_state(path, contract, params, stage, step, report, optimizer=None):
+    atomic_save(
+        path,
+        {
+            "contract": contract,
+            "params": {name: param.detach().cpu() for name, param in params.items()},
+            "stage": stage,
+            "step": step,
+            "report": report,
+            "optimizer": optimizer.state_dict() if optimizer is not None else None,
+            "python_rng": random.getstate(),
+            "cpu_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state()
+            if torch.cuda.is_available()
+            else None,
+        },
+    )
+
+
+def restore_state(path, contract, params):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state["contract"] != contract or params.keys() != state["params"].keys():
+        raise ValueError(
+            "Resume checkpoint does not match the recipe, model, or datasets"
+        )
+    with torch.no_grad():
+        for name, value in state["params"].items():
+            if value.shape != params[name].shape or value.dtype != params[name].dtype:
+                raise ValueError(
+                    f"Resume tensor differs from the model layout at {name}"
+                )
+            params[name].copy_(value)
+    random.setstate(state["python_rng"])
+    torch.set_rng_state(state["cpu_rng"])
+    if state["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(state["cuda_rng"])
+    return state
+
+
+def evaluate(model, tokenizer, recipe, datasets):
+    metrics = {}
+    for name, spec in recipe.evaluations.items():
+        count = min(spec["limit"], len(datasets[name]))
+        tasks = [datasets[name][i] for i in range(count)]
+        trajectories = rollout(
+            model,
+            tokenizer,
+            tasks,
+            {**spec, "rollout_batch_size": spec["batch_size"]},
+            temperature=0,
+            seed=recipe.seed,
+        )
+        metrics[name] = {
+            "task_ids": [task.key for task in tasks],
+            "scores": [item.reward for item in trajectories],
+            "count": count,
+            "mean_reward": sum(item.reward for item in trajectories) / count,
+            "successes": sum(item.reward == 1 for item in trajectories),
+            "truncated": sum(item.truncated for item in trajectories),
+            "generated_tokens": sum(sum(item.mask) for item in trajectories),
+        }
+    return metrics
+
+
+def evaluation_changes(before, after):
+    changes = {}
+    for name, metrics in after.items():
+        earlier = before[name]
+        if metrics["task_ids"] != earlier["task_ids"]:
+            raise ValueError(f"Evaluation cases changed for {name}")
+        pairs = list(zip(earlier["scores"], metrics["scores"], strict=True))
+        changes[name] = {
+            "mean_reward_delta": metrics["mean_reward"] - earlier["mean_reward"],
+            "improved": sum(right > left for left, right in pairs),
+            "regressed": sum(right < left for left, right in pairs),
+        }
+    return changes
+
+
+def aggregate(records):
+    totals = {}
+    for record in records:
+        for dataset, metrics in record["sources"].items():
+            destination = totals.setdefault(dataset, Counter())
+            destination.update(metrics)
+    return {name: dict(totals[name]) for name in totals}
+
+
+def export_stage(path, model, tokenizer, recipe, contract, stage, stage_report):
+    if path.exists():
+        if read_json(path / "report.json") != stage_report:
+            raise ValueError(f"Stage artifact does not match the checkpoint: {path}")
+        return
+    with new_directory(path) as staging:
+        if recipe.model["method"] == "lora":
+            save_adapter(
+                model,
+                staging,
+                {
+                    **recipe.model["lora"],
+                    "base_checkpoint": recipe.model["checkpoint"],
+                    "base": contract["base"],
+                    "recipe": recipe.digest,
+                    "stage": stage,
+                },
+            )
+        else:
+            model.save_pretrained(staging)
+            tokenizer.save_pretrained(staging)
+        write_json(staging / "report.json", stage_report)
+
+
+def run_locked(recipe, path, *, resume, device):
+    checkpoint = path / "resume.pt"
+    if resume != checkpoint.is_file():
+        raise ValueError(
+            "Use --resume with an existing run checkpoint or choose a new output"
+        )
+    worker_contract = {}
+    with requests.Session() as client:
+        client.trust_env = False
+        for source in recipe.datasets.values():
+            if source["kind"] == "envscaler" and source["url"] not in worker_contract:
+                worker_contract[source["url"]] = request_worker(
+                    client, {"timeout": 15, **source}, "info"
+                )
+    installed = {}
+    for package in (
+        "torch",
+        "transformers",
+        "reasoning-gym",
+        "math-verify",
+        "ifbench",
+        "verifiable-instructions",
+    ):
+        try:
+            installed[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            pass
+    package_path = Path(__file__).parent
+    contract = {
+        "recipe": recipe.digest,
+        "runtime": installed,
+        "implementation": {
+            file.name: checksum(file)
+            for file in sorted(package_path.glob("posttrain*.py"))
+        },
+        "base": base_identity(recipe.model["checkpoint"]),
+        "datasets": {
+            name: source_identity(source) for name, source in recipe.datasets.items()
+        },
+        "environment_workers": worker_contract,
+        "device": str(device),
+    }
+    random.seed(recipe.seed)
+    torch.manual_seed(recipe.seed)
+    model, tokenizer = load_policy(recipe.model, device)
+    sources = {
+        name: load_source(spec, tokenizer, recipe.model["checkpoint"])
+        for name, spec in recipe.datasets.items()
+    }
+    params = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    live = list(params.values())
+    if resume:
+        state = restore_state(checkpoint, contract, params)
+        report = state["report"]
+        stage_cursor, step_cursor = state["stage"], state["step"]
+    else:
+        report = {
+            "recipe_sha256": recipe.digest,
+            "initial_evaluation": evaluate(model, tokenizer, recipe, sources),
+            "stages": {},
+        }
+        stage_cursor, step_cursor = 0, 0
+        state = {}
+        save_state(checkpoint, contract, params, 0, 0, report)
+    for i, stage in enumerate(recipe.stages[stage_cursor:], start=stage_cursor):
+        name = stage["name"]
+        start = step_cursor if i == stage_cursor else 0
+        stage_report = report["stages"].setdefault(
+            name, {"kind": stage["kind"], "steps": []}
+        )
+        optimizer = torch.optim.AdamW(
+            live, lr=stage["lr"], weight_decay=stage["weight_decay"]
+        )
+        if start:
+            optimizer.load_state_dict(state["optimizer"])
+        stage_seed = recipe.seed + i
+        for step, batch in enumerate(
+            stage_batches(stage, sources, stage_seed, start), start
+        ):
+            lr = schedule_lr(stage, step)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            if stage["kind"] == "sft":
+                metrics = update_sft(model, tokenizer, stage, batch, optimizer, live)
+            else:
+                metrics = update_rl(
+                    model,
+                    tokenizer,
+                    stage,
+                    batch,
+                    optimizer,
+                    live,
+                    seed=(stage_seed + 1) * 1_000_000
+                    + step * stage["batch_size"] * stage["samples_per_prompt"],
+                )
+            entry = {"stage": name, "step": step + 1, "lr": lr, **metrics}
+            stage_report["steps"].append(entry)
+            if (
+                stage["checkpoint_every"]
+                and (step + 1) % stage["checkpoint_every"] == 0
+            ):
+                save_state(checkpoint, contract, params, i, step + 1, report, optimizer)
+            print(json.dumps(entry), flush=True)
+        save_state(checkpoint, contract, params, i, stage["steps"], report, optimizer)
+        stage_report["totals"] = aggregate(stage_report["steps"])
+        stage_report["evaluation"] = evaluate(model, tokenizer, recipe, sources)
+        previous_eval = (
+            report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
+            if i
+            else report["initial_evaluation"]
+        )
+        stage_report["evaluation_vs_previous"] = evaluation_changes(
+            previous_eval, stage_report["evaluation"]
+        )
+        export_stage(
+            path / name, model, tokenizer, recipe, contract, name, stage_report
+        )
+        save_state(checkpoint, contract, params, i + 1, 0, report)
+        write_json(path / "report.json", report)
+    write_json(path / "report.json", report)
+    return report
+
+
+def run(recipe, output, *, resume=False, device="cuda"):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return run_locked(recipe, output, resume=resume, device=torch.device(device))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recipe", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args()
+    recipe = read_posttrain_recipe(args.recipe)
+    if args.validate:
+        print(recipe.digest)
+    elif args.out:
+        run(recipe, args.out, resume=args.resume, device=args.device)
+    else:
+        parser.error("--out is required unless using --validate")
+
+
+if __name__ == "__main__":
+    main()

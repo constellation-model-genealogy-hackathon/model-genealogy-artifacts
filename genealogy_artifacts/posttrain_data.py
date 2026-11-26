@@ -1,0 +1,326 @@
+"""Local data adapters for fixed teacher targets and verifiable environments."""
+
+import hashlib
+import json
+import random
+import re
+from array import array
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable
+
+import pyarrow.parquet as pq
+
+from .frozen import checked_dataset, frozen_rows
+from .math_scoring import final_box, grade_math, integer_grade
+from .posttrain_recipe import SFT_KINDS, source_schedule
+from .recipe import checksum, identity, require_approval
+from .tokenization import IGNORE
+
+ANSWER_FORMAT = "\nOn the final line, write Answer: followed by the answer."
+FINAL = re.compile(r"(?im)^\s*(?:final\s+)?answer:\s*([^\n]+)")
+
+
+@dataclass
+class Example:
+    key: str
+    tokens: array
+    labels: array
+
+
+@dataclass
+class Task:
+    key: str
+    messages: list
+    score: Callable | None = None
+    agent: dict | None = None
+
+
+def chat_ids(tokenizer, messages, *, generate=False):
+    return tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=generate, return_dict=False
+    )
+
+
+def encode_sft(tokenizer, row):
+    messages = row.get("messages")
+    if messages is None:
+        messages = [
+            {"role": "user", "content": row["prompt"]},
+            {"role": "assistant", "content": row["completion"]},
+        ]
+    ids = chat_ids(tokenizer, messages)
+    labels = [IGNORE] * len(ids)
+    for i, message in enumerate(messages):
+        if message["role"] != "assistant":
+            continue
+        prefix = chat_ids(tokenizer, messages[:i], generate=True)
+        through = chat_ids(tokenizer, messages[: i + 1])
+        if (
+            not prefix
+            or not ids[: len(through)] == through
+            or through[: len(prefix)] != prefix
+        ):
+            raise ValueError(
+                f"Cannot isolate assistant span for SFT row {row.get('id', i)}"
+            )
+        labels[len(prefix) : len(through)] = through[len(prefix) :]
+    if all(label == IGNORE for label in labels[1:]):
+        raise ValueError("SFT examples must supervise at least one next token")
+    return ids, labels
+
+
+def raw_rows(path):
+    path = Path(path)
+    if path.suffix == ".parquet":
+        for batch in pq.ParquetFile(path).iter_batches():
+            yield from batch.to_pylist()
+    elif path.suffix == ".json":
+        yield from json.loads(path.read_text())
+    elif path.suffix == ".jsonl":
+        with path.open() as handle:
+            for line in handle:
+                if line.strip():
+                    yield json.loads(line)
+    else:
+        raise ValueError(f"Unsupported dataset file {path}")
+
+
+def frozen_examples(source, model_path):
+    path = Path(source["path"])
+    report = checked_dataset(path)
+    require_approval(report["recipe_sha256"], source["approved_recipe_sha256"])
+    if report["split"] == "evaluation":
+        raise ValueError("Frozen evaluation data cannot be used for SFT")
+    for name, digest in report["tokenizer"].items():
+        candidate = Path(model_path) / name
+        if not candidate.is_file() or checksum(candidate) != digest:
+            raise ValueError(f"Frozen SFT tokenizer differs at {name}")
+    return frozen_rows(path, report, ["request_id", "input_ids", "labels"])
+
+
+def final_answer(text):
+    matches = FINAL.findall(text)
+    return (final_box(text) or (matches[-1] if matches else text.strip())).strip()
+
+
+def math_reward(text, answer, key):
+    guess = final_answer(text)
+    direct = integer_grade(guess, answer)
+    if direct is not None:
+        return float(direct)
+    if not guess or (integer_grade(answer, answer) is True and guess.isalpha()):
+        return 0.0
+    success, _ = grade_math(guess, answer, key)
+    return float(success)
+
+
+def math_task(row, key):
+    prompt = row.get("prompt", row.get("problem"))
+    if isinstance(prompt, list):
+        prompt = prompt[-1]["content"]
+    answer = row.get("answer", row.get("solution"))
+    if answer is None:
+        answer = row["reward_model"]["ground_truth"]
+    prompt += ANSWER_FORMAT
+    answer = str(answer).strip()
+    return Task(
+        key,
+        [{"role": "user", "content": prompt}],
+        lambda text: math_reward(text, answer, key),
+    )
+
+
+@lru_cache(maxsize=1)
+def nemotron_checkers():
+    from verifiable_instructions import instructions, instructions_util
+    from verifiable_instructions.instructions_registry import INSTRUCTION_DICT
+
+    def words(text):
+        return [
+            token
+            for token in instructions_util.nltk.word_tokenize(text)
+            if any(char.isalnum() for char in token)
+        ]
+
+    class CountUnique(instructions.CountUniqueChecker):
+        def check_following(self, text):
+            tokens = words(text)
+            return len(tokens) == len(set(tokens))
+
+    class CountComposition(instructions.CountingCompositionChecker):
+        def check_following(self, text):
+            parts = re.split(r"(?m)^[ 	]*\*[ 	]+\*[ 	]+\*[ 	]*\r?$", text)
+            if parts and not parts[0].strip():
+                parts.pop(0)
+            if parts and not parts[-1].strip():
+                parts.pop()
+            args = self.get_instruction_args()
+            return len(parts) == 3 and all(
+                len(sentences) == args["n_sent"]
+                and all(
+                    len(words(sentence)) == args["n_words"] for sentence in sentences
+                )
+                for sentences in map(instructions_util.split_into_sentences, parts)
+            )
+
+    # NeMo Gym applies these corrections to the same pinned upstream registry.
+    return {
+        **INSTRUCTION_DICT,
+        "count:count_unique": CountUnique,
+        "count:counting_composition": CountComposition,
+    }
+
+
+def instruction_task(row, key, *, nemotron=False):
+    if nemotron:
+        registry = nemotron_checkers()
+    else:
+        from ifbench.instructions_registry import INSTRUCTION_DICT
+
+        registry = INSTRUCTION_DICT
+
+    meta = row.get("verifier_metadata") or row
+    prompt = meta["prompt"]
+    messages = row.get("responses_create_params", {}).get("input") or [
+        {"role": "user", "content": prompt}
+    ]
+    if not meta["instruction_id_list"]:
+        raise ValueError(f"Missing verifiable instructions for {key}")
+    checks = []
+    for name, kwargs in zip(meta["instruction_id_list"], meta["kwargs"], strict=True):
+        instruction = registry[name](name)
+        options = {k: v for k, v in (kwargs or {}).items() if v is not None}
+        if nemotron and name == "count:count_increment_word":
+            for option in ("keyword1", "keyword2"):
+                value = options.get(option)
+                if isinstance(value, list) and len(value) == 1:
+                    options[option] = value[0]
+        instruction.build_description(**options)
+        if "prompt" in (instruction.get_instruction_args() or {}):
+            instruction.build_description(prompt=prompt)
+        checks.append(instruction.check_following)
+
+    def score(text):
+        results = [bool(check(text)) for check in checks]
+        if meta.get("grading_mode") == "fraction":
+            return sum(results) / len(results)
+        return float(all(results))
+
+    return Task(key, messages, score)
+
+
+class ReasoningTasks:
+    def __init__(self, source):
+        from reasoning_gym import create_dataset
+
+        self.dataset = create_dataset(
+            source["task"],
+            size=source["size"],
+            seed=source["seed"],
+            **source.get("arguments", {}),
+        )
+        self.source = source
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        row = self.dataset[index]
+        prompt = row["question"] + ANSWER_FORMAT
+        key = f"{self.source['task']}:{self.source['seed'] + index}"
+        return Task(
+            key,
+            [{"role": "user", "content": prompt}],
+            lambda text: float(self.dataset.score_answer(final_answer(text), row) == 1),
+        )
+
+
+def source_identity(source):
+    if source["kind"] == "frozen":
+        path = Path(source["path"]) / "dataset.json"
+    elif "path" in source:
+        path = Path(source["path"])
+    else:
+        return identity(source)
+    return checksum(path)
+
+
+def load_source(source, tokenizer, model_path):
+    kind = source["kind"]
+    if kind == "reasoning_gym":
+        return ReasoningTasks(source)
+    rows = (
+        frozen_examples(source, model_path)
+        if kind == "frozen"
+        else raw_rows(source["path"])
+    )
+
+    def convert(row, key):
+        if kind in SFT_KINDS:
+            ids, labels = (
+                (row["input_ids"], row["labels"])
+                if kind == "frozen"
+                else encode_sft(tokenizer, row)
+            )
+            if (
+                len(ids) != len(labels)
+                or not ids
+                or labels[0] != IGNORE
+                or any(type(i) is not int or i < 0 or i >= len(tokenizer) for i in ids)
+                or any(y != IGNORE and y != x for x, y in zip(ids, labels, strict=True))
+                or all(y == IGNORE for y in labels)
+            ):
+                raise ValueError(f"Invalid SFT labels in {key}")
+            return Example(key, array("i", ids), array("i", labels))
+        if kind == "dapo_math":
+            return math_task(row, key)
+        if kind in {"nemotron_if", "ifbench"}:
+            return instruction_task(row, key, nemotron=kind == "nemotron_if")
+        return Task(
+            str(row["task_id"]),
+            [],
+            agent={
+                "url": source["url"],
+                "timeout": source.get("timeout", 30),
+                "max_turns": source.get("max_turns", 8),
+                "max_observation_tokens": source.get("max_observation_tokens", 512),
+            },
+        )
+
+    result = [
+        convert(row, str(row.get("request_id", row.get("id", index))))
+        for index, row in enumerate(rows)
+    ]
+    if not result or len({row.key for row in result}) != len(result):
+        raise ValueError(f"Empty dataset or duplicate IDs in {source['path']}")
+    return result
+
+
+def shuffled_indices(length, seed):
+    indices = list(range(length))
+    rng = random.Random(seed)
+    while True:
+        rng.shuffle(indices)
+        yield from indices
+
+
+def stage_batches(stage, datasets, seed, start=0):
+    width = stage["batch_size"]
+    schedule = source_schedule(stage["mix"], stage["steps"] * width, seed)
+    streams = {
+        name: shuffled_indices(
+            len(datasets[name]), hashlib.sha256(f"{seed}:{name}".encode()).digest()
+        )
+        for name in stage["mix"]
+    }
+    for name in schedule[: start * width]:
+        next(streams[name])
+    for offset in range(start * width, len(schedule), width):
+        yield [
+            (name, datasets[name][next(streams[name])])
+            for name in schedule[offset : offset + width]
+        ]

@@ -1,0 +1,81 @@
+version: 1
+seed: 8102
+model:
+  checkpoint: ../data/local-instruct-checkpoint
+  method: lora
+  activation_checkpointing: true
+  lora:
+    rank: 16
+    alpha: 32
+    targets: [q_proj, v_proj]
+
+datasets:
+  teacher-a: {kind: sft_jsonl, path: ../data/teacher-a.jsonl}
+  teacher-b: {kind: sft_jsonl, path: ../data/teacher-b.jsonl}
+  nemotron-if: {kind: nemotron_if, path: ../data/nemotron-train.jsonl}
+  dapo-math: {kind: dapo_math, path: ../data/dapo-train.parquet}
+  countdown:
+    kind: reasoning_gym
+    task: countdown
+    size: 2048
+    seed: 500
+    arguments: {min_numbers: 3, max_numbers: 5}
+  agentic:
+    kind: envscaler
+    path: ../data/envscaler-train.jsonl
+    url: http://127.0.0.1:8769
+    max_turns: 16
+    max_observation_tokens: 512
+  if-eval: {kind: ifbench, path: ../data/IFBench_test.jsonl}
+  math-eval: {kind: dapo_math, path: ../data/math-held-out.parquet}
+  countdown-eval:
+    kind: reasoning_gym
+    task: countdown
+    size: 64
+    seed: 5000
+    arguments: {min_numbers: 3, max_numbers: 5}
+  agentic-eval:
+    kind: envscaler
+    path: ../data/envscaler-eval.jsonl
+    url: http://127.0.0.1:8769
+    max_turns: 16
+    max_observation_tokens: 512
+
+stages:
+  - name: distillation
+    kind: sft
+    mix: {teacher-a: 0.7, teacher-b: 0.3}
+    steps: 30
+    batch_size: 10
+    micro_batch_size: 2
+    context: 2048
+    lr: 0.00005
+    schedule: cosine
+    warmup_steps: 3
+    checkpoint_every: 10
+  - name: verifiable-rl
+    kind: rl
+    mix: {nemotron-if: 0.4, dapo-math: 0.2, countdown: 0.3, agentic: 0.1}
+    steps: 50
+    batch_size: 5
+    micro_batch_size: 2
+    context: 8192
+    lr: 0.00002
+    schedule: linear
+    warmup_steps: 3
+    samples_per_prompt: 4
+    rollout_batch_size: 8
+    agent_rollout_batch_size: 2
+    agent_micro_batch_size: 1
+    logprob_backend: selected
+    max_new_tokens: 256
+    temperature: 0.9
+    clip_ratio: 0.2
+    update_epochs: 1
+    checkpoint_every: 10
+
+evaluations:
+  if-eval: {limit: 64, max_new_tokens: 512, context: 2048}
+  math-eval: {limit: 64, max_new_tokens: 512, context: 2048}
+  countdown-eval: {limit: 64, max_new_tokens: 256, context: 2048}
+  agentic-eval: {limit: 16, max_new_tokens: 256, context: 8192, batch_size: 2}
