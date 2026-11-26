@@ -63,7 +63,9 @@ the supported text architectures. The reference paths are `transformers` and
 `dense`.
 
 The runner evaluates the starting weights and each completed stage on
-the same evaluation cases. Read the results in `report.json` and the
+the same evaluation cases. Add `evaluate_at: [8, 32]` to score intermediate
+steps within a stage. The runner keeps the optimizer and training randomness
+across these evaluations. Read the results in `report.json` and the
 stage directories. Resume through the same command and output with
 `--resume`. Checkpoints preserve weights, optimizer, RNG, sources, and
 the next batch cursor. Stage outputs include either a local LoRA adapter

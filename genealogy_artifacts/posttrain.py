@@ -104,11 +104,32 @@ def restore_state(path, contract, params):
     return state
 
 
-def evaluate(model, tokenizer, recipe, datasets):
+def evaluate(model, tokenizer, recipe, datasets, *, phase):
+    python_rng = random.getstate()
+    devices = [model.device] if model.device.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=devices):
+            return evaluate_cases(model, tokenizer, recipe, datasets, phase)
+    finally:
+        random.setstate(python_rng)
+
+
+def evaluate_cases(model, tokenizer, recipe, datasets, phase):
     metrics = {}
     for name, spec in recipe.evaluations.items():
         count = min(spec["limit"], len(datasets[name]))
         tasks = [datasets[name][i] for i in range(count)]
+        print(
+            json.dumps(
+                {
+                    "event": "evaluation_started",
+                    "phase": phase,
+                    "dataset": name,
+                    "count": count,
+                }
+            ),
+            flush=True,
+        )
         trajectories = rollout(
             model,
             tokenizer,
@@ -126,6 +147,20 @@ def evaluate(model, tokenizer, recipe, datasets):
             "truncated": sum(item.truncated for item in trajectories),
             "generated_tokens": sum(sum(item.mask) for item in trajectories),
         }
+        print(
+            json.dumps(
+                {
+                    "event": "evaluation_finished",
+                    "phase": phase,
+                    "dataset": name,
+                    "count": count,
+                    "successes": metrics[name]["successes"],
+                    "mean_reward": metrics[name]["mean_reward"],
+                    "truncated": metrics[name]["truncated"],
+                }
+            ),
+            flush=True,
+        )
     return metrics
 
 
@@ -235,7 +270,9 @@ def run_locked(recipe, path, *, resume, device):
     else:
         report = {
             "recipe_sha256": recipe.digest,
-            "initial_evaluation": evaluate(model, tokenizer, recipe, sources),
+            "initial_evaluation": evaluate(
+                model, tokenizer, recipe, sources, phase="initial"
+            ),
             "stages": {},
         }
         stage_cursor, step_cursor = 0, 0
@@ -274,15 +311,30 @@ def run_locked(recipe, path, *, resume, device):
                 )
             entry = {"stage": name, "step": step + 1, "lr": lr, **metrics}
             stage_report["steps"].append(entry)
-            if (
-                stage["checkpoint_every"]
-                and (step + 1) % stage["checkpoint_every"] == 0
-            ):
-                save_state(checkpoint, contract, params, i, step + 1, report, optimizer)
             print(json.dumps(entry), flush=True)
+            step_number = step + 1
+            evaluation_due = step_number in stage.get("evaluate_at", ())
+            if evaluation_due:
+                evaluations = stage_report.setdefault("intermediate_evaluations", {})
+                evaluations[str(step_number)] = evaluate(
+                    model,
+                    tokenizer,
+                    recipe,
+                    sources,
+                    phase=f"{name}/{step_number}",
+                )
+            if evaluation_due or (
+                stage["checkpoint_every"]
+                and step_number % stage["checkpoint_every"] == 0
+            ):
+                save_state(
+                    checkpoint, contract, params, i, step_number, report, optimizer
+                )
         save_state(checkpoint, contract, params, i, stage["steps"], report, optimizer)
         stage_report["totals"] = aggregate(stage_report["steps"])
-        stage_report["evaluation"] = evaluate(model, tokenizer, recipe, sources)
+        stage_report["evaluation"] = evaluate(
+            model, tokenizer, recipe, sources, phase=name
+        )
         previous_eval = (
             report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
             if i

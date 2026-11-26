@@ -113,7 +113,7 @@ def validate_stage(step, datasets):
             "context",
             "lr",
         ),
-        COMMON.keys() | (RL.keys() if rl else set()),
+        COMMON.keys() | {"evaluate_at"} | (RL.keys() if rl else set()),
         scope="stage",
     )
     if not isinstance(step["name"], str) or not NAME.fullmatch(step["name"]):
@@ -135,6 +135,18 @@ def validate_stage(step, datasets):
         integer(step[key], key)
     integer(step["checkpoint_every"], "checkpoint_every", 0)
     integer(step["warmup_steps"], "warmup_steps", 0)
+    if "evaluate_at" in step:
+        checkpoints = step["evaluate_at"]
+        if (
+            not isinstance(checkpoints, list)
+            or any(
+                type(point) is not int or not 0 < point < step["steps"]
+                for point in checkpoints
+            )
+            or len(set(checkpoints)) != len(checkpoints)
+        ):
+            raise ValueError("evaluate_at requires distinct steps before the stage end")
+        step["evaluate_at"] = sorted(checkpoints)
     number(step["lr"], "lr", exclusive=True)
     number(step["weight_decay"], "weight_decay")
     number(step["max_grad_norm"], "max_grad_norm", exclusive=True)
@@ -238,6 +250,8 @@ def read_posttrain_recipe(path):
     evaluations = raw.get("evaluations", {})
     if not isinstance(evaluations, dict):
         raise ValueError("evaluations must be a mapping")
+    if any(step.get("evaluate_at") for step in stages) and not evaluations:
+        raise ValueError("evaluate_at requires at least one evaluation dataset")
     training_sources = {name for step in stages for name in step["mix"]}
     for name, spec in evaluations.items():
         fields(

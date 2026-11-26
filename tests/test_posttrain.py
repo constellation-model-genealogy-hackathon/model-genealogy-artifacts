@@ -142,8 +142,9 @@ datasets:
 stages:
   - {name: sft-pass, kind: sft, mix: {sft: 1}, steps: 1, batch_size: 1,
      micro_batch_size: 1, context: 128, lr: 0.005}
-  - {name: rl-pass, kind: rl, mix: {rl: 1}, steps: 1, batch_size: 1, max_new_tokens: 2,
-     micro_batch_size: 2, context: 128, lr: 0.001, samples_per_prompt: 2}
+  - {name: rl-pass, kind: rl, mix: {rl: 1}, steps: 2, batch_size: 1, max_new_tokens: 2,
+     micro_batch_size: 2, context: 128, lr: 0.001, samples_per_prompt: 2,
+     evaluate_at: [1]}
 evaluations:
   eval: {limit: 1, max_new_tokens: 2, context: 128}
 """)
@@ -151,7 +152,12 @@ evaluations:
     report = run(recipe, tmp_path / "out", device="cpu")
     assert report["initial_evaluation"]["eval"]["count"] == 1
     assert report["stages"]["sft-pass"]["totals"]["sft"]["examples"] == 1
-    assert report["stages"]["rl-pass"]["totals"]["rl"]["episodes"] == 2
+    stage = report["stages"]["rl-pass"]
+    assert stage["totals"]["rl"]["episodes"] == 4
+    assert (
+        stage["intermediate_evaluations"]["1"]["eval"]["task_ids"]
+        == (report["initial_evaluation"]["eval"]["task_ids"])
+    )
     assert (tmp_path / "out/rl-pass/adapter_model.safetensors").is_file()
     assert run(recipe, tmp_path / "out", resume=True, device="cpu") == report
     path.write_text(path.read_text().replace("mix: {sft: 1}", "mix: {sft: 0.5}"))
@@ -386,3 +392,23 @@ def test_rollout_bucketing_keeps_agent_prompts_out_of_text_batches():
     assert list(
         rollout_batches(tasks, {"rollout_batch_size": 3, "agent_rollout_batch_size": 2})
     ) == [[0, 2, 4], [6], [1, 3], [5]]
+
+
+def test_evaluation_preserves_rollout_randomness(checkpoint, monkeypatch):
+    import random
+
+    from genealogy_artifacts import posttrain
+
+    _, tokenizer, model = checkpoint
+    python_before = random.getstate()
+    torch_before = torch.get_rng_state()
+
+    def score(*args):
+        random.random()
+        torch.rand(2)
+        return {"held": {}}
+
+    monkeypatch.setattr(posttrain, "evaluate_cases", score)
+    assert posttrain.evaluate(model, tokenizer, None, {}, phase="rl/4") == {"held": {}}
+    assert random.getstate() == python_before
+    assert torch.equal(torch.get_rng_state(), torch_before)
