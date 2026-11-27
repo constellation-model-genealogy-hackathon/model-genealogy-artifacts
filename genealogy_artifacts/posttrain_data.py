@@ -6,6 +6,7 @@ import random
 import re
 from array import array
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable
@@ -20,6 +21,17 @@ from .tokenization import IGNORE
 
 ANSWER_FORMAT = "\nOn the final line, write Answer: followed by the answer."
 FINAL = re.compile(r"(?im)^\s*(?:final\s+)?answer:\s*([^\n]+)")
+MATH_ANSWER_LABEL = re.compile(r"(?i)\b(?:final[ \t]+)?answer[ \t]*:(?:\*\*)?\s*")
+LATEX_ANSWER_LABEL = re.compile(r"\\text\{\s*((?:final\s+)?answer)\s*:\s*\}", re.I)
+LATEX_UNITS = re.compile(r"\\text\{([A-Za-z -]+)\}")
+NUMERIC_VALUE = r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+NUMERIC_ANSWER = re.compile(
+    rf"({NUMERIC_VALUE})(?:[ \t]+(?:cents?|dollars?|seconds?|minutes?|hours?|days?|"
+    r"weeks?|months?|years?|gallons?|lit(?:er|re)s?|meters?|feet|inches?|"
+    r"miles?|pounds?|kilograms?))?\.?",
+    re.IGNORECASE,
+)
+MATH_DELIMITERS = re.compile(r"^(?:\\[\[(]|\\?\$)+\s*|\s*(?:\\[\])]|\\?\$)+$")
 
 
 @dataclass
@@ -106,10 +118,22 @@ def final_answer(text):
 
 
 def math_reward(text, answer, key):
-    guess = final_answer(text)
+    labelled_text = LATEX_ANSWER_LABEL.sub(r"\1:", text)
+    labels = list(MATH_ANSWER_LABEL.finditer(labelled_text))
+    if labels:
+        field = labelled_text[labels[-1].end() :].split("\n", 1)[0]
+        guess = final_box(field) or field
+    else:
+        guess = final_answer(text)
+    guess = guess.strip().strip("*").strip()
     direct = integer_grade(guess, answer)
     if direct is not None:
         return float(direct)
+    if re.fullmatch(NUMERIC_VALUE, answer):
+        field = LATEX_UNITS.sub(r" \1", MATH_DELIMITERS.sub("", guess)).strip()
+        if numeric := NUMERIC_ANSWER.fullmatch(field):
+            value = Decimal(numeric[1].replace(",", ""))
+            return float(value == Decimal(answer.replace(",", "")))
     if not guess or (integer_grade(answer, answer) is True and guess.isalpha()):
         return 0.0
     success, _ = grade_math(guess, answer, key)

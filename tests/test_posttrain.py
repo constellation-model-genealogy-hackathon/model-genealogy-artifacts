@@ -412,3 +412,23 @@ def test_evaluation_preserves_rollout_randomness(checkpoint, monkeypatch):
     assert posttrain.evaluate(model, tokenizer, None, {}, phase="rl/4") == {"held": {}}
     assert random.getstate() == python_before
     assert torch.equal(torch.get_rng_state(), torch_before)
+
+
+@pytest.mark.parametrize(
+    ("response", "reference", "reward"),
+    [
+        ("The total is 700.\n**Answer: 700**", "700", 1),
+        ("**Final answer:** 15", "15", 1),
+        ("**Answer:**\n15", "15", 1),
+        ("Answer: 12 dollars", "12", 1),
+        ("Answer: $1,200.00", "1200", 1),
+        (r"\[ \text{Answer: } 2000 \text{ gallons} \]", "2000", 1),
+        ("On the final line, the answer is: Answer: 500", "500", 1),
+        ("First we obtain \\boxed{7}.\nAnswer: 8", "7", 0),
+        ("Answer: 11 minutes", "12", 0),
+    ],
+)
+def test_math_reward_normalizes_final_numeric_answer(response, reference, reward):
+    from genealogy_artifacts.posttrain_data import math_reward
+
+    assert math_reward(response, reference, "word-problem") == reward
