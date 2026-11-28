@@ -21,9 +21,17 @@ zero3 = ["deepspeed==0.20.0"]
 fused-loss = ["liger-kernel==0.8.5; sys_platform == 'linux'"]
 serving = ["transformers[serving] @ https://github.com/swiss-ai/transformers/archive/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884.tar.gz"]
 
+posttrain = [
+  "reasoning-gym==0.1.25",
+  "math-verify==0.8.0",
+  "ifbench @ https://github.com/allenai/IFBench/archive/488918665d53f867fa908a293769ec6e71e74aec.tar.gz",
+  "verifiable-instructions @ https://github.com/abukharin-nv/verifiable-instructions/archive/f46a5ac87b1400a4f8973039844b6be9b56e3faf.tar.gz",
+]
+
 [project.scripts]
 synth = "genealogy_artifacts.synth:main"
 distill = "genealogy_artifacts.distill:main"
+posttrain = "genealogy_artifacts.posttrain:main"
 
 [build-system]
 requires = ["setuptools>=77"]

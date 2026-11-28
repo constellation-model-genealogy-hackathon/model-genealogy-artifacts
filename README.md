@@ -4,6 +4,75 @@ Private organizer repository for synthetic data, full-weight and LoRA hard
 distillation, and blind Hugging Face text exports. `configs/cohort-v1.yaml`
 drives the cohort workflow. [Review the proposed cohort](COHORT_REVIEW.md).
 
+## Staged post-training recipes
+
+[The example recipe](configs/posttrain.example.yaml) defines an ordered list of
+SFT and grouped RL stages. Every stage starts from the previous stage's
+weights and creates a new optimizer and schedule. Configure mixtures as
+fractions summing to 1. SFT allocates example exposures by these fractions.
+RL allocates prompt groups and samples the configured number of completions
+per group. The report records the realized per-source exposures and token
+counts. When a source exhausts its rows it starts a new seeded shuffle.
+
+```bash
+uv sync --locked --python 3.11 --extra posttrain
+uv run python -m nltk.downloader punkt_tab averaged_perceptron_tagger_eng
+uv run posttrain configs/posttrain.example.yaml --validate
+uv run posttrain configs/posttrain.example.yaml --out outputs/posttrain
+```
+
+Paths are relative to the recipe. Set `model.checkpoint` to a local
+Hugging Face safetensors checkpoint with a chat template. The single-device
+runner supports LoRA or full updates. LoRA keeps the trainable adapter and
+optimizer in FP32 on a BF16 model. SFT JSONL accepts a `prompt` and
+`completion` pair or a `messages` conversation. A `frozen` source takes
+an existing frozen shard directory and its approved `approved_recipe_sha256`
+with the exact tokenizer that produced the stored masks.
+
+- `nemotron_if` uses the [NVIDIA training JSONL](https://huggingface.co/datasets/nvidia/Nemotron-RL-instruction_following).
+  `ifbench` uses the released IFBench test JSONL for separate evaluation.
+- `dapo_math` reads [processed DAPO](https://huggingface.co/datasets/open-r1/DAPO-Math-17k-Processed)
+  Parquet or JSONL. Select a training split and separate evaluation data, and
+  screen for prompt overlap when using other math corpora.
+- `reasoning_gym` supports `chain_sum` and `countdown` with a seed, size,
+  and optional generator arguments. Use disjoint seeds for training and
+  evaluation. Countdown checks the arithmetic syntax and operand counts
+  before calling the upstream verifier.
+- `envscaler` reads released scenario IDs from local JSON or JSONL. Start
+  the loopback worker with a bundle containing `tasks.json` and
+  `environments.json` keyed by environment ID. Include published
+  task rows with their checklists and the corresponding published
+  [environment metadata](https://huggingface.co/datasets/XXHStudyHard/EnvScaler-191-Env).
+  Point `--upstream` at the [pinned EnvScaler source](https://github.com/RUC-NLPIR/EnvScaler/tree/7ab81e557c5992d62d4533e81bfec3d2ca0ae24b/interact_with_env).
+  The worker
+  executes scenarios in a network-disabled Docker container and
+  scores the state through EnvScaler's published verifier.
+
+```bash
+uv run python -m genealogy_artifacts.envscaler_worker \
+  --bundle data/envscaler-bundle --upstream data/EnvScaler/interact_with_env
+```
+
+Each RL batch uses group-normalized rewards and a clipped policy objective.
+With one update epoch, the first policy forward provides the old log
+probabilities without a separate scoring pass. Tool observations are
+context tokens and receive zero policy-loss weight. The runner records
+rollout and policy update time, truncation counts, and groups with
+varying rewards. `steps` counts rollout batches even when all samples
+in a batch tie. Use `rollout_backend: cached` to prefill identical prompts once
+and `logprob_backend: selected` to project only supervised positions on
+the supported text architectures. The reference paths are `transformers` and
+`dense`.
+
+The runner evaluates the starting weights and each completed stage on
+the same evaluation cases. Add `evaluate_at: [8, 32]` to score intermediate
+steps within a stage. The runner keeps the optimizer and training randomness
+across these evaluations. Read the results in `report.json` and the
+stage directories. Resume through the same command and output with
+`--resume`. Checkpoints preserve weights, optimizer, RNG, sources, and
+the next batch cursor. Stage outputs include either a local LoRA adapter
+or full Hugging Face weights.
+
 ## Set up and review
 
 ```sh
