@@ -382,6 +382,36 @@ def test_reasoning_generator_has_finite_index_range():
     assert [task.key for task in tasks] == ["countdown:40", "countdown:41"]
 
 
+def test_reasoning_rejects_tasks_outside_supported_set():
+    from genealogy_artifacts.posttrain_data import ReasoningTasks
+
+    with pytest.raises(ValueError, match="Unsupported Reasoning Gym task"):
+        ReasoningTasks({"task": "simple_equations", "size": 1, "seed": 40})
+
+
+def test_countdown_checks_syntax_and_operands_before_scoring(monkeypatch):
+    pytest.importorskip("reasoning_gym")
+    from genealogy_artifacts.posttrain_data import ReasoningTasks
+
+    source = ReasoningTasks({"task": "countdown", "size": 1, "seed": 40})
+    row = source.dataset[0]
+    task = source[0]
+    solution = row["answer"]
+    assert task.score(f"Answer: {solution}") == 1
+    calls = []
+
+    def score(answer, _row):
+        calls.append(answer)
+        return 1.0
+
+    monkeypatch.setattr(source.dataset, "score_answer", score)
+    assert task.score(f"Answer: {solution}") == 1
+    assert task.score(f"Answer: {solution} + 0") == 0
+    assert task.score(f"Answer: {solution} ** 2") == 0
+    assert task.score("Answer: incomplete arithmetic") == 0
+    assert calls == [solution]
+
+
 def test_rollout_bucketing_keeps_agent_prompts_out_of_text_batches():
     from genealogy_artifacts.posttrain_data import Task
     from genealogy_artifacts.posttrain_rollouts import rollout_batches

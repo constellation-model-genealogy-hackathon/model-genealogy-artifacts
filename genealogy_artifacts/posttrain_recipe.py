@@ -54,6 +54,7 @@ SOURCES = {
     "envscaler": (("path", "url"), ("timeout", "max_turns", "max_observation_tokens")),
 }
 SFT_KINDS = {"frozen", "sft_jsonl"}
+REASONING_GYM_TASKS = ("chain_sum", "countdown")
 COMMON = {
     "schedule": "constant",
     "warmup_steps": 0,
@@ -181,6 +182,12 @@ def validate_stage(step, datasets):
     return step
 
 
+def validate_reasoning_task(task):
+    if task not in REASONING_GYM_TASKS:
+        supported = ", ".join(REASONING_GYM_TASKS)
+        raise ValueError(f"Unsupported Reasoning Gym task {task!r}. Use {supported}.")
+
+
 def read_posttrain_recipe(path):
     path = Path(path).resolve()
     raw = yaml.load(path.read_text(), Loader=UniqueYaml)
@@ -238,6 +245,7 @@ def read_posttrain_recipe(path):
             if "timeout" in source:
                 number(source["timeout"], f"{name}.timeout", exclusive=True)
         if source["kind"] == "reasoning_gym":
+            validate_reasoning_task(source["task"])
             integer(source["size"], f"{name}.size")
             integer(source["seed"], f"{name}.seed", 0)
             if not isinstance(source.get("arguments", {}), dict):

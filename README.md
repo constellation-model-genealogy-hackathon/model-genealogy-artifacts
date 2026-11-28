@@ -34,8 +34,10 @@ with the exact tokenizer that produced the stored masks.
 - `dapo_math` reads [processed DAPO](https://huggingface.co/datasets/open-r1/DAPO-Math-17k-Processed)
   Parquet or JSONL. Select a training split and separate evaluation data, and
   screen for prompt overlap when using other math corpora.
-- `reasoning_gym` takes a task, seed, size, and optional generator arguments.
-  Use disjoint seeds for training and evaluation.
+- `reasoning_gym` supports `chain_sum` and `countdown` with a seed, size,
+  and optional generator arguments. Use disjoint seeds for training and
+  evaluation. Countdown checks the arithmetic syntax and operand counts
+  before calling the upstream verifier.
 - `envscaler` reads released scenario IDs from local JSON or JSONL. Start
   the loopback worker with a bundle containing `tasks.json` and
   `environments.json` keyed by environment ID. Include published

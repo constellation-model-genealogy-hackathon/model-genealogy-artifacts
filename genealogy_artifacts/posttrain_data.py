@@ -5,6 +5,7 @@ import json
 import random
 import re
 from array import array
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
@@ -15,7 +16,7 @@ import pyarrow.parquet as pq
 
 from .frozen import checked_dataset, frozen_rows
 from .math_scoring import final_box, grade_math, integer_grade
-from .posttrain_recipe import SFT_KINDS, source_schedule
+from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
 from .recipe import checksum, identity, require_approval
 from .tokenization import IGNORE
 
@@ -237,6 +238,7 @@ def instruction_task(row, key, *, nemotron=False):
 
 class ReasoningTasks:
     def __init__(self, source):
+        validate_reasoning_task(source["task"])
         from reasoning_gym import create_dataset
 
         self.dataset = create_dataset(
@@ -256,11 +258,22 @@ class ReasoningTasks:
         row = self.dataset[index]
         prompt = row["question"] + ANSWER_FORMAT
         key = f"{self.source['task']}:{self.source['seed'] + index}"
-        return Task(
-            key,
-            [{"role": "user", "content": prompt}],
-            lambda text: float(self.dataset.score_answer(final_answer(text), row) == 1),
-        )
+
+        def score(text):
+            answer = final_answer(text)
+            # The upstream Countdown verifier parses an expression. Permit only
+            # the task's arithmetic syntax and supplied integer operands.
+            if self.source["task"] == "countdown" and (
+                not re.fullmatch(r"[0-9()+*/\s-]+", answer)
+                or "**" in answer
+                or "//" in answer
+                or Counter(re.findall(r"[0-9]+", answer))
+                != Counter(map(str, row["metadata"]["numbers"]))
+            ):
+                return 0.0
+            return float(self.dataset.score_answer(answer, row) == 1)
+
+        return Task(key, [{"role": "user", "content": prompt}], score)
 
 
 def source_identity(source):
