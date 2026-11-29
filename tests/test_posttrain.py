@@ -635,23 +635,47 @@ def test_pissa_initialization_and_portable_reload(tmp_path, checkpoint, monkeypa
         load_adapter(base, tmp_path / "out/supervised", relocated)
 
 
-def test_nested_safetensors_shards_are_bound_on_load_and_resume(tmp_path, checkpoint):
+@pytest.mark.parametrize("layout", ["nested-shards", "explicit-index", "explicit-file"])
+def test_safetensors_layout_is_bound_on_load_and_resume(tmp_path, checkpoint, layout):
     _, tokenizer, base = checkpoint
     path = tmp_path / "sharded"
-    base.save_pretrained(path, max_shard_size="1KB")
+    base.save_pretrained(
+        path, max_shard_size="1KB" if layout != "explicit-file" else "1GB"
+    )
     tokenizer.save_pretrained(path)
-    index_path = path / "model.safetensors.index.json"
-    index = json.loads(index_path.read_text())
-    weight_map = index["weight_map"]
     nested = path / "weights"
     nested.mkdir()
-    for filename in sorted(set(weight_map.values())):
-        (path / filename).rename(nested / filename)
-    index["weight_map"] = {
-        name: f"weights/{filename}" for name, filename in weight_map.items()
-    }
-    index_path.write_text(json.dumps(index))
-    assert not list(path.glob("*.safetensors"))
+    config_path = path / "config.json"
+    config = json.loads(config_path.read_text())
+    name = "lm_head.weight"
+    if layout == "explicit-file":
+        relative_shard = "weights/alternate.safetensors"
+        shutil.copyfile(path / "model.safetensors", path / relative_shard)
+        config["transformers_weights"] = relative_shard
+        config_path.write_text(json.dumps(config))
+        files = {relative_shard}
+    else:
+        index_path = path / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        weight_map = index["weight_map"]
+        for filename in sorted(set(weight_map.values())):
+            (path / filename).rename(nested / filename)
+        index["weight_map"] = {
+            name: f"weights/{filename}" for name, filename in weight_map.items()
+        }
+        relative_shard = index["weight_map"][name]
+        files = set(index["weight_map"].values())
+        if layout == "explicit-index":
+            config_path.write_text(
+                json.dumps({**config, "configuration_files": ["config.5.0.0.json"]})
+            )
+            config["transformers_weights"] = "weights/chosen.safetensors.index.json"
+            (path / "config.5.0.0.json").write_text(json.dumps(config))
+            index_path.unlink()
+            index_path = path / config["transformers_weights"]
+            files.add(config["transformers_weights"])
+        index_path.write_text(json.dumps(index))
+        assert not list(path.glob("*.safetensors"))
     recipe = read_posttrain_recipe(
         sft_recipe(tmp_path, "checkpoint: sharded, lora: {r: 2, init: pissa}")
     )
@@ -659,11 +683,17 @@ def test_nested_safetensors_shards_are_bound_on_load_and_resume(tmp_path, checkp
     run(recipe, output, device="cpu")
     adapter = output / "supervised"
     stored = json.loads((adapter / "adapter_config.json").read_text())
-    assert set(index["weight_map"].values()) <= stored["base"].keys()
+    assert files <= stored["base"].keys()
     load_adapter(AutoModelForCausalLM.from_pretrained(path), adapter, path)
 
-    name = "lm_head.weight"
-    shard = path / index["weight_map"][name]
+    if layout == "explicit-file":
+        full = read_posttrain_recipe(sft_recipe(tmp_path, "checkpoint: sharded"))
+        full_output = tmp_path / "full"
+        run(full, full_output, device="cpu")
+        tuned = AutoModelForCausalLM.from_pretrained(full_output / "supervised")
+        assert not torch.equal(base.lm_head.weight, tuned.lm_head.weight)
+
+    shard = path / relative_shard
     tensors = load_file(shard)
     tensors[name] = tensors[name] + 1
     save_file(tensors, shard, metadata={"format": "pt"})

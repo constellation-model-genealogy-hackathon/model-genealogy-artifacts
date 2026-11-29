@@ -46,6 +46,9 @@ def load_base_policy(settings, device):
         use_safetensors=True,
         dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
+    # Full stage exports save new weights under the standard filenames.
+    if getattr(model.config, "transformers_weights", None) is not None:
+        model.config.transformers_weights = None
     if settings["activation_checkpointing"]:
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}

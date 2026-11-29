@@ -149,32 +149,44 @@ def initial_adapter_factors(model):
     }
 
 
+def checkpoint_file(directory, name, suffixes):
+    if not isinstance(name, str):
+        raise ValueError(f"Invalid checkpoint filename: {name!r}")
+    relative = Path(name)
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or not name.endswith(suffixes)
+        or not (directory / relative).is_file()
+    ):
+        raise ValueError(f"Invalid checkpoint filename: {name}")
+    return relative
+
+
 def base_identity(checkpoint):
     """Content identity used by staged post-training checkpoints and adapters."""
+    from transformers import PreTrainedConfig
+
     path = Path(checkpoint)
-    weights = path / "model.safetensors"
-    index = path / "model.safetensors.index.json"
-    if not (path / "config.json").is_file() or not (
-        weights.is_file() or index.is_file()
-    ):
+    if not (path / "config.json").is_file():
         raise ValueError("Use a local Hugging Face checkpoint with safetensors weights")
+    config, _ = PreTrainedConfig.get_config_dict(path, local_files_only=True)
+    name = config.get("transformers_weights")
+    if name is None:
+        name = "model.safetensors"
+        if not (path / name).is_file():
+            name = "model.safetensors.index.json"
+    weights = checkpoint_file(path, name, (".safetensors", ".safetensors.index.json"))
     files = {
         p.name: p
         for p in path.iterdir()
         if p.is_file() and p.suffix in {".json", ".jinja", ".safetensors", ".txt"}
     }
-    if not weights.is_file():
-        for name in set(read_json(index)["weight_map"].values()):
-            relative = Path(name)
-            shard = path / relative
-            if (
-                relative.is_absolute()
-                or ".." in relative.parts
-                or relative.suffix != ".safetensors"
-                or not shard.is_file()
-            ):
-                raise ValueError(f"Invalid checkpoint shard: {name}")
-            files[relative.as_posix()] = shard
+    files[weights.as_posix()] = path / weights
+    if name.endswith(".safetensors.index.json"):
+        for shard in set(read_json(path / weights)["weight_map"].values()):
+            relative = checkpoint_file(path, shard, (".safetensors",))
+            files[relative.as_posix()] = path / relative
     return {name: checksum(files[name]) for name in sorted(files)}
 
 
