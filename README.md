@@ -12,7 +12,12 @@ weights and creates a new optimizer and schedule. Configure mixtures as
 fractions summing to 1. SFT allocates example exposures by these fractions.
 RL allocates prompt groups and samples the configured number of completions
 per group. The report records the realized per-source exposures and token
-counts. When a source exhausts its rows it starts a new seeded shuffle.
+counts. Each source is sampled without replacement within a pass and
+reshuffled before the next pass. The `stage_dataset_quotas` launch event
+reports per-source draws, full epochs, and rows in the partial pass. It also
+reports draws remaining on resume. RL epochs count prompt draws, with
+rollout quotas reported separately. A dataset's optional `num_samples`
+asserts its exact size during `--validate` and launch.
 
 ```bash
 uv sync --locked --python 3.11 --extra posttrain
@@ -22,10 +27,24 @@ uv run posttrain configs/posttrain.example.yaml --out outputs/posttrain
 ```
 
 Paths are relative to the recipe. Set `model.checkpoint` to a local
-Hugging Face safetensors checkpoint with a chat template. The single-device
-runner supports LoRA or full updates. LoRA keeps the trainable adapter and
-optimizer in FP32 on a BF16 model. SFT JSONL accepts a `prompt` and
-`completion` pair or a `messages` conversation. A `frozen` source takes
+Hugging Face safetensors checkpoint with a chat template. Version 2 recipes
+default to full fine-tuning when `model.lora` is omitted or null. Set it to
+a mapping to enable LoRA. An empty mapping selects `r: 16`, `alpha: 32`,
+`targets: [q_proj, v_proj]`, and `init: random`. Random initialization uses
+random A and zero B. Set `init: pissa` to initialize from the top singular
+components of each projection in FP32. The portable PiSSA adapter stores the
+initial and trained factors. Load a staged adapter with
+`genealogy_artifacts.lora.load_adapter(model, adapter_dir, checkpoint)`,
+where `model` is loaded from the original checkpoint.
+LoRA keeps the trainable adapter and optimizer in FP32 on a BF16 model.
+
+To migrate a version 1 recipe, set `version: 2` and remove `model.method`.
+To preserve implicit LoRA, add `lora: {}` under `model`, or keep the
+existing mapping and rename its `rank` key to `r`. Use a new output directory for the migrated
+recipe.
+
+SFT JSONL accepts a `prompt` and `completion` pair or a `messages`
+conversation. A `frozen` source takes
 an existing frozen shard directory and its approved `approved_recipe_sha256`
 with the exact tokenizer that produced the stored masks.
 

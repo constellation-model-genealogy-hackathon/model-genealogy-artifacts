@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .lora import TARGETS
 from .recipe import identity
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -53,6 +54,12 @@ SOURCES = {
     "reasoning_gym": (("task", "size", "seed"), ("arguments",)),
     "envscaler": (("path", "url"), ("timeout", "max_turns", "max_observation_tokens")),
 }
+LORA_DEFAULTS = {
+    "r": 16,
+    "alpha": 32,
+    "targets": ["q_proj", "v_proj"],
+    "init": "random",
+}
 SFT_KINDS = {"frozen", "sft_jsonl"}
 REASONING_GYM_TASKS = ("chain_sum", "countdown")
 COMMON = {
@@ -91,6 +98,7 @@ class PostTrainRecipe:
         stages = [{**step, "mix": list(step["mix"].items())} for step in self.stages]
         return identity(
             {
+                "version": 2,
                 "model": self.model,
                 "seed": self.seed,
                 "datasets": self.datasets,
@@ -191,36 +199,65 @@ def validate_reasoning_task(task):
 def read_posttrain_recipe(path):
     path = Path(path).resolve()
     raw = yaml.load(path.read_text(), Loader=UniqueYaml)
+    if (
+        isinstance(raw, dict)
+        and type(raw.get("version")) is int
+        and raw["version"] == 1
+    ):
+        raise ValueError(
+            "Post-training recipe version 1 must migrate to version: 2. "
+            "Remove model.method. To keep LoRA, set model.lora to a mapping "
+            "(use {} for defaults) and rename model.lora.rank to r. "
+            "For full fine-tuning, omit model.lora or set it to null."
+        )
     fields(
         raw,
         ("version", "model", "datasets", "stages"),
         ("seed", "evaluations"),
         scope="recipe",
     )
-    if type(raw["version"]) is not int or raw["version"] != 1:
-        raise ValueError("Unsupported post-training recipe version")
+    if type(raw["version"]) is not int or raw["version"] != 2:
+        raise ValueError("Unsupported post-training recipe version. Use version: 2.")
     model = raw["model"]
+    if isinstance(model, dict) and "method" in model:
+        raise ValueError(
+            "Remove model.method. Set model.lora to a mapping for LoRA, "
+            "or omit it or use null for full fine-tuning."
+        )
     fields(
         model,
         ("checkpoint",),
-        ("method", "lora", "activation_checkpointing"),
+        ("lora", "activation_checkpointing"),
         scope="model",
     )
-    model = {"method": "lora", "activation_checkpointing": False, **model}
-    if model["method"] not in ("lora", "full") or not isinstance(
-        model["checkpoint"], str
-    ):
-        raise ValueError("model requires a checkpoint and method lora or full")
+    model = {"lora": None, "activation_checkpointing": False, **model}
+    if not isinstance(model["checkpoint"], str) or not model["checkpoint"]:
+        raise ValueError("model.checkpoint must be a nonempty path")
     model["checkpoint"] = str((path.parent / model["checkpoint"]).resolve())
     if type(model["activation_checkpointing"]) is not bool:
         raise ValueError("activation_checkpointing must be boolean")
-    if model["method"] == "lora":
-        model.setdefault(
-            "lora", {"rank": 16, "alpha": 32.0, "targets": ["q_proj", "v_proj"]}
-        )
-        fields(model["lora"], ("rank", "alpha", "targets"), scope="model.lora")
-    elif "lora" in model:
-        raise ValueError("model.lora requires method lora")
+    if (lora := model["lora"]) is not None:
+        if not isinstance(lora, dict):
+            raise ValueError("model.lora must be a mapping or null")
+        if "rank" in lora:
+            raise ValueError("Rename model.lora.rank to model.lora.r")
+        fields(lora, optional=LORA_DEFAULTS, scope="model.lora")
+        lora = {**LORA_DEFAULTS, **lora}
+        integer(lora["r"], "model.lora.r")
+        number(lora["alpha"], "model.lora.alpha", exclusive=True)
+        targets = lora["targets"]
+        if (
+            not isinstance(targets, list)
+            or not targets
+            or any(target not in TARGETS for target in targets)
+            or len(set(targets)) != len(targets)
+        ):
+            raise ValueError(
+                "model.lora.targets must list distinct supported projections"
+            )
+        if lora["init"] not in ("random", "pissa"):
+            raise ValueError("model.lora.init must be random or pissa")
+        model["lora"] = lora
     seed = raw.get("seed", 0)
     integer(seed, "seed", 0)
     datasets = raw["datasets"]
@@ -232,7 +269,9 @@ def read_posttrain_recipe(path):
         if not isinstance(source, dict) or source.get("kind") not in SOURCES:
             raise ValueError(f"Unsupported dataset kind for {name}")
         required, optional = SOURCES[source["kind"]]
-        fields(source, ("kind", *required), optional, scope=name)
+        fields(source, ("kind", *required), {*optional, "num_samples"}, scope=name)
+        if "num_samples" in source:
+            integer(source["num_samples"], f"{name}.num_samples", 0)
         if "path" in source:
             source["path"] = str((path.parent / source["path"]).resolve())
         if source["kind"] == "envscaler":

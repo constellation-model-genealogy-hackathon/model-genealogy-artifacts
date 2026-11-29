@@ -14,10 +14,10 @@ from typing import Callable
 
 import pyarrow.parquet as pq
 
-from .frozen import checked_dataset, frozen_rows
+from .frozen import checked_dataset, frozen_rows, frozen_shards
 from .math_scoring import final_box, grade_math, integer_grade
 from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
-from .recipe import checksum, identity, require_approval
+from .recipe import checksum, identity, read_json, require_approval
 from .tokenization import IGNORE
 
 ANSWER_FORMAT = "\nOn the final line, write Answer: followed by the answer."
@@ -90,7 +90,10 @@ def raw_rows(path):
         for batch in pq.ParquetFile(path).iter_batches():
             yield from batch.to_pylist()
     elif path.suffix == ".json":
-        yield from json.loads(path.read_text())
+        rows = json.loads(path.read_text())
+        if not isinstance(rows, list):
+            raise ValueError(f"Expected a JSON array in {path}")
+        yield from rows
     elif path.suffix == ".jsonl":
         with path.open() as handle:
             for line in handle:
@@ -98,6 +101,39 @@ def raw_rows(path):
                     yield json.loads(line)
     else:
         raise ValueError(f"Unsupported dataset file {path}")
+
+
+def source_count(source):
+    if source["kind"] == "reasoning_gym":
+        return source["size"]
+    path = Path(source["path"])
+    if source["kind"] == "frozen":
+        report = read_json(path / "dataset.json")
+        return sum(
+            pq.ParquetFile(shard).metadata.num_rows
+            for shard, _ in frozen_shards(path, report)
+        )
+    if path.suffix == ".parquet":
+        return pq.ParquetFile(path).metadata.num_rows
+    if path.suffix == ".jsonl":
+        with path.open() as handle:
+            return sum(bool(line.strip()) for line in handle)
+    return sum(1 for _ in raw_rows(path))
+
+
+def check_source_count(name, source, observed):
+    expected = source["num_samples"]
+    if expected != observed:
+        raise ValueError(
+            f"Dataset {name!r} num_samples mismatch: expected {expected}, "
+            f"observed {observed}"
+        )
+
+
+def validate_source_counts(datasets):
+    for name, source in datasets.items():
+        if "num_samples" in source:
+            check_source_count(name, source, source_count(source))
 
 
 def frozen_examples(source, model_path):
@@ -345,9 +381,10 @@ def shuffled_indices(length, seed):
         yield from indices
 
 
-def stage_batches(stage, datasets, seed, start=0):
+def stage_batches(stage, datasets, seed, start=0, *, schedule=None):
     width = stage["batch_size"]
-    schedule = source_schedule(stage["mix"], stage["steps"] * width, seed)
+    if schedule is None:
+        schedule = source_schedule(stage["mix"], stage["steps"] * width, seed)
     streams = {
         name: shuffled_indices(
             len(datasets[name]), hashlib.sha256(f"{seed}:{name}".encode()).digest()

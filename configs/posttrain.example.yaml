@@ -1,13 +1,11 @@
-version: 1
+version: 2
 seed: 8102
 model:
   checkpoint: ../data/local-instruct-checkpoint
-  method: lora
   activation_checkpointing: true
-  lora:
-    rank: 16
-    alpha: 32
-    targets: [q_proj, v_proj]
+  lora: null  # Omit or use null for full fine-tuning.
+  # Replace the line above with this mapping to opt into LoRA.
+  # lora: {r: 16, alpha: 32, targets: [q_proj, v_proj], init: random}
 
 datasets:
   teacher-a: {kind: sft_jsonl, path: ../data/teacher-a.jsonl}
@@ -18,6 +16,7 @@ datasets:
     kind: reasoning_gym
     task: countdown
     size: 2048
+    num_samples: 2048
     seed: 500
     arguments: {min_numbers: 3, max_numbers: 5}
   agentic:
