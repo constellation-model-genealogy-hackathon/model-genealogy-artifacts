@@ -13,29 +13,27 @@ import requests
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .lora import adapter_parameters, attach_lora, save_adapter
-from .posttrain_data import load_source, source_identity, stage_batches
-from .posttrain_recipe import read_posttrain_recipe
+from .lora import (
+    adapter_parameters,
+    attach_lora,
+    base_identity,
+    initial_adapter_factors,
+    save_adapter,
+)
+from .posttrain_data import (
+    check_source_count,
+    load_source,
+    source_identity,
+    stage_batches,
+    validate_source_counts,
+)
+from .posttrain_recipe import read_posttrain_recipe, source_schedule
 from .posttrain_rollouts import request_worker, rollout
 from .posttrain_updates import schedule_lr, update_rl, update_sft
 from .recipe import checksum, new_directory, read_json, write_json
 
 
-def base_identity(checkpoint):
-    path = Path(checkpoint)
-    files = sorted(
-        p
-        for p in path.iterdir()
-        if p.suffix in {".json", ".jinja", ".safetensors", ".txt"}
-    )
-    if not (path / "config.json").is_file() or not any(
-        p.suffix == ".safetensors" for p in files
-    ):
-        raise ValueError("Use a local Hugging Face checkpoint with safetensors weights")
-    return {p.name: checksum(p) for p in files}
-
-
-def load_policy(settings, device):
+def load_base_policy(settings, device):
     path = settings["checkpoint"]
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     if tokenizer.pad_token_id is None:
@@ -45,16 +43,25 @@ def load_policy(settings, device):
     model = AutoModelForCausalLM.from_pretrained(
         path,
         local_files_only=True,
+        use_safetensors=True,
         dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).to(device)
-    if settings["method"] == "lora":
-        attach_lora(model, settings["lora"])
-        for parameter in adapter_parameters(model).values():
-            parameter.data = parameter.data.float()
     if settings["activation_checkpointing"]:
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
+    return model, tokenizer
+
+
+def load_policy(settings, device):
+    model, tokenizer = load_base_policy(settings, device)
+    lora = settings.get("lora") if settings.get("method") != "full" else None
+    if lora is not None:
+        attach_lora(model, lora)
+        if "rank" in lora:
+            # Preserve the original initialization for direct callers of load_policy.
+            for parameter in adapter_parameters(model).values():
+                parameter.data = parameter.data.float()
     return model, tokenizer
 
 
@@ -65,12 +72,15 @@ def atomic_save(path, value):
         temporary.replace(path)
 
 
-def save_state(path, contract, params, stage, step, report, optimizer=None):
+def save_state(path, contract, params, initial, stage, step, report, optimizer=None):
     atomic_save(
         path,
         {
             "contract": contract,
             "params": {name: param.detach().cpu() for name, param in params.items()},
+            "lora_initial": {
+                name: value.detach().cpu() for name, value in initial.items()
+            },
             "stage": stage,
             "step": step,
             "report": report,
@@ -84,12 +94,9 @@ def save_state(path, contract, params, stage, step, report, optimizer=None):
     )
 
 
-def restore_state(path, contract, params):
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["contract"] != contract or params.keys() != state["params"].keys():
-        raise ValueError(
-            "Resume checkpoint does not match the recipe, model, or datasets"
-        )
+def restore_state(state, params):
+    if params.keys() != state["params"].keys():
+        raise ValueError("Resume trainable parameters differ from the model layout")
     with torch.no_grad():
         for name, value in state["params"].items():
             if value.shape != params[name].shape or value.dtype != params[name].dtype:
@@ -101,7 +108,6 @@ def restore_state(path, contract, params):
     torch.set_rng_state(state["cpu_rng"])
     if state["cuda_rng"] is not None:
         torch.cuda.set_rng_state(state["cuda_rng"])
-    return state
 
 
 def evaluate(model, tokenizer, recipe, datasets, *, phase):
@@ -194,7 +200,7 @@ def export_stage(path, model, tokenizer, recipe, contract, stage, stage_report):
             raise ValueError(f"Stage artifact does not match the checkpoint: {path}")
         return
     with new_directory(path) as staging:
-        if recipe.model["method"] == "lora":
+        if recipe.model["lora"] is not None:
             save_adapter(
                 model,
                 staging,
@@ -212,12 +218,48 @@ def export_stage(path, model, tokenizer, recipe, contract, stage, stage_report):
         write_json(staging / "report.json", stage_report)
 
 
+def log_stage_quotas(stage, sources, schedule, start, *, resumed):
+    counts = Counter(schedule)
+    consumed = Counter(schedule[: start * stage["batch_size"]])
+    quotas = {}
+    for name in stage["mix"]:
+        rows, draws = len(sources[name]), counts[name]
+        full_epochs, partial_rows = divmod(draws, rows)
+        remaining = draws - consumed[name]
+        quota = {
+            "rows": rows,
+            "draws": draws,
+            "full_epochs": full_epochs,
+            "partial_rows": partial_rows,
+            "epochs": draws / rows,
+        }
+        if resumed:
+            quota["draws_remaining"] = remaining
+        if stage["kind"] == "rl":
+            quota["rollouts"] = draws * stage["samples_per_prompt"]
+            if resumed:
+                quota["rollouts_remaining"] = remaining * stage["samples_per_prompt"]
+        quotas[name] = quota
+    print(
+        json.dumps(
+            {
+                "event": "stage_dataset_quotas",
+                "stage": stage["name"],
+                "draw_unit": "prompts" if stage["kind"] == "rl" else "examples",
+                "datasets": quotas,
+            }
+        ),
+        flush=True,
+    )
+
+
 def run_locked(recipe, path, *, resume, device):
     checkpoint = path / "resume.pt"
     if resume != checkpoint.is_file():
         raise ValueError(
             "Use --resume with an existing run checkpoint or choose a new output"
         )
+    validate_source_counts(recipe.datasets)
     worker_contract = {}
     with requests.Session() as client:
         client.trust_env = False
@@ -245,7 +287,9 @@ def run_locked(recipe, path, *, resume, device):
         "runtime": installed,
         "implementation": {
             file.name: checksum(file)
-            for file in sorted(package_path.glob("posttrain*.py"))
+            for file in sorted(
+                [*package_path.glob("posttrain*.py"), package_path / "lora.py"]
+            )
         },
         "base": base_identity(recipe.model["checkpoint"]),
         "datasets": {
@@ -256,17 +300,37 @@ def run_locked(recipe, path, *, resume, device):
     }
     random.seed(recipe.seed)
     torch.manual_seed(recipe.seed)
-    model, tokenizer = load_policy(recipe.model, device)
+    load = load_base_policy if resume else load_policy
+    model, tokenizer = load(recipe.model, device)
     sources = {
         name: load_source(spec, tokenizer, recipe.model["checkpoint"])
         for name, spec in recipe.datasets.items()
     }
+    if resume:
+        # The run replaces resume.pt atomically. An mmap could retain the
+        # replaced checkpoint on disk through optimizer tensors or buffers.
+        state = torch.load(
+            checkpoint, map_location="cpu", weights_only=True, mmap=False
+        )
+        if state["contract"] != contract:
+            raise ValueError(
+                "Resume checkpoint does not match the recipe, model, or datasets"
+            )
+        if recipe.model["lora"] is not None:
+            attach_lora(model, recipe.model["lora"], initial=state["lora_initial"])
+    for name, source in recipe.datasets.items():
+        if "num_samples" in source:
+            check_source_count(name, source, len(sources[name]))
+    initial = initial_adapter_factors(model)
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
     live = list(params.values())
+    resume_optimizer = None
     if resume:
-        state = restore_state(checkpoint, contract, params)
+        restore_state(state, params)
         report = state["report"]
         stage_cursor, step_cursor = state["stage"], state["step"]
+        resume_optimizer = state["optimizer"]
+        del state
     else:
         report = {
             "recipe_sha256": recipe.digest,
@@ -276,11 +340,15 @@ def run_locked(recipe, path, *, resume, device):
             "stages": {},
         }
         stage_cursor, step_cursor = 0, 0
-        state = {}
-        save_state(checkpoint, contract, params, 0, 0, report)
+        save_state(checkpoint, contract, params, initial, 0, 0, report)
     for i, stage in enumerate(recipe.stages[stage_cursor:], start=stage_cursor):
         name = stage["name"]
         start = step_cursor if i == stage_cursor else 0
+        stage_seed = recipe.seed + i
+        schedule = source_schedule(
+            stage["mix"], stage["steps"] * stage["batch_size"], stage_seed
+        )
+        log_stage_quotas(stage, sources, schedule, start, resumed=resume)
         stage_report = report["stages"].setdefault(
             name, {"kind": stage["kind"], "steps": []}
         )
@@ -288,10 +356,10 @@ def run_locked(recipe, path, *, resume, device):
             live, lr=stage["lr"], weight_decay=stage["weight_decay"]
         )
         if start:
-            optimizer.load_state_dict(state["optimizer"])
-        stage_seed = recipe.seed + i
+            optimizer.load_state_dict(resume_optimizer)
+            resume_optimizer = None
         for step, batch in enumerate(
-            stage_batches(stage, sources, stage_seed, start), start
+            stage_batches(stage, sources, stage_seed, start, schedule=schedule), start
         ):
             lr = schedule_lr(stage, step)
             for group in optimizer.param_groups:
@@ -328,9 +396,18 @@ def run_locked(recipe, path, *, resume, device):
                 and step_number % stage["checkpoint_every"] == 0
             ):
                 save_state(
-                    checkpoint, contract, params, i, step_number, report, optimizer
+                    checkpoint,
+                    contract,
+                    params,
+                    initial,
+                    i,
+                    step_number,
+                    report,
+                    optimizer,
                 )
-        save_state(checkpoint, contract, params, i, stage["steps"], report, optimizer)
+        save_state(
+            checkpoint, contract, params, initial, i, stage["steps"], report, optimizer
+        )
         stage_report["totals"] = aggregate(stage_report["steps"])
         stage_report["evaluation"] = evaluate(
             model, tokenizer, recipe, sources, phase=name
@@ -346,7 +423,7 @@ def run_locked(recipe, path, *, resume, device):
         export_stage(
             path / name, model, tokenizer, recipe, contract, name, stage_report
         )
-        save_state(checkpoint, contract, params, i + 1, 0, report)
+        save_state(checkpoint, contract, params, initial, i + 1, 0, report)
         write_json(path / "report.json", report)
     write_json(path / "report.json", report)
     return report
@@ -370,6 +447,7 @@ def main():
     args = parser.parse_args()
     recipe = read_posttrain_recipe(args.recipe)
     if args.validate:
+        validate_source_counts(recipe.datasets)
         print(recipe.digest)
     elif args.out:
         run(recipe, args.out, resume=args.resume, device=args.device)

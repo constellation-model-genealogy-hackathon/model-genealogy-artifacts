@@ -7,7 +7,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from .recipe import read_json, write_json
+from .recipe import checksum, read_json, write_json
 
 TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj")
 
@@ -32,23 +32,58 @@ def resolve_lora(args, saved=None):
 
 
 class LoRALinear(nn.Module):
-    def __init__(self, base, rank, alpha):
+    def __init__(self, base, rank, alpha, *, staged=False, init="random", initial=None):
         super().__init__()
         self.base = base
         self.scale = alpha / rank
-        self.lora_A = nn.Parameter(base.weight.new_empty(rank, base.in_features))
-        self.lora_B = nn.Parameter(base.weight.new_zeros(base.out_features, rank))
-        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        self.staged = staged
+        if init == "pissa":
+            a, b = self.pissa_factors(base, rank) if initial is None else initial
+            self.register_buffer("lora_A_initial", a.to(base.weight.device))
+            self.register_buffer("lora_B_initial", b.to(base.weight.device))
+            self.lora_A = nn.Parameter(self.lora_A_initial.clone())
+            self.lora_B = nn.Parameter(self.lora_B_initial.clone())
+        else:
+            dtype = torch.float32 if staged else base.weight.dtype
+            self.lora_A = nn.Parameter(
+                base.weight.new_empty(rank, base.in_features, dtype=dtype)
+            )
+            self.lora_B = nn.Parameter(
+                base.weight.new_zeros(base.out_features, rank, dtype=dtype)
+            )
+            nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    @torch.no_grad()
+    def pissa_factors(self, base, rank):
+        u, singular, vh = torch.linalg.svd(base.weight.float(), full_matrices=False)
+        roots = (singular[:rank] / self.scale).sqrt()
+        a = roots[:, None] * vh[:rank]
+        b = u[:, :rank] * roots
+        return a.contiguous(), b.contiguous()
 
     def forward(self, inputs):
-        update = nn.functional.linear(
-            nn.functional.linear(inputs, self.lora_A), self.lora_B
-        )
-        return torch.add(self.base(inputs), update, alpha=self.scale)
+        linear = nn.functional.linear
+        base_output = self.base(inputs)
+        if not self.staged:
+            update = linear(linear(inputs, self.lora_A), self.lora_B)
+            return torch.add(base_output, update, alpha=self.scale)
+        with torch.autocast(inputs.device.type, enabled=False):
+            hidden = inputs.to(self.lora_A.dtype)
+            update = linear(linear(hidden, self.lora_A), self.lora_B)
+            if hasattr(self, "lora_A_initial"):
+                # Keep the original projection frozen and evaluate the residual
+                # implicitly. Subtracting the branches first also cancels at init.
+                update = update - linear(
+                    linear(hidden, self.lora_A_initial), self.lora_B_initial
+                )
+            return base_output + (update * self.scale).to(base_output.dtype)
 
 
-def attach_lora(model, settings):
-    rank, alpha, targets = settings["rank"], settings["alpha"], settings["targets"]
+def attach_lora(model, settings, *, initial=None):
+    staged = "r" in settings
+    rank = settings["r"] if staged else settings["rank"]
+    alpha, targets = settings["alpha"], settings["targets"]
+    init = settings.get("init", "random")
     if (
         type(rank) is not int
         or rank < 1
@@ -57,20 +92,45 @@ def attach_lora(model, settings):
         or not targets
         or len(set(targets)) != len(targets)
         or not set(targets) <= set(TARGETS)
+        or init not in ("random", "pissa")
     ):
         raise ValueError("Invalid Apertus LoRA configuration")
-    layers = model.base_model.layers
+    module_names = {module: name for name, module in model.named_modules()}
     projections = []
-    for layer in layers:
+    expected_keys = set()
+    for layer in model.base_model.layers:
         for target in targets:
             parent = layer.self_attn if target in TARGETS[:4] else layer.mlp
             linear = getattr(parent, target)
             if not isinstance(linear, nn.Linear):
                 raise ValueError(f"Expected an unapplied Apertus projection: {target}")
-            projections.append((parent, target, linear))
+            factors = None
+            if init == "pissa":
+                name = module_names[linear]
+                if rank > min(linear.in_features, linear.out_features):
+                    raise ValueError(f"PiSSA r={rank} exceeds dimensions of {name}")
+                if initial is not None:
+                    keys = [f"{name}.lora_{factor}_initial" for factor in ("A", "B")]
+                    expected_keys.update(keys)
+                    factors = tuple(initial.get(key) for key in keys)
+                    shapes = ((rank, linear.in_features), (linear.out_features, rank))
+                    if any(
+                        value is None
+                        or value.dtype != torch.float32
+                        or value.shape != shape
+                        for value, shape in zip(factors, shapes, strict=True)
+                    ):
+                        raise ValueError(f"Invalid initial PiSSA factors for {name}")
+            projections.append((parent, target, linear, factors))
+    if initial is not None and initial.keys() != expected_keys:
+        raise ValueError("Initial PiSSA factors differ from the expected layout")
     model.requires_grad_(False)
-    for parent, target, linear in projections:
-        setattr(parent, target, LoRALinear(linear, rank, alpha))
+    for parent, target, linear, factors in projections:
+        setattr(
+            parent,
+            target,
+            LoRALinear(linear, rank, alpha, staged=staged, init=init, initial=factors),
+        )
 
 
 def adapter_parameters(model):
@@ -81,13 +141,53 @@ def adapter_parameters(model):
     }
 
 
+def initial_adapter_factors(model):
+    return {
+        name: value
+        for name, value in model.named_buffers()
+        if name.rsplit(".", 1)[-1] in {"lora_A_initial", "lora_B_initial"}
+    }
+
+
+def base_identity(checkpoint):
+    """Content identity used by staged post-training checkpoints and adapters."""
+    path = Path(checkpoint)
+    weights = path / "model.safetensors"
+    index = path / "model.safetensors.index.json"
+    if not (path / "config.json").is_file() or not (
+        weights.is_file() or index.is_file()
+    ):
+        raise ValueError("Use a local Hugging Face checkpoint with safetensors weights")
+    files = {
+        p.name: p
+        for p in path.iterdir()
+        if p.is_file() and p.suffix in {".json", ".jinja", ".safetensors", ".txt"}
+    }
+    if not weights.is_file():
+        for name in set(read_json(index)["weight_map"].values()):
+            relative = Path(name)
+            shard = path / relative
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or relative.suffix != ".safetensors"
+                or not shard.is_file()
+            ):
+                raise ValueError(f"Invalid checkpoint shard: {name}")
+            files[relative.as_posix()] = shard
+    return {name: checksum(files[name]) for name in sorted(files)}
+
+
 def save_adapter(model, directory, metadata):
     directory = Path(directory)
     params = adapter_parameters(model)
     if not params:
         raise ValueError("The model has no LoRA parameters")
     save_file(
-        {name: param.detach().cpu().contiguous() for name, param in params.items()},
+        {
+            name: value.detach().cpu().contiguous()
+            for name, value in (params | initial_adapter_factors(model)).items()
+        },
         directory / "adapter_model.safetensors",
     )
     write_json(directory / "adapter_config.json", metadata)
@@ -100,7 +200,11 @@ def restore_adapter(model, directory, expected, *, strict_dtype=True):
             "The LoRA adapter does not match the base or training settings"
         )
     stored = load_file(directory / "adapter_model.safetensors")
-    params = adapter_parameters(model)
+    restore_adapter_tensors(model, stored, strict_dtype=strict_dtype)
+
+
+def restore_adapter_tensors(model, stored, *, strict_dtype):
+    params = adapter_parameters(model) | initial_adapter_factors(model)
     if (
         not params
         or stored.keys() != params.keys()
@@ -122,11 +226,21 @@ def load_adapter(model, directory, checkpoint, *, official=True):
 
     directory = Path(directory)
     metadata = read_json(directory / "adapter_config.json")
-    base = checkpoint_fingerprint(checkpoint, metadata, official)
+    base = (
+        base_identity(checkpoint)
+        if "base_checkpoint" in metadata
+        else checkpoint_fingerprint(checkpoint, metadata, official)
+    )
     if base != metadata["base"]:
         raise ValueError("LoRA adapter requires its original base checkpoint")
-    attach_lora(model, metadata)
-    restore_adapter(model, directory, metadata, strict_dtype=False)
+    stored = load_file(directory / "adapter_model.safetensors")
+    initial = {
+        name: value
+        for name, value in stored.items()
+        if name.rsplit(".", 1)[-1] in {"lora_A_initial", "lora_B_initial"}
+    }
+    attach_lora(model, metadata, initial=initial)
+    restore_adapter_tensors(model, stored, strict_dtype=False)
     model.eval()
     return model
 
