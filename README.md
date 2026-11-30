@@ -193,17 +193,56 @@ Dataset reports include candidate dispositions at snapshot time. Their Parquet
 accounting covers selected rows. Live-rate projections account for remaining
 route and shared capacity and the measured finalization time.
 
-Use the cached pinned tokenizer for the offline throughput check. Set
-`CAMPAIGN_REQUIRE_RATE=1` to enforce collection and aggregate finalization rates.
+Use the opt-in CPU verification pipeline on an approved state directory.
 
 ```sh
-RAYON_NUM_THREADS=8 CAMPAIGN_LOAD_ROWS=3500 uv run pytest -q -s tests/test_campaign.py -k offline_load
+uv run synth campaign run --state data/campaign \
+  --verify-workers 4 --verify-buffer-mib 512
 ```
 
-For a wider offline load test, set `CAMPAIGN_LOAD_WORKERS` and `CAMPAIGN_LOAD_BATCH_WORKERS` to vary HTTP concurrency, and
-`CAMPAIGN_LOAD_CHUNK_ROWS` to split the mock Batch jobs. `CAMPAIGN_LOAD_COPIES` repeats
-the matched dataset group to exercise the finalizer at higher fan-out. `CAMPAIGN_LOAD_FINALIZE_WORKERS`
-sets the number of concurrent Parquet writers for the test.
+The worker counts are `0`, `1`, `2`, and `4`. Inline verification is the
+default. The byte budget covers reserved HTTP response capacity, durable
+receipts awaiting verification, and submitted verification groups. Pick at
+least 64 MiB and enough for one configured operation. These local knobs are
+independent of the approved campaign SHA and its paid route limits.
+The four-worker, 512 MiB profile improved median verified teacher throughput
+by 25% across three paired 12-dataset offline runs. Peak queue credits were
+283 MiB in the paired runs and 400 MiB in a 60-second mixed replay.
+Budget separately for the tokenizer and runtime memory of each process.
+
+The collector can resume durable live replies with `--verify-workers 0`.
+Use this version of the collector to replay a ledger with `received` rows
+before using an older binary. Batch results are replayed from the last
+committed cursor. `status` includes the last run's `local_pipeline` summary,
+with backend activity, response-to-commit timing, queue pressure, and
+finalizer timings. It reports usable Apertus tokens per dataset, unique
+verified teacher tokens by route, and finalized tokens across the cohort.
+
+Run the offline comparison with the cached pinned tokenizer. It uses mocked
+HTTP, fresh copies of one staged ledger per paired run, and a separate
+finalizer sweep on one snapshot. Compare the rates and refill latency from
+the paired results. Record host pressure alongside them.
+
+```sh
+RAYON_NUM_THREADS=8 CAMPAIGN_LOAD_ROWS=5500 CAMPAIGN_LOAD_COPIES=4 \
+  CAMPAIGN_LOAD_WORKERS=320 CAMPAIGN_LOAD_BATCH_WORKERS=4 \
+  CAMPAIGN_LOAD_CHUNK_ROWS=1375 CAMPAIGN_VERIFY_BUFFER_MIB=512 \
+  CAMPAIGN_LOAD_SWEEP=1 CAMPAIGN_LOAD_FINALIZER_SWEEP=1 \
+  uv run pytest -q -s tests/test_campaign.py -k offline_load
+```
+
+Set `CAMPAIGN_VERIFY_WORKERS` for a single run, or set `CAMPAIGN_LOAD_PAIR` to
+compare a single worker count with inline in three pairs. Set
+`CAMPAIGN_LOAD_PACE_SECONDS=60` and `CAMPAIGN_LOAD_TARGET_TPS` to exercise
+paced mixed traffic at the manifest-derived teacher target. The replay
+calibrates request rates using the pinned tokenizer and the fixture's
+rejection rates. It reports the target, the mock's scheduled token rates
+by route, and the verified throughput measured in the ledger. The workload
+size grows with the target and duration. Check available disk and peak
+fixture size before running it. Use `CAMPAIGN_REQUIRE_RATE=1` when
+qualifying collection and aggregate finalization. Set
+`CAMPAIGN_LOAD_OFFERED_TPS` above the required rate to leave room for
+response-length variation and Batch release intervals.
 
 ## Prepare and qualify Apertus
 

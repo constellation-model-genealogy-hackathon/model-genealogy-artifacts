@@ -5,8 +5,9 @@ import sqlite3
 import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
+from typing import NamedTuple
 
 from .frozen import (
     checked_dataset,
@@ -90,13 +91,16 @@ END;
 """
 
 
-def connect(path, *, create=False):
+def connect(path, *, create=False, read_only=False):
     ledger = Path(path) / "ledger.sqlite3"
     if not create and not ledger.is_file():
         raise ValueError(f"Campaign ledger is missing at {ledger}")
-    db = sqlite3.connect(ledger, timeout=30)
+    database = ledger.resolve().as_uri() + "?mode=ro" if read_only else ledger
+    db = sqlite3.connect(database, timeout=30, uri=read_only)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
+    if not read_only:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
     db.execute("PRAGMA temp_store=FILE")
     return db
 
@@ -117,14 +121,24 @@ def bucket_progress(db):
     }
 
 
-# The candidate must still contribute to at least one live quota.
-ELIGIBLE = """
-EXISTS (
+# Shared by admission and dispatch so paid work contributes to a live quota.
+ELIGIBLE_MEMBER = """
     SELECT 1 FROM members m
     JOIN buckets b ON b.id=m.bucket
     JOIN availability a ON a.bucket=m.bucket AND a.family=m.family
     WHERE m.request=r.id AND b.available<b.quota
         AND a.pending>0 AND COALESCE(a.tokens,1)>0
+"""
+ELIGIBLE = f"EXISTS ({ELIGIBLE_MEMBER})"
+RESERVE_ELIGIBLE = f"""
+EXISTS (
+    {ELIGIBLE_MEMBER}
+    AND a.activated=1
+    AND NOT EXISTS (
+        SELECT 1 FROM members i JOIN requests control ON control.id=i.request
+        WHERE i.bucket=m.bucket AND i.family=m.family
+        AND control.teacher='independent' AND control.state!='done'
+    )
 )
 """
 
@@ -150,31 +164,121 @@ def max_context(db, request_id):
     ).fetchone()[0]
 
 
-def record_group(db, entries, tokenizer, state, *, batch=None):
+def record_group(db, entries, tokenizer, state, *, batch=None, metrics=None):
     """Tokenize eligible rows together and commit them alongside their claims."""
-    verified = iter(
-        tokenize_responses(
-            tokenizer,
-            [
-                (row, payload, max_context(db, rid))
-                for rid, row, payload, _ in entries
-                if payload
-            ],
+    ids = [request_id for request_id, _, payload, _ in entries if payload]
+    contexts = {}
+    for offset in range(0, len(ids), 256):
+        contexts.update(member_contexts(db, ids[offset : offset + 256]))
+    with metrics.measure("verify") if metrics else nullcontext():
+        verified = iter(
+            tokenize_responses(
+                tokenizer,
+                [
+                    (row, payload, contexts[rid])
+                    for rid, row, payload, _ in entries
+                    if payload
+                ],
+            )
+        )
+    with metrics.measure("inline_result_writes") if metrics else nullcontext():
+        for request_id, row, payload, error in entries:
+            prepared = next(verified) if payload else None
+            record(
+                db,
+                request_id,
+                row,
+                payload,
+                tokenizer,
+                state,
+                batch=batch,
+                error=error,
+                prepared=prepared,
+            )
+
+
+class Verified(NamedTuple):
+    disposition: str
+    encoded: bytes | None
+    length: int
+    tokens: int
+
+
+def packed_result(result):
+    disposition, encoded = result
+    if encoded is None:
+        return Verified(disposition, None, 0, 0)
+    ids, _, tokens = encoded
+    return Verified(disposition, array("I", ids).tobytes(), len(ids), tokens)
+
+
+def member_contexts(db, ids):
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    return dict(
+        db.execute(
+            "SELECT request,MAX(context) FROM members "
+            f"WHERE request IN ({placeholders}) GROUP BY request",
+            ids,
         )
     )
-    for request_id, row, payload, error in entries:
-        prepared = next(verified) if payload else None
-        record(
-            db,
+
+
+def stage_reply(db, request_id, serialized, *, state="live"):
+    return bool(
+        db.execute(
+            "UPDATE requests SET state='received',payload=? WHERE id=? AND state=?",
+            (serialized, request_id, state),
+        ).rowcount
+    )
+
+
+def store_verified(
+    db,
+    request_id,
+    serialized,
+    verified,
+    state,
+    *,
+    batch=None,
+    failure_state="failed",
+):
+    complete = serialized is not None or state == "received"
+    updated = db.execute(
+        "UPDATE requests SET state=?,payload=CASE WHEN state='received' THEN payload "
+        "ELSE ? END,encoded=?,disposition=?,completed=?,verified=? "
+        "WHERE id=? AND state=? AND batch IS ?",
+        (
+            "done" if complete else failure_state,
+            serialized,
+            verified.encoded,
+            verified.disposition,
+            time.time(),
+            verified.tokens,
             request_id,
-            row,
-            payload,
-            tokenizer,
             state,
-            batch=batch,
-            error=error,
-            prepared=prepared,
-        )
+            batch,
+        ),
+    )
+    if not updated.rowcount:
+        return False
+    db.execute("DELETE FROM reserve_queue WHERE request=?", (request_id,))
+    # A request can be shared by multiple recipes with different context limits.
+    db.execute(
+        """
+        UPDATE availability SET pending=pending-m.n,
+            tokens=MIN(COALESCE(tokens, m.eligible_tokens), m.eligible_tokens)
+        FROM (
+            SELECT bucket, family, COUNT(*) AS n,
+                CASE WHEN ? <= MIN(context) THEN ? ELSE 0 END AS eligible_tokens
+            FROM members WHERE request=? GROUP BY bucket,family
+        ) AS m
+        WHERE availability.bucket=m.bucket AND availability.family=m.family
+        """,
+        (verified.length, verified.tokens, request_id),
+    )
+    return True
 
 
 def record(
@@ -192,51 +296,22 @@ def record(
 ):
     """Called within the same transaction as the claim/page transition."""
     if payload is None:
-        disposition, tokens, length, packed = error, 0, 0, None
+        verified = Verified(error, None, 0, 0)
     else:
-        disposition, encoded = (
+        verified = packed_result(
             prepared
             if prepared is not None
             else tokenize_response(tokenizer, row, payload, max_context(db, request_id))
         )
-        if encoded:
-            ids, _, tokens = encoded
-            length = len(ids)
-            packed = array("I", ids).tobytes()
-        else:
-            tokens, length, packed = 0, 0, None
-    updated = db.execute(
-        "UPDATE requests SET state=?,payload=?,encoded=?,disposition=?,"
-        "completed=?,verified=? WHERE id=? AND state=? AND batch IS ?",
-        (
-            "done" if payload else failure_state,
-            canonical(payload) if payload else None,
-            packed,
-            disposition,
-            time.time(),
-            tokens,
-            request_id,
-            state,
-            batch,
-        ),
+    return store_verified(
+        db,
+        request_id,
+        canonical(payload) if payload else None,
+        verified,
+        state,
+        batch=batch,
+        failure_state=failure_state,
     )
-    if not updated.rowcount:
-        return False
-    db.execute("DELETE FROM reserve_queue WHERE request=?", (request_id,))
-    # A request can be shared by multiple recipes with different context limits.
-    for member in db.execute(
-        "SELECT bucket,family,MIN(context) AS context,COUNT(*) AS n "
-        "FROM members WHERE request=? GROUP BY bucket,family",
-        (request_id,),
-    ).fetchall():
-        count = tokens if length <= member["context"] else 0
-        db.execute(
-            "UPDATE availability SET pending=pending-?,"
-            "tokens=MIN(COALESCE(tokens,?),?) "
-            "WHERE bucket=? AND family=?",
-            (member["n"], count, count, member["bucket"], member["family"]),
-        )
-    return True
 
 
 def snapshot(db, now):
@@ -270,16 +345,29 @@ def snapshot(db, now):
     return True
 
 
-def prepared_rows(db, name):
-    for row, payload, encoded, tokens, count in db.execute(
-        "SELECT r.row,r.payload,r.encoded,r.verified,s.tokens FROM snapshot s "
-        "JOIN members m ON m.bucket=s.bucket AND m.family=s.family AND m.recipe=? "
-        "JOIN requests r ON r.id=m.request ORDER BY m.family",
-        (name,),
-    ):
-        ids = array("I", encoded).tolist()
-        labels = [IGNORE] * (len(ids) - tokens) + ids[-tokens:]
-        yield json.loads(row), json.loads(payload), (ids, labels, tokens), count
+def prepared_rows(db, name, *, packed=True, metrics=None):
+    last_family = ""
+    while True:
+        with metrics.measure("finalizer_read") if metrics else nullcontext():
+            rows = db.execute(
+                "SELECT m.family,r.row,r.payload,r.encoded,r.verified,s.tokens "
+                "FROM members m JOIN snapshot s "
+                "ON s.bucket=m.bucket AND s.family=m.family "
+                "JOIN requests r ON r.id=m.request "
+                "WHERE m.recipe=? AND m.family>? ORDER BY m.family LIMIT 512",
+                (name, last_family),
+            ).fetchall()
+        if not rows:
+            return
+        last_family = rows[-1][0]
+        for _, row, payload, encoded, tokens, count in rows:
+            if packed:
+                prepared = encoded, tokens
+            else:
+                ids = array("I", encoded).tolist()
+                labels = [IGNORE] * (len(ids) - tokens) + ids[-tokens:]
+                prepared = ids, labels, tokens
+            yield json.loads(row), json.loads(payload), prepared, count
 
 
 def check_finalization(path, names, receipt, *, verify_shards):
@@ -319,8 +407,8 @@ def candidate_dispositions(db, name, snapshot_at):
     )
 
 
-def finalize_dataset(path, config, hashes, name):
-    with closing(connect(path)) as db:
+def finalize_dataset(path, config, hashes, name, *, packed=True, metrics=None):
+    with closing(connect(path, read_only=True)) as db:
         spec = get(db, "spec")
         out = path / "datasets" / name
         metadata = {
@@ -330,9 +418,10 @@ def finalize_dataset(path, config, hashes, name):
             "campaign_sha256": get(db, "approval"),
             "snapshot_at": get(db, "snapshot_at"),
         }
-        metadata["candidate_dispositions"] = candidate_dispositions(
-            db, name, metadata["snapshot_at"]
-        )
+        with metrics.measure("finalizer_dispositions") if metrics else nullcontext():
+            metadata["candidate_dispositions"] = candidate_dispositions(
+                db, name, metadata["snapshot_at"]
+            )
         if out.exists():
             report = checked_dataset(out)
         else:
@@ -340,30 +429,40 @@ def finalize_dataset(path, config, hashes, name):
             report = freeze(
                 config,
                 metadata,
-                prepared_rows(db, name),
+                prepared_rows(db, name, packed=packed, metrics=metrics),
                 None,
                 None,
                 hashes,
                 out,
                 spec.get("shard_rows", 4096),
                 prepared=True,
+                packed=packed,
+                metrics=metrics,
             )
         if any(report[key] != value for key, value in metadata.items()):
             raise ValueError(f"Existing output does not belong to snapshot: {out}")
         return identity(report)
 
 
-def finalize(path, config, hashes):
+def finalize(path, config, hashes, *, packed=True, metrics=None, workers=None):
     path = Path(path)
     # Readers can replay the snapshot while the writer imports late pages.
-    with closing(connect(path)) as db:
+    with closing(connect(path, read_only=True)) as db:
         spec = get(db, "spec")
     names = sorted(spec["manifests"])
     with ThreadPoolExecutor(
-        max_workers=min(len(names), spec.get("finalize_workers", 2))
+        max_workers=min(len(names), workers or spec.get("finalize_workers", 2))
     ) as pool:
         jobs = {
-            name: pool.submit(finalize_dataset, path, config, hashes, name)
+            name: pool.submit(
+                finalize_dataset,
+                path,
+                config,
+                hashes,
+                name,
+                packed=packed,
+                metrics=metrics,
+            )
             for name in names
         }
         receipts = {name: future.result() for name, future in jobs.items()}

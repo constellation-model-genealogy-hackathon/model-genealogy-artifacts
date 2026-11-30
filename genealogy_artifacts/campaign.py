@@ -5,18 +5,22 @@ import json
 import math
 import os
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
+from threading import Event
 
 import requests
 
 from . import campaign_transport as batch
+from .campaign_metrics import CampaignMetrics
 from .campaign_plan import limits, load_config, measurements, plan, teacher_demand
 from .campaign_store import (
     ELIGIBLE,
+    RESERVE_ELIGIBLE,
     bucket_demands,
     bucket_progress,
     check_finalization,
@@ -28,8 +32,17 @@ from .campaign_store import (
     record_group,
     snapshot,
 )
-from .recipe import read_json
-from .responses import api_response, independent_response
+from .campaign_workers import (
+    GROUP_ROWS,
+    MIB,
+    PAGE_CREDIT,
+    PAGE_WIRE_BYTES,
+    RECEIPT_OVERHEAD,
+    VerificationQueue,
+    live_wire_limit,
+)
+from .recipe import canonical, read_json
+from .responses import ResponseTooLarge, api_response, independent_response
 from .tokenization import load_recipe_tokenizer
 
 REJECTED = {400, 401, 402, 403, 404, 413, 422}
@@ -54,6 +67,10 @@ def add_commands(command):
         if name == "run":
             subcommand.add_argument("--drain-seconds", type=int, default=0)
             subcommand.add_argument(
+                "--verify-workers", type=int, choices=(0, 1, 2, 4), default=0
+            )
+            subcommand.add_argument("--verify-buffer-mib", type=int, default=256)
+            subcommand.add_argument(
                 "--attach-batch", nargs=2, metavar=("CLAIM", "PROVIDER_ID")
             )
 
@@ -69,7 +86,12 @@ def dispatch(args):
         )
     if args.action == "run":
         return run(
-            args.state, args.tokenizer_cache, args.drain_seconds, args.attach_batch
+            args.state,
+            args.tokenizer_cache,
+            args.drain_seconds,
+            args.attach_batch,
+            verify_workers=args.verify_workers,
+            verify_buffer_mib=args.verify_buffer_mib,
         )
     report = status(args.state, verify=args.verify)
     if args.verify and not report["finalization"]:
@@ -96,7 +118,7 @@ def request_demand(db, shortfalls, measured):
 
 
 def activate_reserves(
-    db, config, spec, progress, now, cutoff, tokenizer, *, force=False
+    db, config, spec, progress, now, cutoff, tokenizer, *, force=False, verifier=None
 ):
     remaining = {bucket: quota - usable for bucket, (quota, usable) in progress.items()}
     teacher_remaining = bucket_demands(db, remaining)
@@ -147,7 +169,9 @@ def activate_reserves(
             "SELECT active_reserves FROM buckets WHERE id=?", (bucket,)
         ).fetchone()[0]
         working_set = max(64, spec["account_concurrency"] * 4)
-        unclaimed = min(2048, min(families_needed, working_set) - active)
+        unclaimed = min(
+            256 if verifier else 2048, min(families_needed, working_set) - active
+        )
         if unclaimed <= 0:
             continue
         families = db.execute(
@@ -157,26 +181,42 @@ def activate_reserves(
             (bucket, unclaimed),
         ).fetchall()
         for (family,) in families:
-            db.execute(
-                "UPDATE availability SET activated=1 WHERE bucket=? AND family=?",
-                (bucket, family),
-            )
-            for request in db.execute(
+            requests = db.execute(
                 "SELECT r.id,r.teacher,r.row FROM members m "
                 "JOIN requests r ON r.id=m.request "
                 "WHERE m.bucket=? AND m.family=? AND r.state='ready'",
                 (bucket, family),
+            ).fetchall()
+            controls = {
+                request["id"]: independent_response(json.loads(request["row"]), config)
+                for request in requests
+                if request["teacher"] == "independent"
+            }
+            if verifier and not verifier.can_reserve(
+                sum(
+                    len(canonical(control).encode()) + RECEIPT_OVERHEAD
+                    for control in controls.values()
+                )
             ):
+                break
+            db.execute(
+                "UPDATE availability SET activated=1 WHERE bucket=? AND family=?",
+                (bucket, family),
+            )
+            for request in requests:
                 if request["teacher"] == "independent":
-                    row = json.loads(request["row"])
-                    record(
-                        db,
-                        request["id"],
-                        row,
-                        independent_response(row, config),
-                        tokenizer,
-                        "ready",
-                    )
+                    payload = controls[request["id"]]
+                    if verifier:
+                        verifier.stage(request["id"], payload, state="ready")
+                    else:
+                        record(
+                            db,
+                            request["id"],
+                            json.loads(request["row"]),
+                            payload,
+                            tokenizer,
+                            "ready",
+                        )
                 else:
                     db.execute(
                         "INSERT OR IGNORE INTO reserve_queue VALUES (?,?)",
@@ -211,7 +251,7 @@ def primary_candidates(db, teacher, count, collect_all):
 def live_candidates(db, teacher, count, batch_backed, collect_all=False):
     reserves = db.execute(
         "SELECT r.id,r.row FROM reserve_queue q JOIN requests r ON r.id=q.request "
-        f"WHERE q.teacher=? AND r.state='ready' AND {ELIGIBLE} "
+        f"WHERE q.teacher=? AND r.state='ready' AND {RESERVE_ELIGIBLE} "
         "ORDER BY q.request LIMIT ?",
         (teacher, count),
     ).fetchall()
@@ -246,6 +286,16 @@ def live_result(db, teacher, request, future, tokenizer, now):
             )
             return
         mark_ambiguous(db, request_id, f"live_http_{code}")
+    except ResponseTooLarge:
+        record(
+            db,
+            request_id,
+            row,
+            None,
+            tokenizer,
+            "live",
+            error="live_response_too_large",
+        )
     except requests.RequestException as error:
         mark_ambiguous(db, request_id, type(error).__name__)
     except (ValueError, KeyError, IndexError, TypeError):
@@ -337,11 +387,41 @@ def submit_result(db, teacher, local_id, future, route, settings, tokenizer, now
     )
 
 
-def poll_result(db, teacher, job, future, route, settings, tokenizer, now, delay):
+def poll_result(
+    db,
+    teacher,
+    job,
+    future,
+    route,
+    settings,
+    tokenizer,
+    now,
+    delay,
+    *,
+    verifier=None,
+    metrics=None,
+):
     try:
         page, metadata = future.result()
-        if batch.import_page(db, job, route, settings, page, metadata, tokenizer):
-            return
+        if verifier:
+            prepared = batch.prepare_page(db, job, route, settings, page, metadata)
+            if prepared is not None:
+                if prepared.entries:
+                    verifier.add_page(job, prepared)
+                    return True
+                batch.finish_page(db, job, prepared, tokenizer)
+                return False
+        elif batch.import_page(
+            db,
+            job,
+            route,
+            settings,
+            page,
+            metadata,
+            tokenizer,
+            metrics=metrics,
+        ):
+            return False
     except requests.HTTPError as error:
         code = error.response.status_code
         if code == 429:
@@ -370,8 +450,31 @@ def poll_result(db, teacher, job, future, route, settings, tokenizer, now, delay
 
 
 class Collector:
-    def __init__(self, path, db, config, spec, tokenizer, hashes):
+    def __init__(
+        self,
+        path,
+        db,
+        config,
+        spec,
+        tokenizer,
+        hashes,
+        *,
+        verify_workers=0,
+        verify_buffer_mib=256,
+        tokenizer_cache=None,
+        recovering=False,
+    ):
         self.path, self.db = path, db
+        self.verify_workers = verify_workers
+        self.verify_buffer_mib = verify_buffer_mib
+        self.tokenizer_cache = tokenizer_cache
+        self.recovering = recovering
+        self.verifier = None
+        self.metrics = CampaignMetrics()
+        self.wakeup = Event()
+        self.refill = {}
+        self.next_flush = None
+        self.deferred_batch = None
         self.config, self.spec = config, spec
         self.tokenizer, self.hashes = tokenizer, hashes
         self.pending = {}
@@ -391,95 +494,211 @@ class Collector:
         finally:
             self.sessions.put(session)
 
+    def wake(self, _future):
+        self.wakeup.set()
+
     def queue(self, kind, teacher, item, cutoff, action, *args):
+        self.metrics.handoff()
         future = self.pool.submit(self.request, action, cutoff, *args)
         self.pending[future] = kind, teacher, item
+        future.add_done_callback(self.http_finished)
+        refill = self.refill.get(teacher)
+        if kind == "live" and refill:
+            self.metrics.timing("live_slot_refill", time.monotonic() - refill.popleft())
+
+    def http_finished(self, future):
+        future.completed_at = time.monotonic()
+        self.wake(future)
+
+    def credit(self, kind, teacher):
+        if kind == "live":
+            route = self.config["teachers"][teacher]
+            return 3 * live_wire_limit(route) + 128 * 1024
+        if kind == "poll":
+            return PAGE_CREDIT
+        return self.spec["routes"][teacher]["batch"]["chunk_bytes"] + 128 * 1024
+
+    def room_for(self, kind, teacher):
+        if self.verifier and not self.verifier.can_reserve(self.credit(kind, teacher)):
+            self.metrics.count("backpressure")
+            return False
+        return True
+
+    def reserve_credit(self, kind, teacher):
+        if self.verifier:
+            self.verifier.reserve(self.credit(kind, teacher))
+
+    def release_credit(self, kind, teacher):
+        if self.verifier:
+            self.verifier.release(self.credit(kind, teacher))
 
     def collect(self, drain_seconds):
+        with ExitStack() as stack:
+            if self.verify_workers:
+                with self.metrics.measure("verifier_startup"):
+                    self.verifier = VerificationQueue(
+                        self.db,
+                        self.path,
+                        self.verify_workers,
+                        self.verify_buffer_mib * MIB,
+                        self.config,
+                        self.tokenizer_cache,
+                        self.hashes,
+                        self.wake,
+                        self.metrics,
+                    )
+            capacity = self.spec["account_concurrency"]
+            # ExitStack unwinds the executor before closing any of its sessions.
+            for _ in range(capacity):
+                self.sessions.put(stack.enter_context(requests.Session()))
+            self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
+            final_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            failed = True
+            try:
+                self.collect_loop(drain_seconds, final_pool)
+                failed = False
+            except Exception as error:
+                if self.verifier:
+                    # A failed verifier or finalizer does not own the HTTP receipts.
+                    while self.pending:
+                        finished, _ = wait(self.pending, return_when=FIRST_COMPLETED)
+                        for future in finished:
+                            try:
+                                self.reap(time.time(), drain_future=future)
+                            except Exception as drain_error:
+                                del self.pending[future]
+                                error.add_note(
+                                    f"Could not drain an HTTP receipt: {drain_error}"
+                                )
+                raise
+            finally:
+                if self.verifier:
+                    self.verifier.close(abort=failed)
+                self.save_metrics()
+
+    def collect_loop(self, drain_seconds, final_pool):
         collection, _ = limits(self.spec)
         started = get(self.db, "started_at")
         cutoff = started + collection if started is not None else None
         drain_until = None
-        capacity = self.spec["account_concurrency"]
-        with ExitStack() as stack:
-            self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
-            final_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-            for _ in range(capacity):
-                self.sessions.put(stack.enter_context(requests.Session()))
-            while True:
-                self.reap(time.time())
-                now = time.time()
-                if self.finalizer is not None and self.finalizer.done():
-                    self.finalizer.result()
+        next_metrics = time.monotonic() + 5
+        while True:
+            self.wakeup.clear()
+            self.reap(time.time())
+            if self.verifier:
+                self.verifier.reap()
+                if self.recovering and not self.verifier.receipts:
+                    self.recovering = False
+            now = time.time()
+            if self.finalizer is not None and self.finalizer.done():
+                self.finalizer.result()
+            with self.metrics.measure("snapshot"):
                 frozen = snapshot(self.db, now)
-                if (
-                    frozen
-                    and self.finalizer is None
-                    and not (self.path / "finalization.json").exists()
-                ):
-                    self.finalizer = final_pool.submit(
-                        finalize, self.path, self.config, self.hashes
-                    )
-                submit_work = (not frozen or self.collect_all_primary) and (
-                    cutoff is None or now < cutoff
+            if (
+                frozen
+                and self.finalizer is None
+                and not (self.path / "finalization.json").exists()
+            ):
+                self.finalizer = final_pool.submit(
+                    finalize,
+                    self.path,
+                    self.config,
+                    self.hashes,
+                    metrics=self.metrics,
                 )
-                if submit_work:
-                    progress = bucket_progress(self.db)
-                    force_reserves = (
-                        not frozen
-                        and not self.pending
-                        and not self.pollable()
-                        and not self.has_primary_work()
-                    )
-                    if not frozen and (cutoff is not None or force_reserves):
-                        with self.db:
-                            activate_reserves(
-                                self.db,
-                                self.config,
-                                self.spec,
-                                progress,
-                                now,
-                                cutoff,
-                                self.tokenizer,
-                                force=force_reserves,
-                            )
-                    now = time.time()
-                    if cutoff is None or now < cutoff:
-                        self.schedule(now, cutoff, progress)
-                    started = get(self.db, "started_at")
-                    cutoff = started + collection if started is not None else None
-                else:
-                    if drain_until is None:
-                        drain_until = now + drain_seconds
-                    if now < drain_until:
-                        self.schedule(now, drain_until, {}, read_only=True)
-                draining = drain_until is not None and now < drain_until
-                if not self.pending and not self.should_wait(
-                    submit_work, draining, frozen
+            submit_work = (not frozen or self.collect_all_primary) and (
+                cutoff is None or now < cutoff
+            )
+            if not self.recovering and submit_work:
+                progress = bucket_progress(self.db)
+                force_reserves = (
+                    not frozen
+                    and not self.pending
+                    and not (self.verifier and self.verifier.pending)
+                    and not self.pollable()
+                    and not self.has_primary_work()
+                )
+                if (
+                    not frozen
+                    and self.deferred_batch is None
+                    and (cutoff is not None or force_reserves)
                 ):
                     with self.db:
-                        reason = (
-                            None
-                            if frozen
-                            else (
-                                "deadline"
-                                if cutoff is not None and now >= cutoff
-                                else "no_actionable_supply"
-                            )
+                        activate_reserves(
+                            self.db,
+                            self.config,
+                            self.spec,
+                            progress,
+                            now,
+                            cutoff,
+                            self.tokenizer,
+                            force=force_reserves,
+                            verifier=self.verifier,
                         )
-                        put(self.db, "collection_stop_reason", reason)
-                    break
-                if self.pending:
-                    finished, unfinished = wait(
-                        self.pending, timeout=0.2, return_when=FIRST_COMPLETED
+                now = time.time()
+                if cutoff is None or now < cutoff:
+                    with self.metrics.measure("claim_and_dispatch"):
+                        self.schedule(now, cutoff, progress)
+                started = get(self.db, "started_at")
+                cutoff = started + collection if started is not None else None
+            elif not self.recovering:
+                if drain_until is None:
+                    drain_until = now + drain_seconds
+                if now < drain_until:
+                    self.schedule(now, drain_until, {}, read_only=True)
+            if self.verifier:
+                self.verifier.fill()
+            draining = drain_until is not None and now < drain_until
+            if (
+                not self.pending
+                and not (self.verifier and self.verifier.pending)
+                and not self.should_wait(submit_work, draining, frozen)
+            ):
+                with self.db:
+                    reason = (
+                        None
+                        if frozen
+                        else (
+                            "deadline"
+                            if cutoff is not None and now >= cutoff
+                            else "no_actionable_supply"
+                        )
                     )
-                    if finished and unfinished:
-                        # Coalesce claims and completions into fewer durable writes.
-                        wait(unfinished, timeout=0.008)
-                else:
-                    time.sleep(0.2)
-            if self.finalizer is not None:
-                self.finalizer.result()
+                    put(self.db, "collection_stop_reason", reason)
+                break
+            if time.monotonic() >= next_metrics:
+                self.save_metrics()
+                next_metrics = time.monotonic() + 5
+            if self.verifier:
+                remaining = (
+                    self.next_flush - time.monotonic() if self.next_flush else 0.2
+                )
+                self.wakeup.wait(max(0, min(0.2, remaining)))
+            elif self.pending:
+                finished, unfinished = wait(
+                    self.pending, timeout=0.2, return_when=FIRST_COMPLETED
+                )
+                if finished and unfinished:
+                    # Coalesce claims and completions in the inline comparison path.
+                    wait(unfinished, timeout=0.008)
+            else:
+                time.sleep(0.2)
+        if self.finalizer is not None:
+            self.finalizer.result()
+
+    def save_metrics(self):
+        with self.db:
+            put(
+                self.db,
+                "local_pipeline",
+                {
+                    "verify_workers": self.verify_workers,
+                    "verify_buffer_bytes": self.verify_buffer_mib * MIB
+                    if self.verify_workers
+                    else None,
+                    **self.metrics.report(self.path),
+                },
+            )
 
     def should_wait(self, submit_work, drain, frozen):
         if self.pollable() and (submit_work or drain):
@@ -493,7 +712,7 @@ class Collector:
         return (
             self.db.execute(
                 "SELECT 1 FROM reserve_queue q JOIN requests r ON r.id=q.request "
-                f"WHERE r.state='ready' AND {ELIGIBLE} LIMIT 1"
+                f"WHERE r.state='ready' AND {RESERVE_ELIGIBLE} LIMIT 1"
             ).fetchone()
             is not None
             or self.db.execute(
@@ -533,6 +752,8 @@ class Collector:
         polling = {
             item["id"] for kind, _, item in self.pending.values() if kind == "poll"
         }
+        if self.verifier:
+            polling.update(self.verifier.pages)
         routes = self.spec["routes"]
         teachers = list(routes)
         if teachers:
@@ -540,8 +761,33 @@ class Collector:
             offset = getattr(self, "offset", 0) % len(teachers)
             self.offset = offset + 1
             teachers = teachers[offset:] + teachers[:offset]
+        if not read_only:
+            require_credentials(self.config, self.spec)
         claimed = []
         with self.db:
+            if self.deferred_batch is not None:
+                kind, teacher, job = self.deferred_batch
+                transport = "poll" if kind == "poll" else "batch"
+                if (
+                    kind == "poll" or not read_only and self.needed(teacher, progress)
+                ) and not cooldown(self.db, teacher, transport, now):
+                    if not self.room_for(kind, teacher):
+                        return
+                    if kind == "poll":
+                        operation = self.claim_poll(teacher, job)
+                        polling.add(job["id"])
+                    else:
+                        operation = self.claim_batch(
+                            teacher,
+                            self.config["teachers"][teacher],
+                            routes[teacher]["batch"],
+                            now,
+                        )
+                    if operation is not None:
+                        claimed.append(operation)
+                        counts[kind, teacher] += 1
+                        room -= 1
+                self.deferred_batch = None
             for i, teacher in enumerate(teachers):
                 if not room:
                     break
@@ -559,23 +805,26 @@ class Collector:
                             - counts["submit", teacher],
                         )
                         for _ in range(submit_slots):
+                            if not self.room_for("submit", teacher):
+                                if (
+                                    self.open_batches(teacher)
+                                    < batch_options["max_pending"]
+                                    and primary_candidates(
+                                        self.db, teacher, 1, self.collect_all_primary
+                                    ).fetchone()
+                                ):
+                                    self.deferred_batch = "submit", teacher, None
+                                break
                             submission = self.claim_batch(
                                 teacher, route, batch_options, now
                             )
                             if submission is None:
                                 break
-                            local_id, body = submission
-                            claimed.append(
-                                (
-                                    "submit",
-                                    teacher,
-                                    local_id,
-                                    batch.submit,
-                                    (route, body),
-                                )
-                            )
+                            claimed.append(submission)
                             room -= 1
                             batch_room -= 1
+                    if self.deferred_batch is not None:
+                        break
                     poll_slots = min(
                         batch_room,
                         batch_options.get("poll_concurrency", 1)
@@ -585,24 +834,37 @@ class Collector:
                         for job in self.poll_candidates(
                             teacher, now, poll_slots, polling
                         ):
-                            claimed.append(
-                                ("poll", teacher, job, batch.poll, (route, job))
-                            )
+                            if not self.room_for("poll", teacher):
+                                self.deferred_batch = "poll", teacher, job
+                                break
+                            claimed.append(self.claim_poll(teacher, job))
                             room -= 1
-                if not room or not needed:
+                    if self.deferred_batch is not None:
+                        break
+                if not needed or cooldown(self.db, teacher, "live", now):
+                    self.refill.pop(teacher, None)
                     continue
-                if cooldown(self.db, teacher, "live", now):
+                if not room:
                     continue
                 # Leave room for the other routes on the first pass.
                 share = max(1, room // (len(teachers) - i))
                 slots = min(
                     room, share, settings["live_concurrency"] - counts["live", teacher]
                 )
+                if self.verifier:
+                    credits = self.verifier.capacity(self.credit("live", teacher))
+                    if slots > credits:
+                        self.metrics.count("backpressure")
+                    slots = min(slots, credits)
                 if slots <= 0:
                     continue
-                for candidate in live_candidates(
+                candidates = live_candidates(
                     self.db, teacher, slots, batch_options, self.collect_all_primary
-                ):
+                )
+                if not candidates:
+                    self.refill.pop(teacher, None)
+                for candidate in candidates:
+                    self.reserve_credit("live", teacher)
                     self.db.execute(
                         "UPDATE requests SET state='live',transport='live',"
                         "attempts=attempts+1 WHERE id=?",
@@ -613,7 +875,9 @@ class Collector:
                             "live",
                             teacher,
                             candidate,
-                            api_response,
+                            partial(api_response, response_limit=live_wire_limit(route))
+                            if self.verifier
+                            else api_response,
                             (route, json.loads(candidate["row"])),
                         )
                     )
@@ -622,14 +886,27 @@ class Collector:
                 any(kind != "poll" for kind, *_ in claimed)
                 and get(self.db, "started_at") is None
             ):
-                put(self.db, "started_at", time.time())
+                started = time.time()
+                put(self.db, "started_at", started)
+                if cutoff is None:
+                    cutoff = started + limits(self.spec)[0]
         # Each worker rechecks the deadline after these claims are committed.
         with self.db:
             for kind, teacher, item, action, args in claimed:
                 if cutoff is not None and time.time() >= cutoff:
                     release_unsent(self.db, kind, item)
+                    self.release_credit(kind, teacher)
                 else:
                     self.queue(kind, teacher, item, cutoff, action, *args)
+
+    def claim_poll(self, teacher, job):
+        self.reserve_credit("poll", teacher)
+        action = (
+            partial(batch.poll, response_limit=PAGE_WIRE_BYTES)
+            if self.verifier
+            else batch.poll
+        )
+        return "poll", teacher, job, action, (self.config["teachers"][teacher], job)
 
     def poll_candidates(self, teacher, now, slots, polling):
         jobs = self.db.execute(
@@ -681,24 +958,72 @@ class Collector:
             "attempts=attempts+1 WHERE id=?",
             ((local_id, request_id) for request_id in ids),
         )
-        return local_id, body
+        self.reserve_credit("submit", teacher)
+        action = (
+            partial(batch.submit, response_limit=128 * 1024)
+            if self.verifier
+            else batch.submit
+        )
+        return "submit", teacher, local_id, action, (route, body)
 
-    def reap(self, now):
+    def reap(self, now, *, drain_future=None):
         live = []
-        with self.db:
-            for future in [future for future in self.pending if future.done()]:
-                kind, teacher, item = self.pending.pop(future)
+        aborting = drain_future is not None
+        done = (
+            [drain_future]
+            if aborting
+            else [future for future in self.pending if future.done()]
+        )
+        live_done = [future for future in done if self.pending[future][0] == "live"]
+        self.next_flush = None
+        if self.verifier and live_done and not aborting:
+            if len(live_done) < GROUP_ROWS and len(done) == len(live_done):
+                # Let live completions accumulate for at most 5 ms per receipt flush.
+                now_mono = time.monotonic()
+                oldest = min(
+                    getattr(future, "completed_at", now_mono) for future in live_done
+                )
+                if time.monotonic() < oldest + 0.005:
+                    self.next_flush = oldest + 0.005
+                    return
+            if len(live_done) > GROUP_ROWS:
+                leftover = set(live_done[GROUP_ROWS:])
+                done = [future for future in done if future not in leftover]
+                self.next_flush = time.monotonic()
+        if not done:
+            return
+        with (
+            self.metrics.measure("receipt_commit" if self.verifier else "inline_reap"),
+            self.db,
+        ):
+            for future in done:
+                kind, teacher, item = self.pending[future]
                 if isinstance(future.exception(), DispatchExpired):
                     release_unsent(self.db, kind, item)
+                    if not aborting:
+                        self.release_credit(kind, teacher)
                     continue
+                self.metrics.http_completion(
+                    kind, getattr(future, "completed_at", time.monotonic())
+                )
                 route = self.config["teachers"][teacher]
                 settings = self.spec["routes"][teacher].get("batch")
                 if kind == "live":
+                    completed_at = getattr(future, "completed_at", time.monotonic())
+                    self.refill.setdefault(teacher, deque(maxlen=4096)).append(
+                        completed_at
+                    )
                     result = live_result(
                         self.db, teacher, item, future, self.tokenizer, now
                     )
                     if result:
-                        live.append(result)
+                        if self.verifier:
+                            request_id, _, payload, _ = result
+                            self.verifier.stage(
+                                request_id, payload, completed_at=completed_at
+                            )
+                        else:
+                            live.append(result)
                 elif kind == "submit":
                     submit_result(
                         self.db,
@@ -710,32 +1035,83 @@ class Collector:
                         self.tokenizer,
                         now,
                     )
-                else:
-                    poll_result(
-                        self.db,
-                        teacher,
-                        item,
-                        future,
-                        route,
-                        settings,
-                        self.tokenizer,
-                        now,
-                        self.spec.get("poll_seconds", 30),
-                    )
+                elif not aborting and poll_result(
+                    self.db,
+                    teacher,
+                    item,
+                    future,
+                    route,
+                    settings,
+                    self.tokenizer,
+                    now,
+                    self.spec.get("poll_seconds", 30),
+                    verifier=self.verifier,
+                    metrics=self.metrics,
+                ):
+                    continue  # A verifier now owns the page's reserved bytes.
+                if not aborting:
+                    self.release_credit(kind, teacher)
+            if live:
+                record_group(
+                    self.db, live, self.tokenizer, "live", metrics=self.metrics
+                )
+        for future in done:
+            del self.pending[future]
 
-            record_group(self.db, live, self.tokenizer, "live")
+
+def recover_inline(db, tokenizer):
+    while rows := db.execute(
+        "SELECT id,row,payload FROM requests WHERE state='received' "
+        "ORDER BY rowid LIMIT 256"
+    ).fetchall():
+        entries = [
+            (rid, json.loads(row), json.loads(payload), None)
+            for rid, row, payload in rows
+        ]
+        with db:
+            # This path handles durable receipts from an earlier opt-in run.
+            record_group(db, entries, tokenizer, "received")
 
 
-def run(path, tokenizer_cache, drain_seconds, attachment):
+def require_credentials(config, spec):
+    for teacher in spec["routes"]:
+        variable = config["teachers"][teacher]["api_key_env"]
+        if not os.environ.get(variable):
+            raise ValueError(f"Missing API credential environment {variable}")
+
+
+def run(
+    path,
+    tokenizer_cache,
+    drain_seconds,
+    attachment,
+    *,
+    verify_workers=0,
+    verify_buffer_mib=256,
+):
     path = Path(path)
     if drain_seconds < 0:
         raise ValueError("Drain duration must be nonnegative")
+    if verify_workers not in (0, 1, 2, 4) or verify_buffer_mib < 64:
+        raise ValueError(
+            "Use 0, 1, 2, or 4 verify workers and at least 64 MiB of buffer"
+        )
     with writer(path), closing(connect(path)) as db:
         config, spec = load_config(path, db)
         if get(db, "plan")["blockers"]:
             raise ValueError(
                 "Campaign is blocked by its plan. See synth campaign status"
             )
+        tokenizer, hashes = load_recipe_tokenizer(config, tokenizer_cache)
+        if hashes != get(db, "tokenizer"):
+            raise ValueError("Campaign tokenizer differs from the staged tokenizer")
+        if not verify_workers:
+            recover_inline(db, tokenizer)
+        recovering = bool(
+            db.execute(
+                "SELECT 1 FROM requests WHERE state='received' LIMIT 1"
+            ).fetchone()
+        )
         started = get(db, "started_at")
         complete = all(
             quota == usable for quota, usable in bucket_progress(db).values()
@@ -746,14 +1122,8 @@ def run(path, tokenizer_cache, drain_seconds, attachment):
         can_submit = (not complete or collect_primary) and (
             started is None or time.time() < started + limits(spec)[0]
         )
-        if can_submit or attachment or drain_seconds:
-            for teacher in spec["routes"]:
-                variable = config["teachers"][teacher]["api_key_env"]
-                if not os.environ.get(variable):
-                    raise ValueError(f"Missing API credential environment {variable}")
-        tokenizer, hashes = load_recipe_tokenizer(config, tokenizer_cache)
-        if hashes != get(db, "tokenizer"):
-            raise ValueError("Campaign tokenizer differs from the staged tokenizer")
+        if can_submit and not recovering or attachment or drain_seconds:
+            require_credentials(config, spec)
         with db:
             db.execute("UPDATE batches SET state='ambiguous' WHERE state='submitting'")
             for (request_id,) in db.execute(
@@ -795,30 +1165,41 @@ def run(path, tokenizer_cache, drain_seconds, attachment):
                 read_json(receipt),
                 verify_shards=True,
             )
-        Collector(path, db, config, spec, tokenizer, hashes).collect(drain_seconds)
+        collector = Collector(
+            path,
+            db,
+            config,
+            spec,
+            tokenizer,
+            hashes,
+            verify_workers=verify_workers,
+            verify_buffer_mib=verify_buffer_mib,
+            tokenizer_cache=Path(tokenizer_cache).resolve(),
+            recovering=recovering,
+        )
+        if verify_workers and any(
+            collector.credit(kind, teacher) > verify_buffer_mib * MIB * 3 // 4
+            for teacher, settings in spec["routes"].items()
+            for kind in (
+                ("live", "poll", "submit") if settings.get("batch") else ("live",)
+            )
+        ):
+            raise ValueError(
+                "Verification buffer cannot admit one configured HTTP operation"
+            )
+        collector.collect(drain_seconds)
     return status(path)
 
 
 def status(path, *, verify=False):
     path = Path(path)
-    with closing(connect(path)) as db:
+    with closing(connect(path, read_only=True)) as db:
         db.execute("BEGIN")
         config, spec = load_config(path, db)
         report = get(db, "plan")
         now = time.time()
         start = get(db, "started_at")
         frozen_at = get(db, "snapshot_at")
-        final = path / "finalization.json"
-        finalization = read_json(final) if final.exists() else None
-        output_error = None
-        if finalization:
-            try:
-                check_finalization(
-                    path, spec["manifests"], finalization, verify_shards=verify
-                )
-            except (KeyError, OSError, ValueError) as error:
-                output_error = str(error)
-                finalization = None
         progress = bucket_progress(db)
         shortfalls = {
             bucket: quota - usable for bucket, (quota, usable) in progress.items()
@@ -861,13 +1242,16 @@ def status(path, *, verify=False):
         freeze_seconds = qualification.get("freeze_seconds")
         projected_collection = max(delays, default=0) if None not in delays else None
         projected_finish_at = (
-            finalization["finished_at"]
-            if finalization
-            else now + projected_collection + freeze_seconds
+            now + projected_collection + freeze_seconds
             if projected_collection is not None and freeze_seconds is not None
             else None
         )
+        collection_elapsed = (frozen_at or now) - start if start is not None else 0
         for dataset in report["datasets"].values():
+            initial_deficit = round(
+                dataset["remaining_required_tokens_per_second"] * collection
+            )
+            initial_tokens = dataset["required_tokens"] - initial_deficit
             dataset["verified_tokens"] = sum(
                 progress[c["bucket"]][1] for c in dataset["cells"]
             )
@@ -878,12 +1262,15 @@ def status(path, *, verify=False):
                 bucket = cell["bucket"]
                 cell["verified_tokens"] = progress[bucket][1]
                 cell["remaining_tokens"] = shortfalls[bucket]
+            dataset["mean_new_usable_tokens_per_second"] = (
+                max(0, dataset["verified_tokens"] - initial_tokens) / collection_elapsed
+                if collection_elapsed > 0
+                else None
+            )
             dataset["projected_finish_at"] = projected_finish_at
         report.update(
             started_at=start,
             snapshot_at=frozen_at,
-            finalization=finalization,
-            output_error=output_error,
             projected_collection_seconds=projected_collection,
             live_projection_within_budget=(
                 projected_collection <= remaining_seconds and freeze_seconds <= finish
@@ -891,16 +1278,7 @@ def status(path, *, verify=False):
                 else None
             ),
             collection_stop_reason=get(db, "collection_stop_reason"),
-            elapsed_seconds=(
-                finalization["finished_at"] - start if finalization and start else None
-            ),
-            within_deadline=bool(
-                finalization
-                and start
-                and frozen_at <= start + collection
-                and finalization["finished_at"] - frozen_at <= finish
-                and finalization["finished_at"] <= start + collection + finish
-            ),
+            local_pipeline=get(db, "local_pipeline"),
             requests=[
                 dict(row)
                 for row in db.execute(
@@ -932,6 +1310,40 @@ def status(path, *, verify=False):
                 )
             ],
         )
+    # Hashing published shards can take minutes. Release the WAL read view first.
+    finalization = None
+    output_error = None
+    final = path / "finalization.json"
+    if frozen_at is not None and final.exists():
+        try:
+            receipt = read_json(final)
+            check_finalization(path, spec["manifests"], receipt, verify_shards=verify)
+            finished_at = receipt["finished_at"]
+            finalization = receipt
+        except (KeyError, OSError, ValueError) as error:
+            output_error = str(error)
+    finalization_elapsed = finished_at - frozen_at if finalization else 0
+    if finalization:
+        for dataset in report["datasets"].values():
+            dataset["projected_finish_at"] = finished_at
+    report.update(
+        finalization=finalization,
+        output_error=output_error,
+        finalized_dataset_tokens_per_second=(
+            sum(d["required_tokens"] for d in report["datasets"].values())
+            / finalization_elapsed
+            if finalization_elapsed > 0
+            else None
+        ),
+        elapsed_seconds=finished_at - start if finalization and start else None,
+        within_deadline=bool(
+            finalization
+            and start
+            and frozen_at <= start + collection
+            and finalization_elapsed <= finish
+            and finished_at <= start + collection + finish
+        ),
+    )
     return report
 
 
@@ -964,7 +1376,9 @@ def transport_metrics(db, start):
                 batches_without_cost_receipt=unsettled,
             )
         window = (
-            result["last_completed_at"] - start if result["last_completed_at"] else 0
+            result["last_completed_at"] - start
+            if start is not None and result["last_completed_at"] is not None
+            else 0
         )
         result["mean_verified_tokens_per_second"] = (
             result["unique_verified_tokens"] / window if window > 0 else None

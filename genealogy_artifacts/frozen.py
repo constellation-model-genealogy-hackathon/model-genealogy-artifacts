@@ -3,8 +3,10 @@
 import hashlib
 import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -121,6 +123,35 @@ def retain_target_suffix(labels, count, assistant):
     labels[start : start + masked] = [IGNORE] * masked
 
 
+def packed_table(rows):
+    """Construct the same Arrow lists without allocating a Python object per token."""
+    lengths = np.fromiter(
+        (len(row["input_ids"]) // 4 for row in rows), dtype=np.int64, count=len(rows)
+    )
+    offsets = np.empty(len(rows) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+    if offsets[-1] > np.iinfo(np.int32).max:
+        raise ValueError("A Parquet shard exceeds the Arrow list offset range")
+    arrow_offsets = pa.array(offsets.astype(np.int32))
+    ids = np.empty(offsets[-1], dtype=np.int32)
+    labels = np.full(offsets[-1], IGNORE, dtype=np.int32)
+    for row, start, end in zip(rows, offsets[:-1], offsets[1:], strict=True):
+        ids[start:end] = np.frombuffer(row["input_ids"], dtype=np.int32)
+        target = end - row["supervised_tokens"]
+        labels[target:end] = ids[target:end]
+    columns = [
+        pa.array([row[field.name] for row in rows], type=field.type)
+        for field in SCHEMA
+        if field.name not in {"input_ids", "labels"}
+    ]
+    columns.extend(
+        pa.ListArray.from_arrays(arrow_offsets, pa.array(array))
+        for array in (ids, labels)
+    )
+    return pa.Table.from_arrays(columns, schema=SCHEMA)
+
+
 def freeze(
     config,
     metadata,
@@ -133,6 +164,8 @@ def freeze(
     quotas=None,
     *,
     prepared=False,
+    packed=False,
+    metrics=None,
 ):
     recipe = config["recipes"][metadata["recipe"]]
     mix = recipe["mix"]
@@ -161,10 +194,17 @@ def freeze(
 
     def flush(staging):
         path = staging / f"part-{len(shards):06d}.parquet"
-        pq.write_table(pa.Table.from_pylist(buffer, schema=SCHEMA), path)
-        shards.append(
-            {"file": path.name, "sha256": checksum(path), "rows": len(buffer)}
-        )
+        with metrics.measure("parquet_assemble") if metrics else nullcontext():
+            table = (
+                packed_table(buffer)
+                if packed
+                else pa.Table.from_pylist(buffer, schema=SCHEMA)
+            )
+        with metrics.measure("parquet_write") if metrics else nullcontext():
+            pq.write_table(table, path)
+        with metrics.measure("parquet_hash") if metrics else nullcontext():
+            digest = checksum(path)
+        shards.append({"file": path.name, "sha256": digest, "rows": len(buffer)})
         buffer.clear()
 
     input_tokens = 0
@@ -185,7 +225,11 @@ def freeze(
             cell = cells[key]
             if encoded is None:
                 continue
-            ids, labels, assistant = encoded
+            if packed:
+                ids, assistant = encoded
+                labels = None
+            else:
+                ids, labels, assistant = encoded
             cell["eligible_examples"] += 1
             cell["eligible_assistant_tokens"] += assistant
             remaining = (
@@ -203,11 +247,12 @@ def freeze(
                 raise ValueError(
                     "Matched family quota exceeds available supervised tokens"
                 )
-            retain_target_suffix(labels, supervised, assistant)
+            if not packed:
+                retain_target_suffix(labels, supervised, assistant)
             families.update(row["family_id"].encode())
             cell["realized_examples"] += 1
             cell["realized_assistant_tokens"] += supervised
-            input_tokens += len(ids)
+            input_tokens += len(ids) // 4 if packed else len(ids)
             dispositions["selected"] += 1
             buffer.append(
                 {
