@@ -134,6 +134,77 @@ domains before their teacher allocations are filled.
 - For each shared-family group in the recipe, supply the other two manifests with repeated `--match-manifest` flags. Freeze intersects verified families and gives each common family the same supervised-token allocation in all three models. Where a quota shortens supervision, the mask preserves the answer suffix. Frozen rows retain full visible responses and the exact training labels.
 - `dataset.json` records candidate mix, verifier dispositions, realized example and supervised-token fractions, and shard SHA-256s. `account` deduplicates selected teacher outputs across datasets by request ID and adds the student exposure independently. The approval budget assumes one pass per cohort recipe.
 
+## Collect an OpenRouter campaign
+
+Campaigns use a JSON specification approved by its SHA-256. The specification
+pins the recipe SHA-256, route settings, spend cap, and every prompt shard's
+SHA-256. `plan` validates and stages the shards into a new SQLite ledger. It
+reports deduplicated request counts, token demand, estimated spend, and launch
+blockers before any inference requests are made.
+
+```sh
+uv run synth --recipes approved-recipes.yaml campaign plan \
+  --spec approved-campaign.json --approved-campaign-sha256 "$CAMPAIGN_SHA" \
+  --state data/campaign
+uv run synth campaign status --state data/campaign
+uv run synth campaign run --state data/campaign
+```
+
+The specification uses these fields.
+
+| Field | Required contents |
+| --- | --- |
+| `version`, `scope`, `recipe_sha256` | Version `1`. Scope `pilot` accepts smaller approved recipes. Scope `cohort` requires every nonempty training recipe at 1B supervised tokens and fixes the 105-minute collection and 15-minute finalization budgets. |
+| `manifests` | Recipe name to `{"primary": [{"path": "shard.jsonl", "sha256": "..."}], "reserve": [...]}`. Paths are relative to the specification. Rows use the existing prompt manifest format. Primary counts follow each recipe's cell allocation. Reserve families must be disjoint from all primary families. Matched members must have the same families in each partition. |
+| `account_concurrency`, `spend_cap_usd` | Account-wide limit for HTTP operations in this campaign and approved USD ceiling for the estimate. The estimate covers remaining eligible primary and reserve requests at their token budgets and approved route prices. Use a provider-side key limit if a hard billing ceiling is required. |
+| `routes` | Teacher to `live_concurrency`, `input_overhead`, `live_input_usd_per_million`, and `live_output_usd_per_million`. The input budget uses UTF-8 message bytes plus the approved per-request framing allowance. Cohort routes also require concurrent measurements in `tokens_per_prompt`, `live_tokens_per_second`, and `live_requests_per_second`. Measure yield over all attempted requests, including failures. |
+| `routes.<teacher>.batch` | Optional Batch route with `provider`, `provider_name`, `chunk_rows`, `chunk_bytes`, `max_pending`, `input_usd_per_million`, and `output_usd_per_million`. Mistral Medium 3.5 is the first candidate and Maverick is live-only. Set `result_model` when the returned model ID differs from the recipe route. Optional `submit_concurrency` and `poll_concurrency` allow overlapping operations on distinct batches within the account cap. Both default to one. Cohort Batch routes require measured `turnaround_seconds`, `qualified_requests`, and `qualified_tokens` at the concurrent load. |
+| `qualification`, `bucket_measurements` | Cohort qualification references pilot evidence via `evidence` and records `offline_finalize_tokens_per_second`, `shared_live_tokens_per_second`, `freeze_seconds`, `offline_teacher_tokens_per_second`, `offline_dataset_tokens_per_second`. A matched group also requires measured joint `tokens_per_prompt` and `live_tokens_per_second` under its first recipe name. To supply per-cell measurements for other recipes, use `recipe/domain/teacher` keys. |
+| `storage_budget_bytes` | Approved peak local footprint, required for cohorts. Include the ledger, encoded responses, SQLite staging, and Parquet artifacts. |
+| `reuse_pools` | Optional prior campaign state directories as `[{"path": "old-state", "campaign_sha256": "..."}]`. Matching requests reuse verified replies from those ledgers, including late arrivals, after checking the route and verifying them with the current tokenizer. |
+| Optional run settings | `poll_seconds`, `shard_rows`, and `finalize_workers`. Pilots may override `collection_seconds` and `finalization_seconds`, and set `collect_all_primary` to measure the full approved primary shard even if quotas are met early. |
+
+For an approved paid pilot, prepare representative disjoint shards at each
+ramp size and keep both teacher routes active. Record verified tokens per
+second, acceptance yield, Batch turnaround, reported spend, and the time from
+snapshot to checksum verification. The status output includes per-transport
+receipts and shows which batches have settled cost data. Review the shared
+capacity and reserve coverage before approving a cohort specification.
+
+`run` resumes the same ledger, so keep the state directory and use it on every
+restart. Confirmed 429s release claims after the route's `Retry-After` delay.
+Ambiguous submissions are held for reconciliation. If a Batch submission lost
+its acknowledgement, find the provider batch ID using the claim details from
+`status`, then attach it to the recorded claim.
+
+```sh
+uv run synth campaign run --state data/campaign \
+  --attach-batch "$LOCAL_CLAIM" "$OPENROUTER_BATCH_ID" --drain-seconds 120
+```
+
+`--drain-seconds` gives pending batches an additional read-only polling
+window after new submissions stop. Use it on a later run to import late replies
+into the ledger. Manual Batch attachments remain provisional until a result page
+matches the local claim's request IDs. The recorded snapshot determines the exact
+matched family allocations and the checksummed Parquet under `STATE/datasets`.
+`STATE/finalization.json` records the dataset report hashes and verification
+time. Use `status --verify` to rehash existing shards against the receipt.
+Dataset reports include candidate dispositions at snapshot time. Their Parquet
+accounting covers selected rows. Live-rate projections account for remaining
+route and shared capacity and the measured finalization time.
+
+Use the cached pinned tokenizer for the offline throughput check. Set
+`CAMPAIGN_REQUIRE_RATE=1` to enforce collection and aggregate finalization rates.
+
+```sh
+RAYON_NUM_THREADS=8 CAMPAIGN_LOAD_ROWS=3500 uv run pytest -q -s tests/test_campaign.py -k offline_load
+```
+
+For a wider offline load test, set `CAMPAIGN_LOAD_WORKERS` and `CAMPAIGN_LOAD_BATCH_WORKERS` to vary HTTP concurrency, and
+`CAMPAIGN_LOAD_CHUNK_ROWS` to split the mock Batch jobs. `CAMPAIGN_LOAD_COPIES` repeats
+the matched dataset group to exercise the finalizer at higher fan-out. `CAMPAIGN_LOAD_FINALIZE_WORKERS`
+sets the number of concurrent Parquet writers for the test.
+
 ## Prepare and qualify Apertus
 
 Use an authorized snapshot of the final `swiss-ai/Apertus-v1.5-8B` checkpoint at the recipe revision. The Hub currently gates the snapshot files. Extraction checks all source hashes and writes the text backbone, exact LM head and pinned tokenizer. The tokenizer pin uses Swiss AI's tool-call template fixes for agentic evaluations. [Official checkpoint](https://huggingface.co/swiss-ai/Apertus-v1.5-8B) · [Pinned Swiss AI implementation](https://github.com/swiss-ai/transformers/tree/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884)

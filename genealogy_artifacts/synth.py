@@ -9,6 +9,7 @@ from queue import SimpleQueue
 
 import requests
 
+from . import campaign
 from .cli_args import positive
 from .frozen import account, freeze, matched_family_quotas
 from .prompts import manifest_metadata, read_manifest, write_manifest
@@ -110,6 +111,7 @@ def parser():
     root.add_argument("--recipes", default="configs/cohort-v1.yaml")
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("review")
+    campaign.add_commands(commands.add_parser("campaign"))
     manifest = commands.add_parser("manifest")
     manifest.add_argument("--recipe", required=True)
     manifest.add_argument("--out", required=True)
@@ -139,6 +141,9 @@ def main():
     root = parser()
     args = root.parse_args()
     try:
+        if args.command == "campaign":
+            print(json.dumps(campaign.dispatch(args), indent=2))
+            return
         if args.command == "account":
             print(json.dumps(account(args.datasets, args.scratch), indent=2))
             return
@@ -205,7 +210,13 @@ def main():
                     quotas,
                 )
         print(json.dumps(result, indent=2))
-    except (ValueError, RuntimeError, KeyError, OSError) as error:
+    except (
+        ValueError,
+        RuntimeError,
+        KeyError,
+        OSError,
+        requests.RequestException,
+    ) as error:
         root.exit(1, f"{error}\n")
 
 

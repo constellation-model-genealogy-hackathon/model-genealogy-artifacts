@@ -89,26 +89,33 @@ def clear_claim(db, request_id):
         )
 
 
-def api_response(session, route, row):
-    request = {
+def chat_request(route, row):
+    return {
         "model": route["model"],
         "messages": [{"role": "user", "content": row["message"]}],
-        "provider": {
-            "order": [route["provider"]],
-            "allow_fallbacks": False,
-            "require_parameters": True,
-        },
         **route["parameters"],
+    }
+
+
+def api_response(session, route, row, timeout=180):
+    request = chat_request(route, row)
+    request["provider"] = {
+        "order": [route["provider"]],
+        "allow_fallbacks": False,
+        "require_parameters": True,
     }
     headers = {
         "Authorization": f"Bearer {os.environ[route['api_key_env']]}",
         "X-Request-ID": row["request_id"],
     }
     response = session.post(
-        route["endpoint"], json=request, headers=headers, timeout=180
+        route["endpoint"], json=request, headers=headers, timeout=timeout
     )
     response.raise_for_status()
-    raw = response.json()
+    return parse_chat_response(route, row, response.json())
+
+
+def parse_chat_response(route, row, raw, *, transport="live"):
     choice = raw["choices"][0]
     message = choice["message"]
     payload = {
@@ -138,6 +145,8 @@ def api_response(session, route, row):
         payload.update(final=body["final"], visible_reasoning=body.get("reasoning"))
     except (KeyError, TypeError, ValueError):
         payload.update(final=None, visible_reasoning=None, status="invalid_format")
+    if transport == "batch":
+        payload["generation"]["transport"] = transport
     validate_route(route, row, payload)
     return payload
 
