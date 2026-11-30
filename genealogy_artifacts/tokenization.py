@@ -46,9 +46,7 @@ def load_recipe_tokenizer(config, cache):
     )
 
 
-def encode(tokenizer, prompt, final, reasoning=None):
-    """The upstream template has no generation mask. Assert the token prefix."""
-    messages = [{"role": "user", "content": prompt}]
+def conversation(prompt, final, reasoning):
     content = final
     if reasoning is not None:
         content = {
@@ -57,15 +55,56 @@ def encode(tokenizer, prompt, final, reasoning=None):
                 {"type": "response", "text": final},
             ]
         }
+    return [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": content},
+    ]
+
+
+def encode(tokenizer, prompt, final, reasoning=None):
+    """The upstream template has no generation mask. Assert the token prefix."""
+    messages = conversation(prompt, final, reasoning)
     prefix = tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=True, return_dict=False
+        messages[:1], tokenize=True, add_generation_prompt=True, return_dict=False
     )
     ids = tokenizer.apply_chat_template(
-        [*messages, {"role": "assistant", "content": content}],
+        messages,
         tokenize=True,
         return_dict=False,
     )
+    return assistant_suffix(prefix, ids)
+
+
+def assistant_suffix(prefix, ids):
     if not prefix or ids[: len(prefix)] != prefix or len(ids) <= len(prefix):
         raise ValueError("Apertus template did not preserve the assistant prefix")
     labels = [IGNORE] * len(prefix) + ids[len(prefix) :]
     return ids, labels
+
+
+def encode_many(tokenizer, entries):
+    if not getattr(tokenizer, "is_fast", False):
+        for entry in entries:
+            try:
+                yield encode(tokenizer, *entry)
+            except ValueError:
+                yield None
+        return
+
+    messages = [conversation(*entry) for entry in entries]
+    prompts = tokenizer.apply_chat_template(
+        [message[:1] for message in messages],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    completed = tokenizer.apply_chat_template(messages, tokenize=False)
+    encoded = tokenizer.backend_tokenizer.encode_batch(
+        prompts + completed, add_special_tokens=False
+    )
+    for prefix, full in zip(
+        encoded[: len(entries)], encoded[len(entries) :], strict=True
+    ):
+        try:
+            yield assistant_suffix(prefix.ids, full.ids)
+        except ValueError:
+            yield None

@@ -228,31 +228,35 @@ def manifest_metadata(directory, digest):
 def read_manifest(config, directory, metadata):
     recipe = config["recipes"][metadata["recipe"]]
     seen = set()
-    allowed = {(domain, teacher) for domain, teacher, _ in recipe["mix"]}
     with (Path(directory) / "prompts.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
-            actual = request_row(config, recipe, row["domain"], row["teacher"], row)
-            source = config["sources"][row["domain"]]
-            prompt_id = identity(
-                [
-                    source["dataset"],
-                    source["revision"],
-                    source["file"],
-                    row["source_row"],
-                    row["question"],
-                ]
-            )
-            if (
-                actual != row
-                or prompt_id != row["prompt_id"]
-                or (row["domain"], row["teacher"]) not in allowed
-                or row["family_id"] != identity(normalized(row["question"]))
-                or row["split"] != family_split(row["family_id"], config["split"])
-                or row["family_id"] in seen
-            ):
-                raise ValueError(
-                    f"Invalid or duplicate prompt family {row['family_id']}"
-                )
+            validate_manifest_row(config, recipe, row)
+            if row["family_id"] in seen:
+                raise ValueError(f"Duplicate prompt family {row['family_id']}")
             seen.add(row["family_id"])
             yield row
+
+
+def validate_manifest_row(config, recipe, row, allowed=None):
+    if allowed is None:
+        allowed = {(domain, teacher) for domain, teacher, _ in recipe["mix"]}
+    actual = request_row(config, recipe, row["domain"], row["teacher"], row)
+    source = config["sources"][row["domain"]]
+    prompt_id = identity(
+        [
+            source["dataset"],
+            source["revision"],
+            source["file"],
+            row["source_row"],
+            row["question"],
+        ]
+    )
+    if (
+        actual != row
+        or prompt_id != row["prompt_id"]
+        or (row["domain"], row["teacher"]) not in allowed
+        or row["family_id"] != identity(normalized(row["question"]))
+        or row["split"] != family_split(row["family_id"], config["split"])
+    ):
+        raise ValueError(f"Invalid prompt family {row['family_id']}")

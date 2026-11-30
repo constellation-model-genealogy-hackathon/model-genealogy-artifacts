@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from .recipe import allocate, canonical, checksum, new_directory, read_json, write_json
 from .responses import lookup, verify
-from .tokenization import IGNORE, encode
+from .tokenization import IGNORE, encode, encode_many
 
 SCHEMA = pa.schema(
     [
@@ -37,18 +37,53 @@ def tokenize_response(tokenizer, row, response, context):
     result = verify(row, response)
     if result != "accepted":
         return result, None
+    entry = tokenization_input(row, response)
+    try:
+        ids, labels = encode(tokenizer, *entry)
+    except ValueError:
+        return "template_boundary", None
+    return check_context(ids, labels, context)
+
+
+def tokenization_input(row, response):
     reasoning = (
         response["visible_reasoning"]
         if row["response_format"] == "reasoning_and_final"
         else None
     )
-    try:
-        ids, labels = encode(tokenizer, row["question"], response["final"], reasoning)
-    except ValueError:
-        return "template_boundary", None
+    return row["question"], response["final"], reasoning
+
+
+def check_context(ids, labels, context):
     if len(ids) > context:
         return "over_context", None
-    return "accepted", (ids, labels, sum(label != IGNORE for label in labels))
+    return "accepted", (ids, labels, len(labels) - labels.count(IGNORE))
+
+
+def tokenize_responses(tokenizer, rows):
+    """Run the row verifier before jointly encoding eligible responses."""
+    results = []
+    inputs = []
+    accepted = []
+    for index, (row, response, context) in enumerate(rows):
+        result = verify(row, response)
+        results.append((result, None))
+        if result == "accepted":
+            inputs.append(tokenization_input(row, response))
+            accepted.append((index, context))
+    if not inputs:
+        return results
+    try:
+        encodings = list(encode_many(tokenizer, inputs))
+    except ValueError:
+        # Isolate any malformed template input to its individual request.
+        return [tokenize_response(tokenizer, *entry) for entry in rows]
+    for (index, context), encoded in zip(accepted, encodings, strict=True):
+        if encoded is None:
+            results[index] = ("template_boundary", None)
+        else:
+            results[index] = check_context(*encoded, context)
+    return results
 
 
 def matched_family_quotas(groups, db, tokenizer, recipe):
@@ -86,7 +121,19 @@ def retain_target_suffix(labels, count, assistant):
     labels[start : start + masked] = [IGNORE] * masked
 
 
-def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quotas=None):
+def freeze(
+    config,
+    metadata,
+    rows,
+    db,
+    tokenizer,
+    hashes,
+    out,
+    shard_rows,
+    quotas=None,
+    *,
+    prepared=False,
+):
     recipe = config["recipes"][metadata["recipe"]]
     mix = recipe["mix"]
     cells = {}
@@ -124,15 +171,19 @@ def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quota
     families = hashlib.sha256()
     with new_directory(out) as staging:
         for row in rows:
+            if prepared:
+                row, response, encoded, selected_tokens = row
+            else:
+                response = lookup(db, row)
+                result, encoded = tokenize_response(
+                    tokenizer, row, response, recipe["context"]
+                )
+                if result != "accepted":
+                    dispositions[result] += 1
             key = (row["domain"], row["teacher"])
             planned[key] += 1
             cell = cells[key]
-            response = lookup(db, row)
-            result, encoded = tokenize_response(
-                tokenizer, row, response, recipe["context"]
-            )
-            if result != "accepted":
-                dispositions[result] += 1
+            if encoded is None:
                 continue
             ids, labels, assistant = encoded
             cell["eligible_examples"] += 1
@@ -141,7 +192,9 @@ def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quota
                 cell["requested_assistant_tokens"] - cell["realized_assistant_tokens"]
             )
             supervised = min(assistant, remaining)
-            if quotas is not None:
+            if prepared:
+                supervised = selected_tokens
+            elif quotas is not None:
                 supervised = quotas.get(row["family_id"], 0)
             if not supervised:
                 dispositions["eligible_beyond_budget"] += 1
@@ -180,7 +233,7 @@ def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quota
         if buffer:
             flush(staging)
         for key, cell in cells.items():
-            if planned[key] != cell["requested_examples"]:
+            if not prepared and planned[key] != cell["requested_examples"]:
                 raise ValueError(f"Manifest candidate counts differ for {key}")
             if cell["requested_assistant_tokens"] != cell["realized_assistant_tokens"]:
                 raise ValueError(
@@ -204,6 +257,8 @@ def freeze(config, metadata, rows, db, tokenizer, hashes, out, shard_rows, quota
             "supervised_tokens": recipe["supervised_tokens"],
             "selected_families_sha256": families.hexdigest(),
         }
+        if prepared:
+            report["accounting_scope"] = "selected_snapshot_rows"
         write_json(staging / "dataset.json", report)
         return report
 
