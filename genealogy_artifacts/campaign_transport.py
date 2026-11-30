@@ -5,12 +5,13 @@ import os
 import re
 import time
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 
 from requests import RequestException
 
 from .campaign_store import record, record_group
 from .recipe import canonical
-from .responses import chat_request, parse_chat_response
+from .responses import bounded_json, chat_request, parse_chat_response
 
 BATCHES = "https://openrouter.ai/api/v1/batches"
 CHAT = "/v1/chat/completions"
@@ -63,32 +64,49 @@ def batch_body(route, settings, candidates):
     return ids, canonical(body).encode()
 
 
-def submit(session, route, body, timeout):
+def submit(session, route, body, timeout, *, response_limit=None):
+    streaming = {"stream": True} if response_limit is not None else {}
     response = session.post(
         BATCHES,
         data=body,
         headers={**auth(route), "Content-Type": "application/json"},
         timeout=timeout,
+        **streaming,
     )
-    response.raise_for_status()
     if response.status_code != 202:
-        raise ValueError(
-            f"Unexpected Batch submission response HTTP {response.status_code}"
-        )
-    return response.json()
+        with response:
+            response.raise_for_status()
+            raise ValueError(
+                f"Unexpected Batch submission response HTTP {response.status_code}"
+            )
+    return (
+        response.json()
+        if response_limit is None
+        else bounded_json(response, response_limit)
+    )
 
 
-def find_metadata(session, route, provider_id, *, created):
+def find_metadata(session, route, provider_id, *, created, response_limit=None):
     """Look up a candidate without retrieving inline results."""
     params = {
         "limit": 100,
         "created_after": max(0, int(created) - 120),
         "created_before": int(created) + 180,
     }
+    streaming = {"stream": True} if response_limit is not None else {}
     for _ in range(100):
-        response = session.get(BATCHES, params=params, headers=auth(route), timeout=15)
-        response.raise_for_status()
-        page = response.json()
+        response = session.get(
+            BATCHES,
+            params=params,
+            headers=auth(route),
+            timeout=15,
+            **streaming,
+        )
+        if response_limit is None:
+            response.raise_for_status()
+            page = response.json()
+        else:
+            page = bounded_json(response, response_limit)
         for entry in page["data"]:
             if entry["id"] == provider_id:
                 return entry
@@ -113,6 +131,8 @@ def inline_results(session, route, url, timeout):
                 raise ValueError("Inline Batch results exceed the 8 MiB recovery limit")
             payload.extend(chunk)
     metadata = json.loads(payload)
+    if not isinstance(metadata, dict):
+        raise ValueError("Inline Batch response must be an object")
     return {
         "data": metadata.pop("results", None) or [],
         "has_more": False,
@@ -120,34 +140,52 @@ def inline_results(session, route, url, timeout):
     }, metadata
 
 
-def poll(session, route, job, timeout):
+def poll(session, route, job, timeout, *, response_limit=None):
     url = f"{BATCHES}/{batch_id(job['provider_id'])}"
     params = {"limit": 500}
     if job["cursor"]:
         params["cursor"] = job["cursor"]
+    streaming = {"stream": True} if response_limit is not None else {}
     response = session.get(
-        f"{url}/results", params=params, headers=auth(route), timeout=timeout
+        f"{url}/results",
+        params=params,
+        headers=auth(route),
+        timeout=timeout,
+        **streaming,
     )
     if response.status_code == 413:
+        response.close()
         return inline_results(session, route, url, timeout)
-    response.raise_for_status()
-    page = response.json()
+    if response_limit is None:
+        response.raise_for_status()
+        page = response.json()
+    else:
+        page = bounded_json(response, response_limit)
     metadata = None
+    metadata_limit = 1 << 20 if response_limit is not None else None
     if not job["provider_name"] or (
         not job["cursor"] and not page["data"] and not page["has_more"]
     ):
         if not page["data"]:
-            response = session.get(url, headers=auth(route), timeout=timeout)
-            response.raise_for_status()
-            metadata = response.json()
+            inline_page, metadata = inline_results(session, route, url, timeout)
+            if inline_page["data"]:
+                page = inline_page
         else:
             metadata = find_metadata(
-                session, route, job["provider_id"], created=job["created"]
+                session,
+                route,
+                job["provider_id"],
+                created=job["created"],
+                response_limit=metadata_limit,
             )
     if metadata is None and not page["has_more"]:
         try:
             candidate = find_metadata(
-                session, route, job["provider_id"], created=job["created"]
+                session,
+                route,
+                job["provider_id"],
+                created=job["created"],
+                response_limit=metadata_limit,
             )
         except (RequestException, ValueError, KeyError, TypeError):
             # Settlement telemetry can lag result delivery. Retain the result page.
@@ -171,7 +209,15 @@ def validate_metadata(meta, route, settings, provider_id, count):
         )
 
 
-def import_page(db, job, route, settings, page, metadata, tokenizer):
+class ResultPage(NamedTuple):
+    entries: list
+    provider: str | None
+    cursor: str | None
+    has_more: bool
+    metadata: dict | None
+
+
+def prepare_page(db, job, route, settings, page, metadata):
     local_id = job["id"]
     provider = job["provider_name"]
     if metadata is not None:
@@ -181,7 +227,7 @@ def import_page(db, job, route, settings, page, metadata, tokenizer):
         validate_metadata(metadata, route, settings, job["provider_id"], count)
         provider = metadata["provider"]
         if metadata["status"] not in FINAL:
-            return False
+            return None
     cursor = page["next_cursor"]
     if page["has_more"] and (not cursor or cursor == job["cursor"]):
         raise ValueError("Batch result page is missing a progressing cursor")
@@ -193,28 +239,42 @@ def import_page(db, job, route, settings, page, metadata, tokenizer):
         "provider_name": settings["provider_name"],
         "model": settings.get("result_model", route["model"]),
     }
+    # Check every custom ID before accepting a provisional attachment or any row.
     entries = {}
     for item in page["data"]:
-        request_id = item["custom_id"]
-        request = db.execute(
-            "SELECT row,state FROM requests WHERE id=? AND batch=?",
-            (request_id, local_id),
-        ).fetchone()
-        if request is None:
-            raise ValueError(f"Batch returned an unclaimed request ID: {request_id}")
-        if request["state"] == "batch":
-            entries.setdefault(request_id, (request["row"], item))
-    if not job["confirmed"]:
-        if not entries:
-            raise ValueError("Unconfirmed Batch has no matching results")
-        db.execute("UPDATE batches SET confirmed=1 WHERE id=?", (local_id,))
+        entries.setdefault(item["custom_id"], item)
+    requests = {}
+    ids = list(entries)
+    for offset in range(0, len(ids), 256):
+        group = ids[offset : offset + 256]
+        placeholders = ",".join("?" for _ in group)
+        for request_id, state, response_format in db.execute(
+            "SELECT id,state,json_extract(row,'$.response_format') FROM requests "
+            f"WHERE batch=? AND id IN ({placeholders})",
+            (local_id, *group),
+        ):
+            item = entries[request_id]
+            entries[request_id] = None
+            if state == "batch":
+                requests[request_id] = response_format, item
+    if any(item is not None for item in entries.values()):
+        raise ValueError("Batch returned an unclaimed request ID")
+    if not job["confirmed"] and not requests:
+        raise ValueError("Unconfirmed Batch has no matching results")
     verified = []
-    for request_id, (raw, item) in entries.items():
+    for request_id in ids:
+        if request_id not in requests:
+            continue
+        response_format, item = requests[request_id]
         payload = None
         error = "batch_row_error"
-        row = json.loads(raw)
+        row = {"request_id": request_id, "response_format": response_format}
         response = item.get("response") or {}
-        if not item.get("error") and response.get("status_code") == 200:
+        if (
+            not item.get("error")
+            and isinstance(response, dict)
+            and response.get("status_code") == 200
+        ):
             try:
                 body = dict(response["body"])
                 if body.get("provider") is None:
@@ -223,17 +283,39 @@ def import_page(db, job, route, settings, page, metadata, tokenizer):
                 payload["generation"]["batch_id"] = job["provider_id"]
             except (TypeError, IndexError, KeyError, ValueError):
                 error = "batch_invalid_response"
-        verified.append((request_id, row, payload, error))
-    record_group(db, verified, tokenizer, "batch", batch=local_id)
-    if page["has_more"]:
+        # Keep prompt rows in SQLite until a verifier has room for them.
+        verified.append((request_id, canonical(payload) if payload else None, error))
+    if metadata is not None and not page["has_more"]:
+        completed = metadata["request_counts"].get("completed", 0)
+        if type(completed) is int and completed > 0:
+            (received,) = db.execute(
+                "SELECT COUNT(*) FROM requests WHERE batch=? "
+                "AND (state='done' OR disposition='batch_invalid_response')",
+                (local_id,),
+            ).fetchone()
+            received += sum(
+                payload is not None or error == "batch_invalid_response"
+                for _, payload, error in verified
+            )
+            if received < completed:
+                return None  # Results can lag the terminal metadata.
+    return ResultPage(verified, provider, cursor, page["has_more"], metadata)
+
+
+def finish_page(db, job, page, tokenizer):
+    local_id = job["id"]
+    if not job["confirmed"]:
+        db.execute("UPDATE batches SET confirmed=1 WHERE id=?", (local_id,))
+    metadata = page.metadata
+    if page.has_more:
         db.execute(
             "UPDATE batches SET cursor=?,provider_name=?,next_poll=0 WHERE id=?",
-            (cursor, provider, local_id),
+            (page.cursor, page.provider, local_id),
         )
     else:
         if metadata:
-            usage = metadata.get("usage") or {}
-            cost = usage.get("cost")
+            usage = metadata.get("usage")
+            cost = usage.get("cost") if isinstance(usage, dict) else None
             if type(cost) in (int, float) and cost >= 0:
                 db.execute("UPDATE batches SET cost=? WHERE id=?", (cost, local_id))
         finish_batch(
@@ -241,9 +323,30 @@ def import_page(db, job, route, settings, page, metadata, tokenizer):
             local_id,
             tokenizer,
             f"batch_{metadata['status']}"
-            if metadata and not entries
+            if metadata and not page.entries
             else "batch_missing_result",
         )
+
+
+def import_page(db, job, route, settings, page, metadata, tokenizer, *, metrics=None):
+    prepared = prepare_page(db, job, route, settings, page, metadata)
+    if prepared is None:
+        return False
+    entries = []
+    for request_id, payload, error in prepared.entries:
+        (raw,) = db.execute(
+            "SELECT row FROM requests WHERE id=?", (request_id,)
+        ).fetchone()
+        entries.append(
+            (
+                request_id,
+                json.loads(raw),
+                json.loads(payload) if payload else None,
+                error,
+            )
+        )
+    record_group(db, entries, tokenizer, "batch", batch=job["id"], metrics=metrics)
+    finish_page(db, job, prepared, tokenizer)
     return True
 
 

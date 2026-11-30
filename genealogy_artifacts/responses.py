@@ -97,7 +97,29 @@ def chat_request(route, row):
     }
 
 
-def api_response(session, route, row, timeout=180):
+class ResponseTooLarge(ValueError):
+    """A completed HTTP response exceeded the reserved decoded envelope."""
+
+
+def bounded_json(response, limit):
+    with response:
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_content(64 * 1024):
+            if len(body) + len(chunk) > limit:
+                raise ResponseTooLarge(
+                    "HTTP result exceeds the reserved response bytes"
+                )
+            body.extend(chunk)
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as error:
+        from requests.exceptions import JSONDecodeError
+
+        raise JSONDecodeError(error.msg, error.doc, error.pos) from error
+
+
+def api_response(session, route, row, timeout=180, *, response_limit=None):
     request = chat_request(route, row)
     request["provider"] = {
         "order": [route["provider"]],
@@ -108,16 +130,27 @@ def api_response(session, route, row, timeout=180):
         "Authorization": f"Bearer {os.environ[route['api_key_env']]}",
         "X-Request-ID": row["request_id"],
     }
+    streaming = {"stream": True} if response_limit is not None else {}
     response = session.post(
-        route["endpoint"], json=request, headers=headers, timeout=timeout
+        route["endpoint"],
+        json=request,
+        headers=headers,
+        timeout=timeout,
+        **streaming,
     )
-    response.raise_for_status()
-    return parse_chat_response(route, row, response.json())
+    if response_limit is None:
+        response.raise_for_status()
+        raw = response.json()
+    else:
+        raw = bounded_json(response, response_limit)
+    return parse_chat_response(route, row, raw)
 
 
 def parse_chat_response(route, row, raw, *, transport="live"):
     choice = raw["choices"][0]
     message = choice["message"]
+    if not isinstance(message, dict):
+        raise ValueError("Chat completion message must be an object")
     payload = {
         "actual_model": raw.get("model"),
         "actual_provider": raw.get("provider"),
@@ -148,6 +181,8 @@ def parse_chat_response(route, row, raw, *, transport="live"):
     if transport == "batch":
         payload["generation"]["transport"] = transport
     validate_route(route, row, payload)
+    # Reject values that cannot be stored in the SQLite JSON payload.
+    json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return payload
 
 
