@@ -119,7 +119,11 @@ Set the example's checkpoint and EnvScaler dataset paths to your local copies
 and start the EnvScaler worker before launch. The recipe uses 32 global prompt
 groups, eight samples per group, 64 steps, and one update epoch. Text and
 EnvScaler waves are capped at 32 and eight rollouts respectively. Per-GPU
-training microbatches start at one.
+training microbatches start at one. Some published EnvScaler tool lists
+exceed 2,048 Harmony tokens before the task text. Check the rendered prompts
+for the selected task IDs, including tool declarations, before launching.
+Use IDs whose prompts fit the context or increase the recipe context and
+remeasure memory. [EnvScaler environments](https://huggingface.co/datasets/XXHStudyHard/EnvScaler-191-Env)
 
 Resume with the same command and `--resume` on the same process topology.
 `resume-zero3.json` identifies the last committed checkpoint. Each completed
