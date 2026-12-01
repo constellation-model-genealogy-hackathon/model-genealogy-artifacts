@@ -61,18 +61,34 @@ def conversation(prompt, final, reasoning):
     ]
 
 
-def encode(tokenizer, prompt, final, reasoning=None):
-    """The upstream template has no generation mask. Assert the token prefix."""
-    messages = conversation(prompt, final, reasoning)
+def encode_conversation(tokenizer, messages, final, reasoning=None):
+    """Encode the candidate turn with its full conversation prefix."""
+    if reasoning is not None:
+        messages = [
+            {
+                **msg,
+                "content": {"blocks": [{"type": "response", "text": msg["content"]}]},
+            }
+            if msg["role"] == "assistant"
+            else msg
+            for msg in messages
+        ]
     prefix = tokenizer.apply_chat_template(
-        messages[:1], tokenize=True, add_generation_prompt=True, return_dict=False
+        messages, tokenize=True, add_generation_prompt=True, return_dict=False
     )
     ids = tokenizer.apply_chat_template(
-        messages,
+        [*messages, conversation("", final, reasoning)[-1]],
         tokenize=True,
         return_dict=False,
     )
     return assistant_suffix(prefix, ids)
+
+
+def encode(tokenizer, prompt, final, reasoning=None):
+    """The upstream template has no generation mask. Assert the token prefix."""
+    return encode_conversation(
+        tokenizer, [{"role": "user", "content": prompt}], final, reasoning
+    )
 
 
 def assistant_suffix(prefix, ids):

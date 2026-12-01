@@ -244,9 +244,30 @@ def store_verified(
     batch=None,
     failure_state="failed",
 ):
-    complete = serialized is not None or state == "received"
+    retain = state in {"received", "judge_queued"}
+    if verified.disposition == "judge_pending":
+        return bool(
+            db.execute(
+                "UPDATE requests SET state='judge_wait',payload=CASE WHEN ? "
+                "THEN payload "
+                "ELSE ? END,encoded=?,disposition=?,verified=? "
+                "WHERE id=? AND state=? AND batch IS ?",
+                (
+                    retain,
+                    serialized,
+                    verified.encoded,
+                    "judge_pending",
+                    verified.tokens,
+                    request_id,
+                    state,
+                    batch,
+                ),
+            ).rowcount
+        )
+    complete = serialized is not None or retain
     updated = db.execute(
-        "UPDATE requests SET state=?,payload=CASE WHEN state='received' THEN payload "
+        "UPDATE requests SET state=?,payload=CASE WHEN "
+        "state IN ('received','judge_queued') THEN payload "
         "ELSE ? END,encoded=?,disposition=?,completed=?,verified=? "
         "WHERE id=? AND state=? AND batch IS ?",
         (
@@ -301,7 +322,9 @@ def record(
         verified = packed_result(
             prepared
             if prepared is not None
-            else tokenize_response(tokenizer, row, payload, max_context(db, request_id))
+            else tokenize_response(
+                tokenizer, row, payload, max_context(db, request_id), queue_judge=True
+            )
         )
     return store_verified(
         db,

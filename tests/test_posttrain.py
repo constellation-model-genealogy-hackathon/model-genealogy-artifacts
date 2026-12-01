@@ -970,3 +970,37 @@ def test_math_reward_normalizes_final_numeric_answer(response, reference, reward
     from genealogy_artifacts.posttrain_data import math_reward
 
     assert math_reward(response, reference, "word-problem") == reward
+
+
+def test_frozen_text_uses_full_prefix_and_supervises_only_final_turn(
+    checkpoint, monkeypatch
+):
+    _, tokenizer, _ = checkpoint
+    prefix = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "world"},
+        {"role": "user", "content": "two"},
+    ]
+    row = {
+        "prompt": "hello",
+        "visible_reasoning": None,
+        "final_answer": "four",
+        "generation_json": json.dumps({"conversation_prefix": prefix}),
+    }
+    monkeypatch.setattr(
+        "genealogy_artifacts.posttrain_data.frozen_examples", lambda *_, **__: [row]
+    )
+    (example,) = iter_sft({"kind": "frozen_text", "path": "fixture"}, tokenizer, None)
+    assert tokenizer.convert_ids_to_tokens(list(example.tokens)) == [
+        "user",
+        "hello",
+        "assistant",
+        "world",
+        "[EOS]",
+        "user",
+        "two",
+        "assistant",
+        "four",
+        "[EOS]",
+    ]
+    assert [i for i, token in enumerate(example.labels) if token >= 0] == [8, 9]

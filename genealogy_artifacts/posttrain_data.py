@@ -70,7 +70,14 @@ def chat_ids(
     )
 
 
-def encode_sft(tokenizer, row, *, template_date=None, enable_thinking=None):
+def encode_sft(
+    tokenizer,
+    row,
+    *,
+    template_date=None,
+    enable_thinking=None,
+    final_turn_only=False,
+):
     messages = row.get("messages")
     if messages is None:
         messages = [
@@ -86,7 +93,9 @@ def encode_sft(tokenizer, row, *, template_date=None, enable_thinking=None):
     ids = render(messages)
     labels = [IGNORE] * len(ids)
     for i, message in enumerate(messages):
-        if message["role"] != "assistant":
+        if message["role"] != "assistant" or (
+            final_turn_only and i != len(messages) - 1
+        ):
             continue
         prefix = render(messages[:i], generate=True)
         through = render(messages[: i + 1])
@@ -233,7 +242,7 @@ def frozen_manifest(source, *, evaluation=False):
 def frozen_examples(source, tokenizer_path, *, evaluation=False):
     path = Path(source["path"])
     report = frozen_manifest(source, evaluation=evaluation)
-    columns = ["request_id", "prompt_id", "family_id", "prompt"]
+    columns = ["request_id", "prompt_id", "family_id", "prompt", "generation_json"]
     if source["kind"] == "frozen_text":
         columns.extend(("final_answer", "visible_reasoning"))
     else:
@@ -249,6 +258,13 @@ def frozen_examples(source, tokenizer_path, *, evaluation=False):
     return frozen_rows(path, report, columns)
 
 
+def frozen_prefix(row):
+    generation = json.loads(row.get("generation_json") or "{}")
+    return generation.get("conversation_prefix") or [
+        {"role": "user", "content": row["prompt"]}
+    ]
+
+
 def sft_membership(row):
     for name in ("request_id", "family_id", "prompt_id"):
         if row.get(name) is not None:
@@ -260,7 +276,8 @@ def sft_membership(row):
                 yield identity(["prompt", messages])
             messages.append([message["role"], message.get("content")])
     elif "prompt" in row:
-        yield identity(["prompt", [["user", row["prompt"]]]])
+        prefix = [[msg["role"], msg.get("content")] for msg in frozen_prefix(row)]
+        yield identity(["prompt", prefix])
 
 
 def iter_sft(
@@ -298,12 +315,26 @@ def iter_sft(
                     if source.get("visible_reasoning", True)
                     else None
                 )
-                messages = conversation(row["prompt"], final, None)
+                prefix = frozen_prefix(row)
+                messages = [*prefix, conversation("", final, None)[-1]]
                 if reasoning:
                     if "<|channel|>" in template:
                         messages[-1]["thinking"] = reasoning
                     elif "thoughts" in template:
-                        messages = conversation(row["prompt"], final, reasoning)
+                        messages = [
+                            {
+                                **msg,
+                                "content": {
+                                    "blocks": [
+                                        {"type": "response", "text": msg["content"]}
+                                    ]
+                                },
+                            }
+                            if msg["role"] == "assistant"
+                            else msg
+                            for msg in prefix
+                        ]
+                        messages.append(conversation("", final, reasoning)[-1])
                     elif gemma_thinking:
                         messages[-1]["reasoning"] = reasoning
                     else:
@@ -315,6 +346,7 @@ def iter_sft(
                 row,
                 template_date=template_date,
                 enable_thinking=True if gemma_thinking else None,
+                final_turn_only=kind == "frozen_text",
             )
         if (
             len(ids) != len(labels)

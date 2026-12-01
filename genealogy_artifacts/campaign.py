@@ -15,6 +15,7 @@ from threading import Event
 
 import requests
 
+from . import campaign_judges, judge_queue
 from . import campaign_transport as batch
 from .campaign_metrics import CampaignMetrics
 from .campaign_plan import limits, load_config, measurements, plan, teacher_demand
@@ -470,6 +471,7 @@ class Collector:
         self.tokenizer_cache = tokenizer_cache
         self.recovering = recovering
         self.verifier = None
+        self.judges = None
         self.metrics = CampaignMetrics()
         self.wakeup = Event()
         self.refill = {}
@@ -545,6 +547,11 @@ class Collector:
 
     def collect(self, drain_seconds):
         with ExitStack() as stack:
+            if "judge_policy" in self.spec:
+                self.judges = campaign_judges.CampaignJudges(
+                    self.db, self.spec["judge_policy"]
+                )
+                stack.callback(self.judges.close)
             if self.verify_workers:
                 with self.metrics.measure("verifier_startup"):
                     self.verifier = VerificationQueue(
@@ -601,6 +608,10 @@ class Collector:
                 if self.recovering and not self.verifier.receipts:
                     self.recovering = False
             now = time.time()
+            judging = self.judges and self.judges.tick(
+                dispatch=(cutoff is None or now < cutoff)
+                and (get(self.db, "snapshot_at") is None or self.collect_all_primary)
+            )
             if self.finalizer is not None and self.finalizer.done():
                 self.finalizer.result()
             with self.metrics.measure("snapshot"):
@@ -626,6 +637,8 @@ class Collector:
                     not frozen
                     and not self.pending
                     and not (self.verifier and self.verifier.pending)
+                    and not judging
+                    and not (self.judges and self.judges.dispatcher.active())
                     and not self.pollable()
                     and not self.has_primary_work()
                 )
@@ -663,6 +676,10 @@ class Collector:
             if (
                 not self.pending
                 and not (self.verifier and self.verifier.pending)
+                and not judging
+                and not (
+                    self.judges and self.judges.dispatcher.active(retries=submit_work)
+                )
                 and not self.should_wait(submit_work, draining, frozen)
             ):
                 with self.db:
@@ -1112,6 +1129,12 @@ def run(
         )
     with writer(path), closing(connect(path)) as db:
         config, spec = load_config(path, db)
+        if "judge_policy" in spec:
+            if not os.environ.get("OPENAI_API_KEY"):
+                raise ValueError(
+                    "Missing OPENAI_API_KEY for the approved Decisions queue"
+                )
+            campaign_judges.initialize(db)
         if get(db, "plan")["blockers"]:
             raise ValueError(
                 "Campaign is blocked by its plan. See synth campaign status"
@@ -1324,6 +1347,32 @@ def status(path, *, verify=False):
                 )
             ],
         )
+        if (
+            "judge_policy" in spec
+            and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='judgments'"
+            ).fetchone()
+        ):
+            window_end = frozen_at or now
+            tokens = sum(
+                dataset["verified_tokens"] for dataset in report["datasets"].values()
+            )
+            report["judges"] = judge_queue.stats(
+                db, tokens, window_end - start if start is not None else None
+            )
+            teacher = sum(
+                row["reported_spend_usd"] or 0 for row in report["transport_metrics"]
+            )
+            credit_fee = teacher * spec.get("credit_fee_rate", 0)
+            estimate = teacher + credit_fee + report["judges"]["judge_usd"]
+            report["observed_cost"] = {
+                "reported_openrouter_usd": teacher,
+                "estimated_openrouter_credit_fee_usd": credit_fee,
+                "direct_openai_judge_usd": report["judges"]["judge_usd"],
+                "known_cost_per_accepted_token_usd": estimate / tokens
+                if tokens
+                else None,
+            }
     # Hashing published shards can take minutes. Release the WAL read view first.
     finalization = None
     output_error = None
@@ -1369,7 +1418,8 @@ def transport_metrics(db, start):
             COUNT(*) AS unique_requests,
             SUM(attempts) AS attempted_submissions,
             COUNT(CASE WHEN disposition='accepted' THEN 1 END) AS verified_responses,
-            COALESCE(SUM(verified),0) AS unique_verified_tokens,
+            COALESCE(SUM(CASE WHEN disposition='accepted' THEN verified END),0)
+                AS unique_verified_tokens,
             SUM(json_extract(payload,'$.generation.usage.cost')) AS reported_spend_usd,
             COUNT(json_extract(payload,'$.generation.usage.cost')) AS cost_receipts,
             MAX(completed) AS last_completed_at

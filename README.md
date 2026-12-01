@@ -302,7 +302,7 @@ The specification uses these fields.
 | `manifests` | Recipe name to `{"primary": [{"path": "shard.jsonl", "sha256": "..."}], "reserve": [...]}`. Paths are relative to the specification. Rows use the existing prompt manifest format. Primary counts follow each recipe's cell allocation. Reserve families must be disjoint from all primary families. Matched members must have the same families in each partition. |
 | `account_concurrency`, `spend_cap_usd` | Account-wide limit for HTTP operations in this campaign and approved USD ceiling for the estimate. The estimate covers remaining eligible primary and reserve requests at their token budgets and approved route prices. Use a provider-side key limit if a hard billing ceiling is required. |
 | `routes` | Teacher to `live_concurrency`, `input_overhead`, `live_input_usd_per_million`, and `live_output_usd_per_million`. The input budget uses UTF-8 message bytes plus the approved per-request framing allowance. Cohort routes also require concurrent measurements in `tokens_per_prompt`, `live_tokens_per_second`, and `live_requests_per_second`. Measure yield over all attempted requests, including failures. |
-| `routes.<teacher>.batch` | Optional Batch route with `provider`, `provider_name`, `chunk_rows`, `chunk_bytes`, `max_pending`, `input_usd_per_million`, and `output_usd_per_million`. Mistral Medium 3.5 is the first candidate and Maverick is live-only. Set `result_model` when the returned model ID differs from the recipe route. Optional `submit_concurrency` and `poll_concurrency` allow overlapping operations on distinct batches within the account cap. Both default to one. Cohort Batch routes require measured `turnaround_seconds`, `qualified_requests`, and `qualified_tokens` at the concurrent load. |
+| `routes.<teacher>.batch` | Optional Batch route with `provider`, `provider_name`, `chunk_rows`, `chunk_bytes`, `max_pending`, `input_usd_per_million`, and `output_usd_per_million`. Mistral Medium 3.5 is the first candidate and Maverick is live-only. Set `metadata_model` when the batch acknowledgement and status use a different model ID. Set `result_model` when completion bodies use a different model ID. Optional `submit_concurrency` and `poll_concurrency` allow overlapping operations on distinct batches within the account cap. Both default to one. Cohort Batch routes require measured `turnaround_seconds`, `qualified_requests`, and `qualified_tokens` at the concurrent load. |
 | `qualification`, `bucket_measurements` | Cohort qualification references pilot evidence via `evidence` and records `offline_finalize_tokens_per_second`, `shared_live_tokens_per_second`, `freeze_seconds`, `offline_teacher_tokens_per_second`, `offline_dataset_tokens_per_second`. A matched group also requires measured joint `tokens_per_prompt` and `live_tokens_per_second` under its first recipe name. To supply per-cell measurements for other recipes, use `recipe/domain/teacher` keys. |
 | `storage_budget_bytes` | Approved peak local footprint, required for cohorts. Include the ledger, encoded responses, SQLite staging, and Parquet artifacts. |
 | `reuse_pools` | Optional prior campaign state directories as `[{"path": "old-state", "campaign_sha256": "..."}]`. Matching requests reuse verified replies from those ledgers, including late arrivals, after checking the route and verifying them with the current tokenizer. |
@@ -395,6 +395,102 @@ fixture size before running it. Use `CAMPAIGN_REQUIRE_RATE=1` when
 qualifying collection and aggregate finalization. Set
 `CAMPAIGN_LOAD_OFFERED_TPS` above the required rate to leave room for
 response-length variation and Batch release intervals.
+
+## Distillation cost pilot
+
+The cost pilot samples six prompt families from each of four length strata per
+source. Teachers for the same source see the same 24 families. Two canaries
+gate each pool. Live collection and Mistral Medium Batch run concurrently.
+Keep manifests, verifier references, raw replies, and ledgers on organizer
+storage.
+
+```sh
+uv run python -m genealogy_artifacts.text_pilot_sources --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot select --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot build --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot run \
+  --repo "$repo" --manifest "$manifest" --env-file "$env_file" \
+  --approved-sha256 "$manifest_digest"
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot report \
+  --repo "$repo" --manifest "$manifest" --workbook "$workbook" --out "$report"
+```
+
+Keep the same manifest and ledger when resuming. A confirmed 429 permits one
+retry. Ambiguous requests retain their claims. The report includes paid
+rejections in the cost numerator and counts supervised Apertus tokens at
+contexts from 4K to 64K. Import prior semantic and math reviews with
+`report --audit` and `report --math-audit` for diagnostic comparisons.
+Fresh text manifests use each pinned route's advertised completion limit,
+clamped to the context left after the prompt. `build --max-usd LIMIT` can
+enforce a lower total quote. Math and NaturalReasoning send the source
+messages directly. The grader reads the normal text and native reasoning
+fields and scores math from the final expression. Use a new output directory
+for each new manifest.
+
+`report` writes `responses.jsonl` with raw receipts, the extracted response
+fields, a boolean `accepted` column, and a disposition for every recorded
+text outcome. The acceptance flag requires a deterministic math match or an
+enabled Decisions accept. Pass `--agentic-ledger` to include live tool-call replies
+with their episode verdicts.
+Use `agentic-cost --ledger ... --frozen ... --out ...` with a settled live
+agentic ledger and its Apertus views. Pass the resulting JSONL to
+`report --agentic` to update the workbook estimate for those pairs.
+
+## Calibrate distillation judges
+
+Use `uv run --extra posttrain python -m genealogy_artifacts.judge_calibration
+--help` for the calibration commands. Keep the manifests, source evidence,
+teacher and judge receipts, and review artifacts in the private workspace.
+
+1. Use `teacher-quote` for a bounded fresh sample from the pinned source rows.
+   Pass prior manifests for family exclusion. Set `--max-usd` to bound the
+   quote including credit fees, and pin `--completion-limit` when the study
+   uses a tighter output ceiling. Use the quoted manifest with
+   `text_cost_pilot run --approved-sha256` after quote review. For the shadow
+   sample, use `teacher-quote --matched N --exclude-manifest ...` to assign the
+   same fresh families to every teacher in each dataset.
+2. Use `split` with the historical response archives and regression ID files.
+   Supply fresh manifest and archive or ledger pairs with `--fresh-archive`.
+   The sampler takes Numina cases from the deterministic non-pass queue and
+   balances the qualifying sample across teachers and reply-length strata.
+3. Run `sol-quote`, then `sol-submit` with the approved quote hash. For a
+   qualification split, pass the frozen cutoff file with `sol-quote --lock`. Use
+   `sol-collect` after Batch completes. Grade the blinded review packet and
+   provide one row per reviewed case with `id` and
+   `review: {reviewer, verdict, evidence}`. A null verdict records an unresolved
+   case. Use `freeze-labels` to seal the reference artifact. Pass the Luna math
+   review packet to `--math-issues` to include keys flagged by either judge.
+4. Quote and run `luna --phase development`. Use `lock` to freeze the rubric,
+   development-fitted cutoffs, and qualification split. Quote and run
+   `luna --phase qualification --lock ...`, then use `qualify` with the frozen
+   reference labels. Supply old qualification splits through
+   `--retired-qualification` when migrating an older study. The project family
+   registry binds dispatched qualification cases to their first cutoff lock.
+5. Build the operational shard with `shadow-split` and quote and run
+   `luna --phase shadow`. Use `promote` with the qualification and shadow
+   artifacts to produce a versioned policy. Each verdict needs 60 or more
+   independent families and a one-sided 95% exact lower precision bound of at
+   least 95%. The policy records shadow observations for each verdict.
+
+Pin the policy with `text_cost_pilot build --judge-policy` to stage Decisions
+after teacher collection, or supply it with `text_cost_pilot judge --judge-policy`
+for a settled pilot. `judge` prints a quote and takes its hash in
+`--approved-quote-sha256` for dispatch. Run
+`report` with the same policy to read the Decisions receipts beside the
+admission flag. OpenRouter credit fees apply to teacher estimates. The report
+adds direct OpenAI charges separately.
+
+For `synth campaign`, embed the policy as `judge_policy` in the approved
+campaign spec. Use a supported source dataset and revision, and
+`response_format: native` with the `nemotron_chat` adapter for the full
+instruction-following conversation. Optional deterministic IF verifier
+metadata uses the existing Nemotron checkers. Set `credit_fee_rate` in the
+spec when it applies to the OpenRouter budget. The campaign records teacher
+receipts before dispatching Decisions and only credits resolved accepts;
+requests with ambiguous delivery remain archived for review. The snapshot
+captures admitted families and never revises them after it is frozen.
+Decisions use `OPENAI_API_KEY`. Sol high runs through the separate reference
+Batch workflow.
 
 ## Prepare and qualify Apertus
 

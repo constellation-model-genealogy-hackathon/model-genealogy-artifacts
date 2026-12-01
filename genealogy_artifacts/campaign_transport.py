@@ -140,9 +140,9 @@ def inline_results(session, route, url, timeout):
     }, metadata
 
 
-def poll(session, route, job, timeout, *, response_limit=None):
+def poll(session, route, job, timeout, *, response_limit=None, page_limit=500):
     url = f"{BATCHES}/{batch_id(job['provider_id'])}"
-    params = {"limit": 500}
+    params = {"limit": page_limit}
     if job["cursor"]:
         params["cursor"] = job["cursor"]
     streaming = {"stream": True} if response_limit is not None else {}
@@ -197,10 +197,16 @@ def poll(session, route, job, timeout, *, response_limit=None):
 
 
 def validate_metadata(meta, route, settings, provider_id, count):
+    metadata_model = settings.get("metadata_model")
+    allowed_models = (
+        {metadata_model}
+        if metadata_model is not None
+        else {route["model"], route["model"] + ":batch"}
+    )
     if (
         batch_id(meta["id"]) != provider_id
         or meta["endpoint"] != CHAT
-        or meta["model"] not in {route["model"], route["model"] + ":batch"}
+        or meta["model"] not in allowed_models
         or meta["request_counts"]["total"] != count
         or meta["provider"] not in (None, settings["provider_name"])
     ):
@@ -248,15 +254,16 @@ def prepare_page(db, job, route, settings, page, metadata):
     for offset in range(0, len(ids), 256):
         group = ids[offset : offset + 256]
         placeholders = ",".join("?" for _ in group)
-        for request_id, state, response_format in db.execute(
-            "SELECT id,state,json_extract(row,'$.response_format') FROM requests "
+        for request_id, state, response_format, judge_kind in db.execute(
+            "SELECT id,state,json_extract(row,'$.response_format'),"
+            "json_extract(row,'$.judge_kind') FROM requests "
             f"WHERE batch=? AND id IN ({placeholders})",
             (local_id, *group),
         ):
             item = entries[request_id]
             entries[request_id] = None
             if state == "batch":
-                requests[request_id] = response_format, item
+                requests[request_id] = response_format, judge_kind, item
     if any(item is not None for item in entries.values()):
         raise ValueError("Batch returned an unclaimed request ID")
     if not job["confirmed"] and not requests:
@@ -265,10 +272,14 @@ def prepare_page(db, job, route, settings, page, metadata):
     for request_id in ids:
         if request_id not in requests:
             continue
-        response_format, item = requests[request_id]
+        response_format, judge_kind, item = requests[request_id]
         payload = None
         error = "batch_row_error"
-        row = {"request_id": request_id, "response_format": response_format}
+        row = {
+            "request_id": request_id,
+            "response_format": response_format,
+            "judge_kind": judge_kind,
+        }
         response = item.get("response") or {}
         if (
             not item.get("error")
@@ -290,7 +301,8 @@ def prepare_page(db, job, route, settings, page, metadata):
         if type(completed) is int and completed > 0:
             (received,) = db.execute(
                 "SELECT COUNT(*) FROM requests WHERE batch=? "
-                "AND (state='done' OR disposition='batch_invalid_response')",
+                "AND (state IN ('done','judge_wait','judge_queued') "
+                "OR disposition='batch_invalid_response')",
                 (local_id,),
             ).fetchone()
             received += sum(

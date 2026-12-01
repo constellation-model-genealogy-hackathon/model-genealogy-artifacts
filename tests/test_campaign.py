@@ -19,7 +19,7 @@ import yaml
 from genealogy_artifacts import campaign, campaign_workers, synth
 from genealogy_artifacts.campaign_plan import validate_spec
 from genealogy_artifacts.campaign_store import connect, finalize, get, stage_reply
-from genealogy_artifacts.campaign_transport import BATCHES
+from genealogy_artifacts.campaign_transport import BATCHES, validate_metadata
 from genealogy_artifacts.frozen import checked_dataset, frozen_rows
 from genealogy_artifacts.prompts import family_split, request_row
 from genealogy_artifacts.recipe import (
@@ -266,6 +266,47 @@ def install(monkeypatch, provider):
     monkeypatch.setattr(
         requests.Session, "get", lambda _, url, **kw: provider.get(url, **kw)
     )
+
+
+def test_pinned_batch_metadata_alias_preserves_completion_provenance(
+    tmp_path, monkeypatch
+):
+    config, recipe, spec, path, state = setup_campaign(
+        tmp_path, monkeypatch, quota=3, collection=4
+    )
+    route_model = config["teachers"]["mistral"]["model"]
+    dated_model = "mistralai/mistral-medium-3.5-20260430"
+
+    class DatedMetadataProvider(Provider):
+        def metadata(self):
+            return {**super().metadata(), "model": dated_model}
+
+        def completion(self, model, answer="5"):
+            if model == dated_model:
+                model = route_model
+            return super().completion(model, answer)
+
+    provider = DatedMetadataProvider(config)
+    settings = spec["routes"]["mistral"]["batch"]
+    with pytest.raises(ValueError, match="Batch metadata does not match"):
+        validate_metadata(
+            provider.metadata(),
+            config["teachers"]["mistral"],
+            settings,
+            "batch-fixture",
+            0,
+        )
+    settings["metadata_model"] = dated_model
+    write_json(path, spec)
+    install(monkeypatch, provider)
+    campaign.plan(state, path, recipe, checksum(path), "unused")
+    report = campaign.run(state, "unused", 0, None)
+    assert report["within_deadline"]
+    assert not report["batch_attention"]
+    output = state / "datasets" / "mistral"
+    rows = list(frozen_rows(output, checked_dataset(output)))
+    assert rows
+    assert {row["actual_teacher"] for row in rows} == {route_model}
 
 
 def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):
@@ -1673,3 +1714,142 @@ def test_live_reply_overflow_is_terminal(tmp_path, monkeypatch):
             oversized,
         ).fetchone()
         assert tuple(row) == ("failed", "live_response_too_large", 1)
+
+
+def test_campaign_decisions_run_and_archive(tmp_path, monkeypatch):
+    from genealogy_artifacts import judge_queue
+    from genealogy_artifacts.judge_calibration_calls import shadow_policy
+    from genealogy_artifacts.judge_policy import (
+        CHOICES,
+        MODEL,
+        exact_lower,
+        verdict_certificate,
+    )
+
+    config, recipe, spec, path, state = setup_campaign(
+        tmp_path, monkeypatch, collection=4
+    )
+    teacher = "maverick"
+    config.pop("shared_family_groups")
+    config["recipes"] = {teacher: config["recipes"][teacher]}
+    config["recipes"][teacher]["response_format"] = "native"
+    config["sources"]["math"]["dataset"] = "facebook/natural_reasoning"
+    config["teachers"][teacher]["parameters"].pop("response_format", None)
+    recipe.write_text(yaml.safe_dump(config))
+    spec["recipe_sha256"] = checksum(recipe)
+    spec["manifests"] = {teacher: spec["manifests"][teacher]}
+    spec["routes"] = {teacher: spec["routes"][teacher]}
+    spec["collect_all_primary"] = True
+    policy = shadow_policy(1, 20, 2)
+    policy["datasets"] = {
+        "reasoning": {
+            "pass": {
+                "probability": 0.95,
+                "confidence": 0.90,
+                "enabled": True,
+                "qualification": {
+                    "families": 60,
+                    "correct": 60,
+                    "precision_lower_95": exact_lower(60, 60),
+                },
+                "shadow_sha256": "sample",
+                "shadow_observations": 1,
+            }
+        }
+    }
+    policy["lock_sha256"] = "cutoffs"
+    policy["qualification_sha256"] = "reference"
+    cutoff = policy["datasets"]["reasoning"]["pass"]
+    cutoff["qualification"]["threshold"] = {
+        key: cutoff[key] for key in ("probability", "confidence")
+    }
+    cutoff["certificate"] = verdict_certificate(policy, "reasoning", "pass", cutoff)
+    spec["judge_policy"] = policy
+    spec["spend_cap_usd"] = 2
+    for shards in spec["manifests"][teacher].values():
+        for shard in shards:
+            file = tmp_path / shard["path"]
+            rows = [json.loads(line) for line in file.read_text().splitlines()]
+            revised = []
+            for row in rows:
+                source = config["sources"]["math"]
+                row["prompt_id"] = identity(
+                    [
+                        source["dataset"],
+                        source["revision"],
+                        source["file"],
+                        row["source_row"],
+                        row["question"],
+                    ]
+                )
+                updated = request_row(
+                    config, config["recipes"][teacher], "math", teacher, row
+                )
+                revised.append(canonical(updated))
+            file.write_text("\n".join(revised) + "\n")
+            shard["sha256"] = checksum(file)
+    write_json(path, spec)
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-only")
+
+    class NativeReplies(Provider):
+        def completion(self, model, answer="5"):
+            raw = super().completion(model, answer)
+            count = self.live[model]
+            raw["id"] = f"receipt-{count}"
+            raw["choices"][0]["message"] = {
+                "content": "The correct result is five."
+                if count == 1
+                else "The result is six.",
+                "reasoning": "Teacher's native reasoning.",
+            }
+            return raw
+
+    def decide(row):
+        with closing(connect(state, read_only=True)) as db:
+            assert db.execute(
+                "SELECT 1 FROM requests WHERE state='judge_queued' "
+                "AND payload IS NOT NULL"
+            ).fetchone()
+        data = json.loads(row["body"])["input"][0]["content"][0]["data"]
+        verdict = "pass" if "five" in data["visible_reply"] else "fail"
+        result = {
+            "model": MODEL,
+            "usage": {"input_tokens": 100},
+            "answers": [
+                {
+                    "name": "verdict",
+                    "type": "choice",
+                    "choice": verdict,
+                    "confidence": 0.99,
+                    "probabilities": [
+                        {
+                            "value": value,
+                            "probability": 0.98 if value == verdict else 0.01,
+                        }
+                        for value in CHOICES["reasoning"]
+                    ],
+                }
+            ],
+        }
+        return "done", {"http": 200, "body": result, "request_id": row["id"]}, 0, 0.01
+
+    install(monkeypatch, NativeReplies(config))
+    monkeypatch.setattr(judge_queue, "request", decide)
+    stage(recipe, path, state)
+    report = campaign.run(state, "unused", 0, None)
+    assert report["within_deadline"]
+    assert report["judges"]["records"] == 3
+    assert report["observed_cost"]["direct_openai_judge_usd"] > 0
+    out = state / "datasets" / teacher
+    frozen = list(frozen_rows(out, checked_dataset(out)))
+    assert [row["final_answer"] for row in frozen] == ["The correct result is five."]
+    with closing(connect(state, read_only=True)) as db:
+        kept = db.execute(
+            "SELECT disposition,json_extract(payload,'$.native_reasoning') "
+            "FROM requests "
+            "WHERE state='done'"
+        ).fetchall()
+        assert Counter(tuple(row) for row in kept) == {
+            ("accepted", "Teacher's native reasoning."): 1,
+            ("judge_shadow", "Teacher's native reasoning."): 2,
+        }
