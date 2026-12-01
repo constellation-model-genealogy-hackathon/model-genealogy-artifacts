@@ -420,10 +420,18 @@ retry. Ambiguous requests retain their claims. The report includes paid
 rejections in the cost numerator and counts supervised Apertus tokens at
 contexts from 4K to 64K. Import semantic verdicts with `report --audit` and
 reviewed math false negatives with `report --math-audit`.
-For a fresh text pilot, `build --provider-max --max-usd LIMIT` quotes the
-advertised completion limit of each pinned route, clamped to the context left
-after the prompt. The student context still determines which replies
-contribute supervised tokens. Use a new output directory for the new manifest.
+Fresh text manifests use each pinned route's advertised completion limit,
+clamped to the context left after the prompt. `build --max-usd LIMIT` can
+enforce a lower total quote. Math and NaturalReasoning send the source
+messages directly. The grader reads the normal text and native reasoning
+fields and scores math from the final expression. Use a new output directory
+for each new manifest.
+
+`report` writes `responses.jsonl` with raw receipts, the extracted response
+fields, a boolean `accepted` column, and a disposition for every recorded
+text outcome. Open-ended replies qualify for acceptance after a passing
+semantic verdict. Pass `--agentic-ledger` to include live tool-call replies
+with their episode verdicts.
 Use `agentic-cost --ledger ... --frozen ... --out ...` with a settled live
 agentic ledger and its Apertus views. Pass the resulting JSONL to
 `report --agentic` to update the workbook estimate for those pairs.

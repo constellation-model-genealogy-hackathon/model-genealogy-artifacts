@@ -21,7 +21,13 @@ from .text_cost_pilot import API, LIVE, catalog, grade, tokenizer_for
 
 KEY_NAME = "GENEALOGY_TEXT_PILOT_KEY"
 PAGE_BYTES = 32 << 20
-SAFE_CANARIES = {"math_verified", "format_usable", "verifier_rejection", "over_context"}
+SAFE_CANARIES = {
+    "math_verified",
+    "format_usable",
+    "verifier_rejection",
+    "ungradable",
+    "over_context",
+}
 LIVE_WORKERS = 12
 
 

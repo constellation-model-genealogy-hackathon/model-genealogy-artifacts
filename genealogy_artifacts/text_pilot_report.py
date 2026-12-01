@@ -9,7 +9,15 @@ from decimal import Decimal
 from statistics import median
 
 from .recipe import canonical, checksum, identity, read_json, require_approval
-from .text_cost_pilot import CONTEXTS, grade, jsonl, new_json, tokenizer_for
+from .responses import provider_reasoning
+from .text_cost_pilot import (
+    CONTEXTS,
+    grade,
+    jsonl,
+    legacy_json,
+    new_json,
+    tokenizer_for,
+)
 
 USABLE = {"math_verified", "format_usable"}
 AGENTIC_DATASETS = {
@@ -68,7 +76,7 @@ def score_cases(manifest, receipts, tokenizer, math_review):
         )
         if result["status"] == "format_usable":
             msg = receipt["body"]["choices"][0]["message"]["content"]
-            final = msg if case["kind"] == "if" else json.loads(msg)["final"]
+            final = json.loads(msg)["final"] if legacy_json(case) else msg
             result["audit"] = {
                 "id": rid,
                 "kind": case["kind"],
@@ -174,7 +182,8 @@ def summarize(pool, rows, reviewed, packet):
     statuses = Counter(r["status"] for r in rows)
     canaries = [r for r in rows if r["canary"]]
     approved = all(
-        r["status"] in USABLE | {"verifier_rejection", "over_context"} for r in canaries
+        r["status"] in USABLE | {"verifier_rejection", "ungradable", "over_context"}
+        for r in canaries
     ) and any(r["status"] in USABLE for r in canaries)
     seen = sum(r["status"] != "not_dispatched" for r in rows)
     target = rows[0]["target_tokens"]
@@ -274,13 +283,91 @@ def combine(pools, workbook, agentic):
     for row in result:
         categorized[row["basis"]] += Decimal(str(row["projection_usd"]))
     total = sum(categorized.values())
+    fee = total * Decimal(str(workbook["budget"]["credit_fee_rate"]))
     return {
         "pairs": result,
         "projected_inference_usd_by_basis": {k: str(v) for k, v in categorized.items()},
-        "total_with_workbook_credit_fee_usd": str(
-            round(total * (1 + Decimal(str(workbook["budget"]["credit_fee_rate"]))), 2)
-        ),
+        "projected_inference_usd": str(round(total, 2)),
+        "credit_purchase_fee_usd": str(round(fee, 2)),
+        "total_with_workbook_credit_fee_usd": str(round(total + fee, 2)),
     }
+
+
+def archive_record(raw, **fields):
+    choices = raw.get("choices") if isinstance(raw, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    message = message if isinstance(message, dict) else {}
+    return {
+        **fields,
+        "content": message.get("content"),
+        "native_reasoning": provider_reasoning(message),
+    }
+
+
+def archive_rows(manifest, receipts, grouped, reviewed, agentic_ledger=None):
+    cases = {case["id"]: case for case in manifest["cases"]}
+    for pool, rows in grouped.items():
+        for scored in rows:
+            rid, status = scored["id"], scored["status"]
+            receipt = receipts.get(rid)
+            if receipt is None or status == "pending_or_ambiguous":
+                continue
+            case = cases[rid]
+            verdict = reviewed.get(rid)
+            yield archive_record(
+                receipt.get("body"),
+                id=rid,
+                pool=pool,
+                kind=case["kind"],
+                messages=case["messages"],
+                accepted=status == "math_verified"
+                or (status == "format_usable" and verdict == "pass"),
+                status=status,
+                semantic_verdict=verdict,
+                receipt=receipt,
+            )
+    if agentic_ledger is not None:
+        yield from agentic_archive_rows(agentic_ledger)
+
+
+def agentic_archive_rows(path):
+    from .agentic.ledger import read_events
+
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        spec = json.loads(db.execute("SELECT spec FROM config").fetchone()[0])
+        if spec["mode"] != "canary":
+            raise ValueError("The response archive requires live agentic receipts")
+        for eid, teacher, source in db.execute(
+            "SELECT id,teacher,source FROM episodes"
+        ):
+            events = read_events(db, eid)
+            verdict = events[-1][1] if events and events[-1][0] == "verdict" else None
+            accepted = verdict is not None and verdict["success"] is True
+            replies = {
+                receipt["id"]: receipt
+                for kind, receipt, _ in events
+                if kind in {"receipt", "settlement"} and receipt.get("raw") is not None
+            }
+            status = (
+                "episode_verified"
+                if accepted
+                else ("episode_rejected" if verdict is not None else "episode_pending")
+            )
+            for rid, receipt in replies.items():
+                yield archive_record(
+                    receipt["raw"],
+                    id=rid,
+                    episode_id=eid,
+                    pool=f"{teacher}/{source}",
+                    kind="agentic",
+                    accepted=accepted,
+                    status=status,
+                    episode_verdict=verdict,
+                    receipt=receipt,
+                )
 
 
 def agentic_cost(args):
@@ -400,6 +487,11 @@ def report(args):
         for pool, group in sorted(rows.items())
     ]
     args.out.mkdir(mode=0o700)
+    with (args.out / "responses.jsonl").open("x", encoding="utf-8") as output:
+        for record in archive_rows(
+            manifest, receipts, rows, reviewed, args.agentic_ledger
+        ):
+            output.write(canonical(record) + "\n")
     new_json(
         args.out / "audit-packet.json",
         sorted(

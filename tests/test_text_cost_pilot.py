@@ -14,7 +14,11 @@ from genealogy_artifacts.text_cost_pilot import (
     make_manifest,
     render,
 )
-from genealogy_artifacts.text_pilot_report import context_yield, receipt_cost
+from genealogy_artifacts.text_pilot_report import (
+    archive_rows,
+    context_yield,
+    receipt_cost,
+)
 
 
 def route(teacher):
@@ -37,7 +41,7 @@ def route(teacher):
     }
 
 
-def test_manifest_pins_matched_rows_schema_and_route_caps():
+def test_manifest_pins_matched_rows_native_output_and_route_caps():
     domains = {
         "math": ["beam", "large"],
         "reasoning": ["beam", "large", "muse", "medium", "maverick"],
@@ -84,21 +88,16 @@ def test_manifest_pins_matched_rows_schema_and_route_caps():
         assert "private reference" not in str(params)
         if case["teacher"] == "maverick":
             assert params["max_tokens"] == 32_768 and "reasoning" not in params
-        if case["pool"] == "medium/reasoning":
-            schema = params["response_format"]["json_schema"]
-            assert schema["strict"] is True
-            assert schema["schema"]["properties"]["final"] == {"type": "string"}
-        if case["kind"] == "if":
-            assert "response_format" not in params
+        assert "response_format" not in params
+        assert params["messages"] == case["messages"]
 
     routes = {kind: route(kind) for kind in ROUTES}
     routes["medium"]["context_length"] = 100_000
     with pytest.raises(ValueError, match="exceeds.*spending limit"):
-        make_manifest(
-            selection, workbook, routes, provider_max=True, max_usd=Decimal("1")
-        )
-    maxed = make_manifest(selection, workbook, routes, provider_max=True)
+        make_manifest(selection, workbook, routes, max_usd=Decimal("1"))
+    maxed = make_manifest(selection, workbook, routes)
     assert maxed["completion_policy"] == "provider_max"
+    assert maxed["quote_usd"] == maxed["max_usd"]
     assert maxed["student_context"] == info["student_context"]
     for case in maxed["cases"]:
         configured = routes[case["teacher"]]
@@ -138,7 +137,11 @@ def test_multiturn_target_preserves_reasoning_and_masks_history():
 
 def test_nested_final_is_dropped_and_billed():
     endpoint = route("medium")
-    case = {"id": "id", "kind": "reasoning", "parameters": {}}
+    case = {
+        "id": "id",
+        "kind": "reasoning",
+        "parameters": {"response_format": {"type": "json_schema"}},
+    }
     receipt = {
         "body": {
             "model": endpoint["model"],
@@ -163,6 +166,76 @@ def test_nested_final_is_dropped_and_billed():
         ],
         12,
     ) == {"rows": 1, "tokens": 4}
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("We first get 35. **Final answer:** $42$.", "math_verified"),
+        (r"We first get \boxed{42}. The answer is 43.", "verifier_rejection"),
+        ("We tried 42 but more work is required.", "ungradable"),
+    ],
+)
+def test_native_math_grades_the_conclusion_and_preserves_visible_text(
+    monkeypatch, answer, expected
+):
+    from genealogy_artifacts import text_cost_pilot as pilot
+
+    endpoint = route("beam")
+    case = {"id": "example", "kind": "math", "parameters": {}, "reference": "42"}
+    receipt = {
+        "body": {
+            "model": endpoint["model"],
+            "provider": endpoint["provider_name"],
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": answer,
+                        "reasoning": "Native teacher analysis.",
+                    },
+                }
+            ],
+        }
+    }
+
+    def render(case, tokenizer, final, reasoning):
+        assert final == answer
+        assert reasoning == "Native teacher analysis."
+        return 12, 6
+
+    monkeypatch.setattr(pilot, "render", render)
+    assert grade(case, receipt, endpoint, None)["status"] == expected
+
+
+def test_archive_keeps_raw_rejections_and_explicit_verdicts():
+    ids = ["math", "wrong", "sample", "unreviewed", "failed_call"]
+    manifest = {"cases": [{"id": rid, "kind": "math", "messages": []} for rid in ids]}
+    raw = {"choices": [{"message": {"content": "An answer.", "reasoning": "Work."}}]}
+    receipts = {rid: {"body": raw} for rid in ids}
+    receipts["failed_call"] = {"status": "route_failure", "http": 429}
+    states = [
+        "math_verified",
+        "verifier_rejection",
+        "format_usable",
+        "format_usable",
+        "route_failure",
+    ]
+    grouped = {
+        "pool": [{"id": rid, "status": state} for rid, state in zip(ids, states)]
+    }
+    archive = list(archive_rows(manifest, receipts, grouped, {"sample": "pass"}))
+    assert [record["accepted"] for record in archive] == [
+        True,
+        False,
+        True,
+        False,
+        False,
+    ]
+    assert archive[1]["content"] == "An answer."
+    assert archive[1]["native_reasoning"] == "Work."
+    assert archive[1]["receipt"]["body"] == raw
+    assert archive[-1]["receipt"]["http"] == 429
 
 
 def test_rate_limit_claim_is_recoverable_only_once(tmp_path, monkeypatch):

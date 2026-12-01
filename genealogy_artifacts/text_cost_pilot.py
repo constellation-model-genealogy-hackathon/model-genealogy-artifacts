@@ -21,7 +21,6 @@ from .tokenization import IGNORE, assistant_suffix, conversation, load_recipe_to
 
 API = "https://openrouter.ai/api/v1"
 LIVE = API + "/chat/completions"
-SPEND_LIMIT = Decimal("45")
 TARGET_CONTEXT = 65_536
 CONTEXTS = (4096, 8192, 16384, 32768, TARGET_CONTEXT)
 ROUTES = {
@@ -32,22 +31,10 @@ ROUTES = {
     "maverick": ("meta-llama/llama-4-maverick", "parasail/fp8"),
     "inkling": ("thinkingmachines/inkling-2-small", "primeintellect/fp4"),
 }
-STRUCTURE = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "distillation_answer",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "reasoning": {"type": "string"},
-                "final": {"type": "string"},
-            },
-            "required": ["reasoning", "final"],
-            "additionalProperties": False,
-        },
-    },
-}
+FINAL_CUE = re.compile(
+    r"(?:^\s*####|\b(?:final\s+)?answer\s*(?:\*\*)?\s*(?:is\b|:))", re.I
+)
+BARE_NUMBER = re.compile(r"[+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:\s*/\s*[+-]?\d+)?%?")
 
 
 def jsonl(path):
@@ -213,25 +200,13 @@ def input_bound(params):
     return len(canonical(params).encode("utf-8")) + 512
 
 
-def make_case(row, teacher, route, pool, *, canary, provider_max=False):
+def make_case(row, teacher, route, pool, *, canary):
     kind = row["kind"]
     messages = [dict(message) for message in row["messages"]]
     params = {"messages": messages, "temperature": 0}
     if route["reasoning"]:
         params["reasoning"] = {"effort": "low"}
-    if kind != "if":
-        if not route["structured_outputs"]:
-            raise ValueError(f"{teacher} does not advertise strict output")
-        messages[-1]["content"] += (
-            '\n\nReturn a JSON object with strings "reasoning" and "final". '
-            "Write a concise explanation in reasoning and the answer in final."
-        )
-        if kind == "math":
-            messages[-1]["content"] += " In final, give only the single expression."
-        params["response_format"] = STRUCTURE
     completion_limit = route["max_completion_tokens"]
-    if not provider_max:
-        completion_limit = min(TARGET_CONTEXT, completion_limit)
     # Count the longest possible max_tokens field in the wire bound.
     parameters = {**params, "max_tokens": completion_limit}
     prompt_bound = input_bound(parameters)
@@ -259,10 +234,8 @@ def make_case(row, teacher, route, pool, *, canary, provider_max=False):
     }
 
 
-def make_manifest(
-    selection, workbook, routes, *, provider_max=False, max_usd=SPEND_LIMIT
-):
-    if not max_usd.is_finite() or max_usd <= 0:
+def make_manifest(selection, workbook, routes, *, max_usd=None):
+    if max_usd is not None and (not max_usd.is_finite() or max_usd <= 0):
         raise ValueError("Pilot spending limit must be finite and positive")
     cases = []
     pairs = [row for row in workbook["pairs"] if row["domain"] != "agentic"]
@@ -284,19 +257,18 @@ def make_manifest(
                     routes[teacher],
                     pair,
                     canary=i in (0, 18),
-                    provider_max=provider_max,
                 )
             )
     price = sum(Decimal(case["upper_usd"]) for case in cases)
-    if price > max_usd:
+    if max_usd is not None and price > max_usd:
         raise ValueError(f"Pilot quote ${price} exceeds the ${max_usd} spending limit")
     if len({case["id"] for case in cases}) != len(cases):
         raise ValueError("Pilot request IDs must be unique")
     return {
         "version": 1,
         "profile": "text-cost-v1",
-        "max_usd": str(max_usd),
-        "completion_policy": "provider_max" if provider_max else "64k",
+        "max_usd": str(price if max_usd is None else max_usd),
+        "completion_policy": "provider_max",
         "quote_usd": str(price),
         "routes": routes,
         "cases": cases,
@@ -313,7 +285,6 @@ def build(args):
         read_json(args.selection),
         read_json(args.workbook),
         catalog(),
-        provider_max=args.provider_max,
         max_usd=args.max_usd,
     )
     result["selection_sha256"] = checksum(args.selection)
@@ -353,6 +324,41 @@ def render(case, tokenizer, final, reasoning):
     return len(ids), sum(label != IGNORE for label in labels)
 
 
+def legacy_json(case):
+    return case["parameters"].get("response_format", {}).get("type") == "json_schema"
+
+
+def freeform_math_final(content):
+    # Restrict unboxed grading to the conclusion, so reference numbers in the
+    # derivation cannot earn a pass.
+    lines = content.strip().splitlines()
+    if not lines:
+        return None
+    if lines[-1].strip() == r"\]" and len(lines) > 1:
+        return lines[-2].strip()
+    line = lines[-1].strip().rstrip(".").strip("*`").strip()
+    cue = FINAL_CUE.search(line)
+    if cue:
+        conclusion = line[cue.end() :].strip(" *`")
+        return final_box(conclusion) or conclusion
+    if boxed := final_box(content):
+        return boxed
+    if BARE_NUMBER.fullmatch(line) or (
+        line.startswith(("$", r"\(", r"\[", r"\frac"))
+        and (line.endswith(("$", r"\)", r"\]")) or line.startswith(r"\frac"))
+    ):
+        return line
+    return None
+
+
+def math_expression(value):
+    value = value.strip().rstrip(".").strip(" *`")
+    for left, right in (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")):
+        if value.startswith(left) and value.endswith(right):
+            return value[len(left) : -len(right)].strip()
+    return value
+
+
 def grade(case, receipt, route, tokenizer, *, math_audited=False):
     if receipt.get("status"):
         return {"status": receipt["status"]}
@@ -375,7 +381,7 @@ def grade(case, receipt, route, tokenizer, *, math_audited=False):
             return {"status": "unexpected_finish"}
         msg = choice["message"]
         native = provider_reasoning(msg)
-        if case["kind"] == "if":
+        if not legacy_json(case):
             final, reasoning = msg.get("content"), native
         else:
             parsed = parse_chat_response(
@@ -402,7 +408,14 @@ def grade(case, receipt, route, tokenizer, *, math_audited=False):
     except (TypeError, AttributeError, IndexError, KeyError, ValueError):
         return {"status": "schema_drop"}
     if case["kind"] == "math" and not math_audited:
-        guess = (final_box(final) or final.strip()).strip("$").strip()
+        answer = (
+            (final_box(final) or final)
+            if legacy_json(case)
+            else freeform_math_final(final)
+        )
+        if answer is None:
+            return {"status": "ungradable"}
+        guess = math_expression(answer)
         try:
             same = integer_grade(guess, case["reference"])
             if same is None:
@@ -443,11 +456,8 @@ def main():
     builder.add_argument("--workbook", required=True, type=Path)
     builder.add_argument("--out", required=True, type=Path)
     builder.add_argument(
-        "--provider-max",
-        action="store_true",
-        help="Use each pinned route's maximum completion within its context window",
+        "--max-usd", type=Decimal, help="Reject quotes above this amount"
     )
-    builder.add_argument("--max-usd", type=Decimal, default=SPEND_LIMIT)
     builder.set_defaults(action=build)
     runner = commands.add_parser("run")
     runner.add_argument("--repo", required=True, type=Path)
@@ -464,6 +474,7 @@ def main():
     reporter.add_argument("--audit", type=Path)
     reporter.add_argument("--math-audit", type=Path)
     reporter.add_argument("--agentic", type=Path)
+    reporter.add_argument("--agentic-ledger", type=Path)
     reporter.add_argument("--out", required=True, type=Path)
     reporter.set_defaults(action=report)
     agentic = commands.add_parser("agentic-cost")
