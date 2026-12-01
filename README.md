@@ -92,6 +92,56 @@ stage directories. Resume through the same command and output with
 the next batch cursor. Stage outputs include either a local LoRA adapter
 or full Hugging Face weights.
 
+### GPT-OSS full-weight post-training
+
+Install the pinned ZeRO-3 and verifier extras on a single CUDA node with a
+CUDA toolkit, C++ compiler, and Ninja for DeepSpeed CPUAdam. The
+[pinned Unsloth BF16 checkpoint](https://huggingface.co/unsloth/gpt-oss-120b-BF16/tree/e7523373bc44b42296b43202e265a1eebf2ee16f)
+provides standard safetensors. NVIDIA verified bitwise equality across all
+615 tensors against its BF16 export of the pinned official MXFP4 checkpoint.
+[Verification record](https://docs.nvidia.com/nemo/megatron-bridge/latest/models/gpt_oss/gpt-oss-120b.html)
+
+```bash
+uv sync --locked --python 3.11 --extra zero3 --extra posttrain
+uv run hf download unsloth/gpt-oss-120b-BF16 \
+  --revision e7523373bc44b42296b43202e265a1eebf2ee16f \
+  --local-dir /scratch/gpt-oss-120b-bf16
+uv run posttrain configs/posttrain.gpt-oss-120b-zero3.yaml --backend zero3 --validate
+uv run torchrun --standalone --nproc-per-node=8 -m genealogy_artifacts.posttrain \
+  configs/posttrain.gpt-oss-120b-zero3.yaml --backend zero3 --out /scratch/gpt-oss-run
+```
+
+To convert a local [official MXFP4 snapshot](https://huggingface.co/openai/gpt-oss-120b/tree/b5c939de8f754692c1647ca79fbf85e8c1e70f8a),
+run `uv run posttrain-prepare-gpt-oss --source /scratch/gpt-oss-120b-mxfp4 --out /scratch/gpt-oss-120b-bf16`.
+The converter records source and output SHA-256 checksums.
+
+Set the example's checkpoint and EnvScaler dataset paths to your local copies
+and start the EnvScaler worker before launch. The recipe uses 32 global prompt
+groups, eight samples per group, 64 steps, and one update epoch. Text and
+EnvScaler waves are capped at 32 and eight rollouts respectively. Per-GPU
+training microbatches start at one.
+
+Resume with the same command and `--resume` on the same process topology.
+`resume-zero3.json` identifies the last committed checkpoint. Each completed
+stage contains a portable BF16 checkpoint and its report. Resume verifies
+the stage export fingerprints and reuses the original chat-template date.
+The next stage initializes a fresh optimizer. The step log reports rollout throughput, worker
+time, scoring and backward time, optimizer time, checkpoint time, and
+per-rank memory peaks.
+
+Plan for about 3 TB of usable host RAM and 4 TB of available scratch for the
+initial 120B qualification, plus roughly 234 GB per additional retained stage
+export. Check the node's cgroup memory limit, scratch availability, and
+`nvidia-smi topo -m` before launch. Qualify H100 SXM/NVSwitch before H200. Run a
+short text and EnvScaler smoke, including a nonzero update, fresh-process
+checkpoint resume, and portable export reload. Measure one 256-rollout step at
+the example's full shape before running all 64 steps. A completed full run
+accounts for 16,384 training rollouts in the stage report.
+
+The tiny GPT-OSS CUDA fixture runs via
+`POSTTRAIN_ZERO3_CUDA=2 uv run pytest -q tests/test_posttrain_zero3.py` on a
+two-GPU node.
+
 ## Set up and review
 
 ```sh

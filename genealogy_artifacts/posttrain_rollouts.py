@@ -27,6 +27,8 @@ class Trajectory:
     truncated: bool = False
     session: str | None = None
     recent: list = field(default_factory=list)
+    stop_reason: str | None = None
+    tools: dict = field(default_factory=dict)
 
 
 def padded(rows, pad_id, device, *, left=False):
@@ -64,9 +66,18 @@ def eos_ids(model, tokenizer):
 
 
 @torch.no_grad()
-def sample(model, tokenizer, prompts, max_new_tokens, temperature):
+def sample(
+    model,
+    tokenizer,
+    prompts,
+    max_new_tokens,
+    temperature,
+    *,
+    synced_gpus=None,
+    stops=None,
+):
     ids, attention = padded(prompts, tokenizer.pad_token_id, model.device, left=True)
-    stops = eos_ids(model, tokenizer)
+    stops = stops if stops is not None else eos_ids(model, tokenizer)
     sampling = (
         {"do_sample": True, "temperature": temperature, "top_k": 0, "top_p": 1.0}
         if temperature
@@ -80,6 +91,7 @@ def sample(model, tokenizer, prompts, max_new_tokens, temperature):
             attention_mask=attention,
             max_new_tokens=max_new_tokens,
             use_cache=True,
+            synced_gpus=synced_gpus,
             eos_token_id=stops,
             pad_token_id=tokenizer.pad_token_id,
             repetition_penalty=1.0,
@@ -265,13 +277,24 @@ def rollout_batches(tasks, spec):
 
 
 def rollout(
-    model, tokenizer, tasks, spec, *, temperature, seed, group_size=1, sampler=None
+    model,
+    tokenizer,
+    tasks,
+    spec,
+    *,
+    temperature,
+    seed,
+    group_size=1,
+    sampler=None,
+    adapter=None,
 ):
     if sampler is None:
         sampler = sample_cached if spec.get("rollout_backend") == "cached" else sample
     model.eval()
     max_new_tokens = spec["max_new_tokens"]
-    stops = eos_ids(model, tokenizer)
+    stops = adapter.stops if adapter else eos_ids(model, tokenizer)
+    initialize = adapter.initial if adapter else initial_trajectory
+    advance = adapter.advance if adapter else stop_or_advance
     context = spec["context"]
     result = [None] * len(tasks)
     with requests.Session() as client:
@@ -279,7 +302,7 @@ def rollout(
         for indices in rollout_batches(tasks, spec):
             with ExitStack() as stack:
                 batch = [
-                    initial_trajectory(
+                    initialize(
                         tasks[i], tokenizer, client, stack, seed + i // group_size
                     )
                     for i in indices
@@ -312,7 +335,7 @@ def rollout(
                             for item, (tokens, truncated) in zip(
                                 group, samples, strict=True
                             )
-                            if not stop_or_advance(
+                            if not advance(
                                 item,
                                 tokenizer,
                                 client,

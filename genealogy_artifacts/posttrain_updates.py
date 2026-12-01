@@ -38,15 +38,32 @@ SELECTED_HEAD_TYPES = {"apertus1p5_text", "llama", "qwen2", "qwen3"}
 
 
 def token_logps(
-    model, token_rows, target_mask, pad_id, temperature=1, *, backend="dense"
+    model,
+    token_rows,
+    target_mask,
+    pad_id,
+    temperature=1,
+    *,
+    backend="dense",
+    forward=None,
 ):
+    forward = model if forward is None else forward
     inputs, attention = padded(token_rows, pad_id, model.device)
     mask, _ = padded(target_mask, False, model.device)
     mask = mask[:, 1:].bool()
     with torch.autocast(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
-        if backend == "selected":
+        if backend == "selected" and model.config.model_type == "gpt_oss":
+            positions = mask.any(dim=0).nonzero().flatten()
+            logits = forward(
+                input_ids=inputs,
+                attention_mask=attention,
+                use_cache=False,
+                logits_to_keep=positions,
+            ).logits
+            selected = logits[mask[:, positions]]
+        elif backend == "selected":
             if model.config.model_type not in SELECTED_HEAD_TYPES:
                 raise ValueError(
                     f"Selected LM head is unverified for {model.config.model_type}"
@@ -59,7 +76,7 @@ def token_logps(
             ).last_hidden_state
             selected = model.get_output_embeddings()(hidden[:, :-1][mask])
         else:
-            logits = model(
+            logits = forward(
                 input_ids=inputs, attention_mask=attention, use_cache=False
             ).logits
             selected = logits[:, :-1][mask]
@@ -109,7 +126,9 @@ def update_sft(model, tokenizer, spec, batch, optimizer, params):
 
 
 def group_advantages(rewards, width):
-    values = torch.tensor(rewards, dtype=torch.float32).view(-1, width)
+    values = torch.tensor(rewards, dtype=torch.float64).view(-1, width)
+    # Center on an observed reward first so exactly tied groups remain zero.
+    values = values - values[:, :1]
     mean = values.mean(dim=1, keepdim=True)
     std = values.std(dim=1, unbiased=False, keepdim=True)
     return ((values - mean) / std.clamp_min(1e-6)).flatten().tolist()
@@ -138,6 +157,46 @@ def update_rl(model, tokenizer, spec, batch, optimizer, params, *, seed):
     synchronise(model)
     generation_seconds = perf_counter() - start
     advantages = group_advantages([item.reward for item in generated], width)
+    all_tokens, distribution = rollout_statistics(batch, generated, width)
+
+    effective = [(item, a) for item, a in zip(generated, advantages, strict=True) if a]
+    minibatches = rl_minibatches(effective, spec)
+    if minibatches:
+        set_policy_scoring_mode(model)
+    start = perf_counter()
+    losses = []
+    norms = []
+    olds = [None] * len(minibatches)
+    for epoch in range(spec["update_epochs"]):
+        loss = torch.zeros((), device=model.device)
+        for i, minibatch in enumerate(minibatches):
+            objective, olds[i] = rl_objective(
+                model, tokenizer, spec, minibatch, olds[i]
+            )
+            objective = objective / all_tokens
+            objective.backward()
+            loss += objective.detach()
+        if minibatches:
+            norm = torch.nn.utils.clip_grad_norm_(
+                params, spec["max_grad_norm"], error_if_nonfinite=True
+            )
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            losses.append(loss.item())
+            norms.append(norm.item())
+    synchronise(model)
+    return {
+        "loss": losses,
+        "grad_norm": norms,
+        "sources": dict(distribution),
+        "generation_seconds": generation_seconds,
+        "update_seconds": perf_counter() - start,
+        "policy_updates": len(losses),
+        "update_tokens": sum(len(item.tokens) for item, _ in effective) * len(losses),
+    }
+
+
+def rollout_statistics(batch, generated, width):
     distribution = defaultdict(
         lambda: {
             "prompt_groups": 0,
@@ -160,14 +219,21 @@ def update_rl(model, tokenizer, spec, batch, optimizer, params, *, seed):
         stats["truncated"] += sum(item.truncated for item in group)
         stats["mixed_reward_groups"] += len({item.reward for item in group}) > 1
 
-    effective = [(item, a) for item, a in zip(generated, advantages, strict=True) if a]
+    return all_tokens, dict(distribution)
+
+
+def rl_minibatches(effective, spec):
     text = [pair for pair in effective if not pair[0].task.agent]
     agentic = [pair for pair in effective if pair[0].task.agent]
-    minibatches = [
+    return [
         *slices(text, spec["micro_batch_size"]),
         *slices(agentic, spec.get("agent_micro_batch_size", 1)),
     ]
-    if getattr(model, "is_gradient_checkpointing", False) and minibatches:
+
+
+def set_policy_scoring_mode(model):
+    model.eval()
+    if getattr(model, "is_gradient_checkpointing", False):
         if getattr(model.config, "attention_dropout", 0) or any(
             isinstance(module, torch.nn.Dropout) and module.p
             for module in model.modules()
@@ -176,51 +242,23 @@ def update_rl(model, tokenizer, spec, batch, optimizer, params, *, seed):
                 "Checkpointed policy scoring requires a dropout-free model"
             )
         model.train()
-    start = perf_counter()
-    losses = []
-    norms = []
-    olds = [None] * len(minibatches)
-    for epoch in range(spec["update_epochs"]):
-        loss = torch.zeros((), device=model.device)
-        for i, minibatch in enumerate(minibatches):
-            items = [item for item, _ in minibatch]
-            logps = token_logps(
-                model,
-                [item.tokens for item in items],
-                [item.mask for item in items],
-                tokenizer.pad_token_id,
-                spec["temperature"],
-                backend=spec["logprob_backend"],
-            )
-            if epoch == 0:
-                olds[i] = logps.detach()
-            repeats = torch.tensor(
-                [sum(item.mask) for item in items], device=model.device
-            )
-            advantage = torch.tensor(
-                [a for _, a in minibatch], device=model.device
-            ).repeat_interleave(repeats, output_size=logps.numel())
-            objective = (
-                ratio_loss(logps, olds[i], advantage, spec["clip_ratio"]).sum()
-                / all_tokens
-            )
-            objective.backward()
-            loss += objective.detach()
-        if minibatches:
-            norm = torch.nn.utils.clip_grad_norm_(
-                params, spec["max_grad_norm"], error_if_nonfinite=True
-            )
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            losses.append(loss.item())
-            norms.append(norm.item())
-    synchronise(model)
-    return {
-        "loss": losses,
-        "grad_norm": norms,
-        "sources": dict(distribution),
-        "generation_seconds": generation_seconds,
-        "update_seconds": perf_counter() - start,
-        "policy_updates": len(losses),
-        "update_tokens": sum(len(item.tokens) for item, _ in effective) * len(losses),
-    }
+
+
+def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
+    items = [item for item, _ in minibatch]
+    logps = token_logps(
+        model,
+        [item.tokens for item in items],
+        [item.mask for item in items],
+        tokenizer.pad_token_id,
+        spec["temperature"],
+        backend=spec["logprob_backend"],
+        forward=forward,
+    )
+    if old is None:
+        old = logps.detach()
+    repeats = torch.tensor([sum(item.mask) for item in items], device=model.device)
+    advantage = torch.tensor(
+        [a for _, a in minibatch], device=model.device
+    ).repeat_interleave(repeats, output_size=logps.numel())
+    return ratio_loss(logps, old, advantage, spec["clip_ratio"]).sum(), old

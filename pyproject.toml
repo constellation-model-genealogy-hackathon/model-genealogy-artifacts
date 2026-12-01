@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-zero3 = ["deepspeed==0.20.0"]
+zero3 = ["deepspeed==0.20.0", "openai-harmony==0.0.8", "jsonschema>=4,<5"]
 fused-loss = ["liger-kernel==0.8.5; sys_platform == 'linux'"]
 serving = ["transformers[serving] @ https://github.com/swiss-ai/transformers/archive/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884.tar.gz"]
 
@@ -32,6 +32,7 @@ posttrain = [
 synth = "genealogy_artifacts.synth:main"
 distill = "genealogy_artifacts.distill:main"
 posttrain = "genealogy_artifacts.posttrain:main"
+posttrain-prepare-gpt-oss = "genealogy_artifacts.posttrain_weights:main"
 
 [build-system]
 requires = ["setuptools>=77"]
