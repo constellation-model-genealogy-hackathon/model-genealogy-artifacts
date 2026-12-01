@@ -142,6 +142,86 @@ checkpoint resume, and portable export reload. Measure one 256-rollout step at
 the example's full shape before running all 64 steps. A completed full run
 accounts for 16,384 training rollouts in the stage report.
 
+### Staged full-weight SFT and hard distillation
+
+The ZeRO-3 runner accepts the extracted Apertus v1.5 text checkpoint and BF16
+GPT-OSS 20B or 120B checkpoints. Omit `model.lora` or set it to null. For a first
+SFT qualification run, set `model.activation_checkpointing: true` and use the
+following stage settings with approved local dataset paths.
+
+```yaml
+stages:
+  - name: sft
+    kind: sft
+    mix: {teacher: 1.0}
+    steps: 3
+    batch_size: 32
+    micro_batch_size: 1
+    context: 2048
+    lr: 0.00001
+    checkpoint_every: 1
+    evaluate_at: [1]
+evaluations:
+  heldout:
+    limit: 32
+    context: 2048
+    batch_size: 1
+```
+
+`batch_size` is the global training example count per optimizer update.
+`micro_batch_size` is the per-GPU example cap for each forward. ZeRO-3 groups
+examples of similar lengths within the update and reports loss per supervised
+next token across all ranks. A supervised evaluation source must be separate
+from training and uses its own per-GPU batch size. The report includes its
+example IDs, supervised token count, and mean teacher-forced NLL at each
+evaluation point. Supervised sources are checked for overlapping prompts and
+frozen prompt-family IDs across training and evaluation. Verifier evaluations
+keep their existing settings and metrics.
+
+A `kind: frozen` source uses its approved tokenizer-matched IDs and labels.
+If the original pinned tokenizer assets are in a separate local directory,
+set `model.tokenizer` to that path. The runner checks that the override uses
+the checkpoint's token-ID mapping and special tokens. A `kind: frozen_text` source takes
+`path` and `approved_recipe_sha256` and renders the accepted teacher answer
+with the student tokenizer. Set `visible_reasoning: true` on that source
+to include accepted visible reasoning. GPT-OSS uses the Harmony `thinking`
+field. The cache reports token counts under the student tokenizer.
+
+```bash
+uv run posttrain sft.yaml --prepare-sft-cache /scratch/sft-cache
+uv run posttrain sft.yaml --backend zero3 --optimizer-placement hybrid \
+  --sft-cache /scratch/sft-cache --validate
+uv run torchrun --standalone --nproc-per-node=8 -m genealogy_artifacts.posttrain \
+  sft.yaml --backend zero3 --optimizer-placement hybrid \
+  --sft-cache /scratch/sft-cache --out /scratch/sft-run
+```
+
+Cache preparation takes place offline and leaves a per-row diagnostic in
+`over-context.jsonl` if an example exceeds a configured context. Correct the
+recipe or dataset and build a fresh cache before training. Run the training
+command again with `--resume` to restore the last committed step. Match the
+optimizer placement, world size, and cache from the initial run. The stage
+export can be used as `model.checkpoint` in a subsequent recipe.
+
+CPU optimizer placement is the default. Hybrid placement is available for
+ZeRO-3 recipes made up of SFT stages. The 120B hybrid preflight checks eight
+B200s with NVLink connectivity across ranks and 4 TB of free scratch for a new
+run. It calculates host and device memory requirements from the model's
+padded subgroup layout. The expected training-state footprint is about 131 GB
+per GPU and 1.52 TB of host RAM. Allow additional space for activation,
+communication, and resume transients. Start production qualification on a
+node with about 2 TB of usable host RAM. Production-scale throughput and fit
+remain to be measured.
+
+During qualification, compare microbatch sizes with the same global batch,
+seed, and sample IDs. Use the step and checkpoint timings, token rates, and
+memory peaks to evaluate each run. Restore timing is logged per rank. The run
+report also tracks elapsed active time through the final export and uses it
+for end-to-end token rates. These rates exclude downtime and work lost before
+the latest committed checkpoint. Test two
+ranks before eight, verify held-out NLL and updates to an expert and attention
+weights, and reload the stage export in a fresh process.
+
 The tiny GPT-OSS CUDA fixture runs via
 `POSTTRAIN_ZERO3_CUDA=2 uv run pytest -q tests/test_posttrain_zero3.py` on a
 two-GPU node.

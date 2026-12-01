@@ -6,12 +6,13 @@ import json
 import random
 import tempfile
 from collections import Counter
+from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 
 import requests
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM
 
 from .lora import (
     adapter_parameters,
@@ -20,26 +21,34 @@ from .lora import (
     initial_adapter_factors,
     save_adapter,
 )
+from .posttrain_cache import (
+    load_model_tokenizer,
+    load_sources,
+    open_cache,
+    prepare_cache,
+    tokenizer_identity,
+    tokenizer_path,
+)
 from .posttrain_data import (
     check_source_count,
-    load_source,
     source_identity,
     stage_batches,
     validate_source_counts,
 )
-from .posttrain_recipe import read_posttrain_recipe, source_schedule, validate_backend
+from .posttrain_recipe import (
+    SFT_KINDS,
+    read_posttrain_recipe,
+    source_schedule,
+    validate_backend,
+)
 from .posttrain_rollouts import request_worker, rollout
-from .posttrain_updates import schedule_lr, update_rl, update_sft
+from .posttrain_updates import schedule_lr, sft_nll, slices, update_rl, update_sft
 from .recipe import checksum, new_directory, read_json, write_json
 
 
 def load_base_policy(settings, device):
     path = settings["checkpoint"]
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    if tokenizer.pad_token_id is None or tokenizer.chat_template is None:
-        raise ValueError("The tokenizer must have a chat template and pad or EOS token")
+    tokenizer = load_model_tokenizer(settings)
     model = AutoModelForCausalLM.from_pretrained(
         path,
         local_files_only=True,
@@ -123,7 +132,37 @@ def evaluate(model, tokenizer, recipe, datasets, *, phase):
         random.setstate(python_rng)
 
 
-def evaluate_cases(model, tokenizer, recipe, datasets, phase, *, rollout_fn=rollout):
+@torch.no_grad()
+def evaluate_sft(model, tokenizer, tasks, spec):
+    model.eval()
+    totals = torch.zeros(2, dtype=torch.float64, device=model.device)
+    for rows in slices(tasks, spec["batch_size"]):
+        nll = sft_nll(model, tokenizer, rows)
+        totals += torch.stack((nll.double().sum(), totals.new_tensor(nll.numel())))
+    return sft_metrics(tasks, *totals.tolist())
+
+
+def sft_metrics(tasks, nll, tokens):
+    if not tokens or not torch.isfinite(torch.tensor(nll, dtype=torch.float64)):
+        raise ValueError("Supervised evaluation has zero tokens or nonfinite NLL")
+    return {
+        "task_ids": [task.key for task in tasks],
+        "count": len(tasks),
+        "supervised_tokens": int(tokens),
+        "mean_nll": nll / tokens,
+    }
+
+
+def evaluate_cases(
+    model,
+    tokenizer,
+    recipe,
+    datasets,
+    phase,
+    *,
+    rollout_fn=rollout,
+    sft_fn=evaluate_sft,
+):
     metrics = {}
     for name, spec in recipe.evaluations.items():
         count = min(spec["limit"], len(datasets[name]))
@@ -139,6 +178,21 @@ def evaluate_cases(model, tokenizer, recipe, datasets, phase, *, rollout_fn=roll
             ),
             flush=True,
         )
+        if recipe.datasets[name]["kind"] in SFT_KINDS:
+            metrics[name] = sft_fn(model, tokenizer, tasks, spec)
+            print(
+                json.dumps(
+                    {
+                        "event": "evaluation_finished",
+                        "phase": phase,
+                        "dataset": name,
+                        "mean_nll": metrics[name]["mean_nll"],
+                        "supervised_tokens": metrics[name]["supervised_tokens"],
+                    }
+                ),
+                flush=True,
+            )
+            continue
         trajectories = rollout_fn(
             model,
             tokenizer,
@@ -179,6 +233,11 @@ def evaluation_changes(before, after):
         earlier = before[name]
         if metrics["task_ids"] != earlier["task_ids"]:
             raise ValueError(f"Evaluation cases changed for {name}")
+        if "mean_nll" in metrics:
+            changes[name] = {
+                "mean_nll_delta": metrics["mean_nll"] - earlier["mean_nll"]
+            }
+            continue
         pairs = list(zip(earlier["scores"], metrics["scores"], strict=True))
         changes[name] = {
             "mean_reward_delta": metrics["mean_reward"] - earlier["mean_reward"],
@@ -256,7 +315,7 @@ def log_stage_quotas(stage, sources, schedule, start, *, resumed):
     )
 
 
-def run_locked(recipe, path, *, resume, device):
+def run_locked(recipe, path, *, resume, device, sft_cache=None):
     checkpoint = path / "resume.pt"
     if resume != checkpoint.is_file():
         raise ValueError(
@@ -301,20 +360,34 @@ def run_locked(recipe, path, *, resume, device):
         "environment_workers": worker_contract,
         "device": str(device),
     }
+    tokenizer = load_model_tokenizer(recipe.model)
+    cache, cached = (
+        open_cache(recipe, sft_cache, tokenizer) if sft_cache else (None, None)
+    )
+    template_date = (
+        cache["contract"]["template_date"]
+        if cache
+        else datetime.now(UTC).date().isoformat()
+    )
+    contract.update(
+        tokenizer=tokenizer_identity(tokenizer_path(recipe), tokenizer),
+        sft_cache=cache,
+        template_date=template_date,
+    )
     random.seed(recipe.seed)
     torch.manual_seed(recipe.seed)
     load = load_base_policy if resume else load_policy
-    model, tokenizer = load(recipe.model, device)
-    sources = {
-        name: load_source(spec, tokenizer, recipe.model["checkpoint"])
-        for name, spec in recipe.datasets.items()
-    }
     if resume:
-        # The run replaces resume.pt atomically. An mmap could retain the
-        # replaced checkpoint on disk through optimizer tensors or buffers.
+        # Recover the template date before rendering any uncached data.
         state = torch.load(
             checkpoint, map_location="cpu", weights_only=True, mmap=False
         )
+        if not cache:
+            template_date = state["contract"].get("template_date", template_date)
+            contract["template_date"] = template_date
+    sources = load_sources(recipe, tokenizer, template_date, cached)
+    model, tokenizer = load(recipe.model, device)
+    if resume:
         if state["contract"] != contract:
             raise ValueError(
                 "Resume checkpoint does not match the recipe, model, or datasets"
@@ -432,17 +505,39 @@ def run_locked(recipe, path, *, resume, device):
     return report
 
 
-def run(recipe, output, *, resume=False, device="cuda", backend="single"):
-    validate_backend(recipe, backend)
+def run(
+    recipe,
+    output,
+    *,
+    resume=False,
+    device="cuda",
+    backend="single",
+    optimizer_placement="cpu",
+    sft_cache=None,
+):
+    validate_backend(recipe, backend, optimizer_placement=optimizer_placement)
     if backend == "zero3":
         from .posttrain_zero3 import run_zero3
 
-        return run_zero3(recipe, output, resume=resume, device=str(device))
+        return run_zero3(
+            recipe,
+            output,
+            resume=resume,
+            device=str(device),
+            optimizer_placement=optimizer_placement,
+            sft_cache=sft_cache,
+        )
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run_locked(recipe, output, resume=resume, device=torch.device(device))
+        return run_locked(
+            recipe,
+            output,
+            resume=resume,
+            device=torch.device(device),
+            sft_cache=sft_cache,
+        )
 
 
 def main():
@@ -451,12 +546,29 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--backend", choices=("single", "zero3"), default="single")
-    parser.add_argument("--validate", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--validate", action="store_true")
+    mode.add_argument("--prepare-sft-cache", type=Path, metavar="DIR")
+    parser.add_argument("--sft-cache", type=Path, metavar="DIR")
+    parser.add_argument(
+        "--optimizer-placement", choices=("cpu", "hybrid"), default="cpu"
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     recipe = read_posttrain_recipe(args.recipe)
-    if args.validate:
-        validate_backend(recipe, args.backend)
+    if args.prepare_sft_cache:
+        if args.out or args.resume or args.sft_cache:
+            parser.error("--prepare-sft-cache is a standalone offline mode")
+        manifest = prepare_cache(recipe, args.prepare_sft_cache)
+        print(json.dumps(manifest["datasets"], indent=2))
+        if any(stats["over_context"] for stats in manifest["datasets"].values()):
+            parser.exit(1, f"See {args.prepare_sft_cache / 'over-context.jsonl'}\n")
+    elif args.validate:
+        if args.sft_cache:
+            open_cache(recipe, args.sft_cache, load_model_tokenizer(recipe.model))
+        validate_backend(
+            recipe, args.backend, optimizer_placement=args.optimizer_placement
+        )
         validate_source_counts(recipe.datasets)
         print(recipe.digest)
     elif args.out:
@@ -466,6 +578,8 @@ def main():
             resume=args.resume,
             device=args.device,
             backend=args.backend,
+            optimizer_placement=args.optimizer_placement,
+            sft_cache=args.sft_cache,
         )
     else:
         parser.error("--out is required unless using --validate")
