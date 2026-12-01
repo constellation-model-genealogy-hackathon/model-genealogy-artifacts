@@ -484,13 +484,17 @@ class Collector:
             "collect_all_primary", False
         )
 
-    def request(self, action, cutoff, *args):
+    def request(self, action, cutoff, *args, live_read_timeout=None):
         session = self.sessions.get()
         try:
-            remaining = cutoff - time.time() if cutoff is not None else 60
+            read_limit = live_read_timeout if live_read_timeout is not None else 60
+            remaining = cutoff - time.time() if cutoff is not None else read_limit
             if remaining <= 0:
                 raise DispatchExpired()
-            return action(session, *args, min(60, remaining))
+            timeout = min(read_limit, remaining)
+            if live_read_timeout is not None:
+                timeout = (min(8, timeout), timeout)
+            return action(session, *args, timeout)
         finally:
             self.sessions.put(session)
 
@@ -499,7 +503,14 @@ class Collector:
 
     def queue(self, kind, teacher, item, cutoff, action, *args):
         self.metrics.handoff()
-        future = self.pool.submit(self.request, action, cutoff, *args)
+        read_timeout = (
+            self.spec["routes"][teacher].get("live_read_timeout_seconds")
+            if kind == "live"
+            else None
+        )
+        future = self.pool.submit(
+            self.request, action, cutoff, *args, live_read_timeout=read_timeout
+        )
         self.pending[future] = kind, teacher, item
         future.add_done_callback(self.http_finished)
         refill = self.refill.get(teacher)
@@ -863,6 +874,11 @@ class Collector:
                 )
                 if not candidates:
                     self.refill.pop(teacher, None)
+                action = (
+                    partial(api_response, response_limit=live_wire_limit(route))
+                    if self.verifier
+                    else api_response
+                )
                 for candidate in candidates:
                     self.reserve_credit("live", teacher)
                     self.db.execute(
@@ -875,9 +891,7 @@ class Collector:
                             "live",
                             teacher,
                             candidate,
-                            partial(api_response, response_limit=live_wire_limit(route))
-                            if self.verifier
-                            else api_response,
+                            action,
                             (route, json.loads(candidate["row"])),
                         )
                     )

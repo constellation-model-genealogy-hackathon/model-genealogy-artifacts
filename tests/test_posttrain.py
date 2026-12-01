@@ -28,7 +28,7 @@ from genealogy_artifacts.lora import (
     save_adapter,
 )
 from genealogy_artifacts.posttrain import load_policy, main, run
-from genealogy_artifacts.posttrain_data import encode_sft, stage_batches
+from genealogy_artifacts.posttrain_data import encode_sft, iter_sft, stage_batches
 from genealogy_artifacts.posttrain_recipe import read_posttrain_recipe, source_schedule
 from genealogy_artifacts.posttrain_rollouts import rollout
 from genealogy_artifacts.posttrain_updates import (
@@ -143,6 +143,34 @@ def test_assistant_only_labels_across_turns(checkpoint):
         "[EOS]",
     ]
     assert [i for i, value in enumerate(labels) if value >= 0] == [3, 4, 8, 9]
+
+
+@pytest.mark.parametrize("gemma", [False, True])
+def test_frozen_text_preserves_reasoning_for_student_templates(
+    checkpoint, monkeypatch, gemma
+):
+    _, tokenizer, _ = checkpoint
+    if gemma:
+        tokenizer.chat_template = (
+            "{# Reasoning comes from reasoning_content or reasoning. #}"
+            "{% if enable_thinking %}what {% endif %}"
+            "{% for m in messages %}{{ m.role }} "
+            "{% if m.get('reasoning') %}<|channel>thought {{ m.reasoning }} {% endif %}"
+            "{{ m.content }} {% endfor %}"
+            "{% if add_generation_prompt %}assistant "
+            "{% if not enable_thinking %}four {% endif %}{% endif %}"
+        )
+    row = {"prompt": "hello", "visible_reasoning": "world", "final_answer": "two"}
+    monkeypatch.setattr(
+        "genealogy_artifacts.posttrain_data.frozen_examples", lambda *_, **__: [row]
+    )
+    source = {"kind": "frozen_text", "path": "fixture"}
+    (example,) = iter_sft(source, tokenizer, None)
+    target = tokenizer.convert_ids_to_tokens(
+        [label for label in example.labels if label >= 0]
+    )
+    assert target.index("world") < target.index("two")
+    assert "hello" not in target and "what" not in target
 
 
 def quota_events(capsys):

@@ -10,6 +10,7 @@ from queue import SimpleQueue
 import requests
 
 from . import campaign
+from .agentic import cli as agentic
 from .cli_args import positive
 from .frozen import account, freeze, matched_family_quotas
 from .prompts import manifest_metadata, read_manifest, write_manifest
@@ -22,6 +23,7 @@ from .responses import (
     independent_response,
     response_store,
     save_response,
+    validate_reasoning_parameters,
 )
 from .tokenization import load_recipe_tokenizer
 
@@ -79,6 +81,11 @@ def collect_live(config, rows, db, limit, workers):
                     f"Missing API credential environment {route['api_key_env']}"
                 )
                 break
+            try:
+                validate_reasoning_parameters(route["parameters"])
+            except ValueError as error:
+                failure = error
+                break
             if claim(db, row["request_id"]):
                 pending[pool.submit(send, route, row)] = row
                 attempted += 1
@@ -112,6 +119,7 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("review")
     campaign.add_commands(commands.add_parser("campaign"))
+    agentic.add_commands(commands.add_parser("agentic"))
     manifest = commands.add_parser("manifest")
     manifest.add_argument("--recipe", required=True)
     manifest.add_argument("--out", required=True)
@@ -141,6 +149,9 @@ def main():
     root = parser()
     args = root.parse_args()
     try:
+        if args.command == "agentic":
+            print(json.dumps(agentic.dispatch(args), indent=2))
+            return
         if args.command == "campaign":
             print(json.dumps(campaign.dispatch(args), indent=2))
             return

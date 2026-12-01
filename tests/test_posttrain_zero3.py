@@ -982,7 +982,7 @@ def test_cache_mixed_frozen_text_exact_labels_and_context(tiny_gpt_oss, tmp_path
         "model": {"checkpoint": str(model_path)},
         "datasets": {
             "exact": {"kind": "frozen", **source},
-            "rerender": {"kind": "frozen_text", "visible_reasoning": True, **source},
+            "rerender": {"kind": "frozen_text", **source},
             "heldout": {"kind": "sft_jsonl", "path": str(eval_file)},
         },
         "stages": [

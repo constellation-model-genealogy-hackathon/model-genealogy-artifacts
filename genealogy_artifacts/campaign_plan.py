@@ -30,7 +30,11 @@ from .recipe import (
     new_directory,
     require_approval,
 )
-from .responses import independent_response, validate_route
+from .responses import (
+    independent_response,
+    validate_reasoning_parameters,
+    validate_route,
+)
 from .tokenization import load_recipe_tokenizer
 
 COLLECTION_SECONDS = 105 * 60
@@ -130,6 +134,8 @@ def validate_spec(spec, config, digest):
             "presence_penalty",
             "repetition_penalty",
             "response_format",
+            "reasoning",
+            "include_reasoning",
         }
         if (
             route["endpoint"] != LIVE_ENDPOINT
@@ -141,9 +147,24 @@ def validate_spec(spec, config, digest):
                 f"{teacher}: campaign supports budgeted text chat parameters"
             )
         number(parameters["max_tokens"], "max_tokens", minimum=1, integer=True)
+        validate_reasoning_parameters(parameters)
+        reasoning = parameters.get("reasoning", {})
+        if "max_tokens" in reasoning and (
+            number(
+                reasoning["max_tokens"], "reasoning.max_tokens", minimum=1, integer=True
+            )
+            > parameters["max_tokens"]
+        ):
+            raise ValueError(f"{teacher}: reasoning.max_tokens exceeds max_tokens")
         number(
             settings["live_concurrency"], "live_concurrency", minimum=1, integer=True
         )
+        if "live_read_timeout_seconds" in settings:
+            number(
+                settings["live_read_timeout_seconds"],
+                "live_read_timeout_seconds",
+                minimum=1,
+            )
         number(settings["input_overhead"], "input_overhead", minimum=1, integer=True)
         price(settings["live_input_usd_per_million"])
         price(settings["live_output_usd_per_million"])

@@ -15,7 +15,7 @@ from typing import Callable
 
 import pyarrow.parquet as pq
 
-from .frozen import checked_dataset, frozen_rows, frozen_shards
+from .frozen import AGENTIC_APPROVAL_PREFIX, checked_dataset, frozen_rows, frozen_shards
 from .math_scoring import final_box, grade_math, integer_grade
 from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
 from .recipe import checksum, identity, read_json, require_approval
@@ -51,12 +51,16 @@ class Task:
     agent: dict | None = None
 
 
-def chat_ids(tokenizer, messages, *, generate=False, template_date=None):
+def chat_ids(
+    tokenizer, messages, *, generate=False, template_date=None, enable_thinking=None
+):
     options = (
         {"strftime_now": date.fromisoformat(template_date).strftime}
         if template_date is not None
         else {}
     )
+    if enable_thinking is not None:
+        options["enable_thinking"] = enable_thinking
     return tokenizer.apply_chat_template(
         messages,
         tokenize=True,
@@ -66,14 +70,19 @@ def chat_ids(tokenizer, messages, *, generate=False, template_date=None):
     )
 
 
-def encode_sft(tokenizer, row, *, template_date=None):
+def encode_sft(tokenizer, row, *, template_date=None, enable_thinking=None):
     messages = row.get("messages")
     if messages is None:
         messages = [
             {"role": "user", "content": row["prompt"]},
             {"role": "assistant", "content": row["completion"]},
         ]
-    render = partial(chat_ids, tokenizer, template_date=template_date)
+    render = partial(
+        chat_ids,
+        tokenizer,
+        template_date=template_date,
+        enable_thinking=enable_thinking,
+    )
     ids = render(messages)
     labels = [IGNORE] * len(ids)
     for i, message in enumerate(messages):
@@ -199,7 +208,23 @@ def validate_source_counts(datasets):
 def frozen_manifest(source, *, evaluation=False):
     path = Path(source["path"])
     report = checked_dataset(path)
-    require_approval(report["recipe_sha256"], source["approved_recipe_sha256"])
+    approval = source["approved_recipe_sha256"]
+    require_approval(report["recipe_sha256"], approval)
+    if approval.startswith(AGENTIC_APPROVAL_PREFIX):
+        if source["kind"] != "frozen":
+            raise ValueError("Agentic projection requires kind: frozen")
+        view = report.get("view_contract")
+        if (
+            not isinstance(view, dict)
+            or AGENTIC_APPROVAL_PREFIX
+            + identity({"view": view, "shards": report["shards"]})
+            != approval
+            or view["tokenizer"]["files"] != report["tokenizer"]
+            or view["split"] != report["split"]
+        ):
+            raise ValueError("Frozen agentic view differs from its approved projection")
+    elif "view_contract" in report:
+        raise ValueError("Agentic dataset requires an agentic projection approval")
     if report["split"] == "evaluation" and not evaluation:
         raise ValueError("Frozen evaluation data cannot be used for SFT")
     return report
@@ -255,6 +280,7 @@ def iter_sft(
         else raw_rows(source["path"])
     )
     template = tokenizer.get_chat_template() if kind == "frozen_text" else ""
+    gemma_thinking = "<|channel>thought" in template and "reasoning_content" in template
     tokenizer_size = len(tokenizer)
     input_width = min(tokenizer_size, vocab["input"]) if vocab else tokenizer_size
     output_width = vocab["output"] if vocab else tokenizer_size
@@ -266,25 +292,30 @@ def iter_sft(
             ids, labels = row["input_ids"], row["labels"]
         else:
             if kind == "frozen_text":
+                final = row["final_answer"]
                 reasoning = (
                     row["visible_reasoning"]
-                    if source.get("visible_reasoning")
+                    if source.get("visible_reasoning", True)
                     else None
                 )
-                messages = conversation(row["prompt"], row["final_answer"], None)
+                messages = conversation(row["prompt"], final, None)
                 if reasoning:
                     if "<|channel|>" in template:
                         messages[-1]["thinking"] = reasoning
                     elif "thoughts" in template:
-                        messages = conversation(
-                            row["prompt"], row["final_answer"], reasoning
-                        )
+                        messages = conversation(row["prompt"], final, reasoning)
+                    elif gemma_thinking:
+                        messages[-1]["reasoning"] = reasoning
                     else:
-                        raise ValueError(
-                            "Visible reasoning requires a Harmony or Apertus template"
-                        )
+                        messages[-1]["content"] = f"{reasoning}\n\n{final}"
                 row = {"id": key, "messages": messages}
-            ids, labels = encode_sft(tokenizer, row, template_date=template_date)
+            # Gemma's generation prefix closes an empty thought in non-thinking mode.
+            ids, labels = encode_sft(
+                tokenizer,
+                row,
+                template_date=template_date,
+                enable_thinking=True if gemma_thinking else None,
+            )
         if (
             len(ids) != len(labels)
             or not ids

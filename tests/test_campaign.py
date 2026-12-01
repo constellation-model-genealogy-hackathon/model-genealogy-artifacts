@@ -17,6 +17,7 @@ import requests
 import yaml
 
 from genealogy_artifacts import campaign, campaign_workers, synth
+from genealogy_artifacts.campaign_plan import validate_spec
 from genealogy_artifacts.campaign_store import connect, finalize, get, stage_reply
 from genealogy_artifacts.campaign_transport import BATCHES
 from genealogy_artifacts.frozen import checked_dataset, frozen_rows
@@ -28,7 +29,13 @@ from genealogy_artifacts.recipe import (
     read_recipe,
     write_json,
 )
-from genealogy_artifacts.responses import parse_chat_response
+from genealogy_artifacts.responses import (
+    chat_request,
+    parse_chat_response,
+    response_store,
+    training_reasoning,
+    verify,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = ROOT / "configs" / "cohort-v1.yaml"
@@ -265,7 +272,33 @@ def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):
     config, recipe, _, path, state = setup_campaign(
         tmp_path, monkeypatch, quota=3, collection=4
     )
-    provider = Provider(config, throttle=True)
+
+    class ReasoningTokenizer(Tokenizer):
+        def apply_chat_template(self, messages, **options):
+            ids = super().apply_chat_template(messages, **options)
+            if len(messages) == 2 and isinstance(messages[-1]["content"], dict):
+                assert messages[-1]["content"]["blocks"][0]["text"] == "three plus two"
+                ids[-2] = 9
+            return ids
+
+    class ReasoningProvider(Provider):
+        def completion(self, model, answer="5"):
+            reply = super().completion(model, answer)
+            msg = reply["choices"][0]["message"]
+            if model == self.metadata()["model"]:
+                msg["reasoning_details"] = [
+                    {"type": "reasoning.text", "text": "three plus two"}
+                ]
+            else:
+                msg["reasoning"] = "three plus two"
+            return reply
+
+    for module in ("campaign_plan", "campaign"):
+        monkeypatch.setattr(
+            f"genealogy_artifacts.{module}.load_recipe_tokenizer",
+            lambda *_: (ReasoningTokenizer(), {"test": "payload"}),
+        )
+    provider = ReasoningProvider(config, throttle=True)
     install(monkeypatch, provider)
     monkeypatch.setattr(
         "sys.argv",
@@ -292,12 +325,11 @@ def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):
     for name in ("mistral", "maverick", "independent"):
         directory = state / "datasets" / name
         frozen = checked_dataset(directory)
-        selected.append(
-            [
-                (row["family_id"], row["supervised_tokens"])
-                for row in frozen_rows(directory, frozen)
-            ]
-        )
+        rows = list(frozen_rows(directory, frozen))
+        if name != "independent":
+            assert {row["visible_reasoning"] for row in rows} == {"three plus two"}
+            assert any(9 in row["labels"] for row in rows)
+        selected.append([(row["family_id"], row["supervised_tokens"]) for row in rows])
         assert sum(count for _, count in selected[-1]) == 3
     assert selected[0] == selected[1] == selected[2]
     receipt = report["finalization"]["datasets"]
@@ -315,6 +347,95 @@ def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("OPENROUTER_API_KEY")
     monkeypatch.setattr(campaign, "finalize", partial(campaign.finalize, packed=False))
     assert campaign.run(state, "unused", 0, None)["finalization"]["datasets"] == receipt
+
+
+def test_campaign_reasoning_settings(tmp_path, monkeypatch):
+    config, _, spec, _, _ = setup_campaign(tmp_path, monkeypatch)
+    spec["routes"]["mistral"]["live_read_timeout_seconds"] = 0
+    with pytest.raises(ValueError, match="live_read_timeout_seconds"):
+        validate_spec(spec, config, spec["recipe_sha256"])
+    spec["routes"]["mistral"]["live_read_timeout_seconds"] = 1800
+    collector = campaign.Collector(None, None, config, spec, None, None)
+    collector.sessions.put(object())
+
+    def timeout(_session, request_timeout):
+        return request_timeout
+
+    assert collector.request(timeout, time.time() + 3600) == 60
+    assert collector.request(timeout, time.time() + 3600, live_read_timeout=1800) == (
+        8,
+        1800,
+    )
+    route = config["teachers"]["mistral"]
+    settings = route["parameters"]
+    settings["reasoning"] = {"effort": "low"}
+    validate_spec(spec, config, spec["recipe_sha256"])
+    assert chat_request(route, {"message": "question"})["reasoning"] == {
+        "effort": "low"
+    }
+    settings["reasoning"]["max_tokens"] = settings["max_tokens"] + 1
+    with pytest.raises(ValueError, match="reasoning.max_tokens exceeds"):
+        validate_spec(spec, config, spec["recipe_sha256"])
+
+    for parameters in (
+        {"reasoning": {"exclude": True}},
+        {"include_reasoning": False},
+        {"reasoning": {"enabled": False}},
+        {"reasoning": {"effort": "none"}},
+        {"reasoning_effort": "none"},
+    ):
+        route["parameters"] = {**settings, **parameters}
+        with pytest.raises(ValueError, match="returned reasoning"):
+            chat_request(route, {"message": "question"})
+        rejection = (
+            "budgeted text chat"
+            if "reasoning_effort" in parameters
+            else ("returned reasoning")
+        )
+        with pytest.raises(ValueError, match=rejection):
+            validate_spec(spec, config, spec["recipe_sha256"])
+        with closing(response_store(":memory:")) as store:
+            row = {"request_id": "request", "teacher": "mistral", "message": "question"}
+            with pytest.raises(ValueError, match="returned reasoning"):
+                synth.collect_live(config, [row], store, limit=1, workers=1)
+            assert store.execute("SELECT COUNT(*) FROM responses").fetchone() == (0,)
+
+
+def test_native_reasoning_and_final_validation():
+    config, _ = read_recipe(RECIPE)
+    route = config["teachers"]["mistral"]
+    raw = Provider(config).completion(route["model"])
+    choice = raw["choices"][0]
+    message = choice["message"]
+    row = {
+        "request_id": "sample",
+        "response_format": "reasoning_and_final",
+        "reference_final": "5",
+        "verifier": "numeric",
+    }
+    message["reasoning_content"] = "native trace"
+    assert verify(row, parse_chat_response(route, row, raw)) == "accepted"
+
+    message["content"] = json.dumps({"final": "5", "reasoning": "explanation"})
+    payload = parse_chat_response(route, row, raw)
+    assert training_reasoning(row, payload) == "native trace\n\nexplanation"
+
+    message["content"] = json.dumps({"final": "5", "reasoning": "native trace"})
+    payload = parse_chat_response(route, row, raw)
+    assert training_reasoning(row, payload) == "native trace"
+
+    del message["reasoning_content"]
+    message["reasoning_details"] = [
+        {"type": "reasoning.encrypted", "data": "opaque"},
+        {"type": "reasoning.text", "text": "some"},
+        {"type": "reasoning.text", "text": "reasoning"},
+    ]
+    message["reasoning"] = "a flattened summary"
+    choice["finish_reason"] = "length"
+    message["content"] = None
+    truncated = parse_chat_response(route, row, raw)
+    assert truncated["native_reasoning"] == "some\n\nreasoning"
+    assert verify(row, truncated) == "incomplete"
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
@@ -1523,7 +1644,11 @@ def test_live_verifier_selects_receipts_in_arrival_order(tmp_path, monkeypatch):
 
 
 def test_live_reply_overflow_is_terminal(tmp_path, monkeypatch):
-    config, recipe, _, path, state = setup_campaign(tmp_path, monkeypatch, collection=6)
+    config, recipe, spec, path, state = setup_campaign(
+        tmp_path, monkeypatch, collection=6
+    )
+    spec["routes"]["maverick"]["live_read_timeout_seconds"] = 1800
+    write_json(path, spec)
     monkeypatch.setattr(campaign_workers, "SpawnVerifiers", FixtureVerifiers)
     provider = Provider(config)
     original = provider.post
@@ -1531,6 +1656,8 @@ def test_live_reply_overflow_is_terminal(tmp_path, monkeypatch):
 
     def post(url, **kwargs):
         if url != BATCHES and "maverick" in kwargs["json"]["model"] and not oversized:
+            connect_timeout, read_timeout = kwargs["timeout"]
+            assert 0 < connect_timeout <= read_timeout <= 6
             oversized.append(kwargs["headers"]["X-Request-ID"])
             return response(200, {"padding": "x" * (256 * 1024)})
         return original(url, **kwargs)
