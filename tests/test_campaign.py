@@ -351,6 +351,21 @@ def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):
 
 def test_campaign_reasoning_settings(tmp_path, monkeypatch):
     config, _, spec, _, _ = setup_campaign(tmp_path, monkeypatch)
+    spec["routes"]["mistral"]["live_read_timeout_seconds"] = 0
+    with pytest.raises(ValueError, match="live_read_timeout_seconds"):
+        validate_spec(spec, config, spec["recipe_sha256"])
+    spec["routes"]["mistral"]["live_read_timeout_seconds"] = 1800
+    collector = campaign.Collector(None, None, config, spec, None, None)
+    collector.sessions.put(object())
+
+    def timeout(_session, request_timeout):
+        return request_timeout
+
+    assert collector.request(timeout, time.time() + 3600) == 60
+    assert collector.request(timeout, time.time() + 3600, live_read_timeout=1800) == (
+        8,
+        1800,
+    )
     route = config["teachers"]["mistral"]
     settings = route["parameters"]
     settings["reasoning"] = {"effort": "low"}
@@ -1618,7 +1633,11 @@ def test_live_verifier_selects_receipts_in_arrival_order(tmp_path, monkeypatch):
 
 
 def test_live_reply_overflow_is_terminal(tmp_path, monkeypatch):
-    config, recipe, _, path, state = setup_campaign(tmp_path, monkeypatch, collection=6)
+    config, recipe, spec, path, state = setup_campaign(
+        tmp_path, monkeypatch, collection=6
+    )
+    spec["routes"]["maverick"]["live_read_timeout_seconds"] = 1800
+    write_json(path, spec)
     monkeypatch.setattr(campaign_workers, "SpawnVerifiers", FixtureVerifiers)
     provider = Provider(config)
     original = provider.post
@@ -1626,6 +1645,8 @@ def test_live_reply_overflow_is_terminal(tmp_path, monkeypatch):
 
     def post(url, **kwargs):
         if url != BATCHES and "maverick" in kwargs["json"]["model"] and not oversized:
+            connect_timeout, read_timeout = kwargs["timeout"]
+            assert 0 < connect_timeout <= read_timeout <= 6
             oversized.append(kwargs["headers"]["X-Request-ID"])
             return response(200, {"padding": "x" * (256 * 1024)})
         return original(url, **kwargs)

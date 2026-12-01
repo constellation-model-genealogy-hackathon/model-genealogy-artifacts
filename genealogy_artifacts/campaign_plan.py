@@ -159,6 +159,12 @@ def validate_spec(spec, config, digest):
         number(
             settings["live_concurrency"], "live_concurrency", minimum=1, integer=True
         )
+        if "live_read_timeout_seconds" in settings:
+            number(
+                settings["live_read_timeout_seconds"],
+                "live_read_timeout_seconds",
+                minimum=1,
+            )
         number(settings["input_overhead"], "input_overhead", minimum=1, integer=True)
         price(settings["live_input_usd_per_million"])
         price(settings["live_output_usd_per_million"])

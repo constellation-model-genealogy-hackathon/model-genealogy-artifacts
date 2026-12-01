@@ -308,6 +308,14 @@ The specification uses these fields.
 | `reuse_pools` | Optional prior campaign state directories as `[{"path": "old-state", "campaign_sha256": "..."}]`. Matching requests reuse verified replies from those ledgers, including late arrivals, after checking the route and verifying them with the current tokenizer. |
 | Optional run settings | `poll_seconds`, `shard_rows`, and `finalize_workers`. Pilots may override `collection_seconds` and `finalization_seconds`, and set `collect_all_primary` to measure the full approved primary shard even if quotas are met early. |
 
+The teacher recipe's `parameters.max_tokens` caps reasoning and final output
+together. For long completions, set the optional
+`routes.<teacher>.live_read_timeout_seconds` in the approved campaign spec.
+Live campaign requests default to 60 seconds and honor the time remaining
+in the collection window. The student's recipe `context`
+limits the rendered example, including the prompt and response. Rows that
+exceed that context remain in the ledger and do not count toward the quota.
+
 For an approved paid pilot, prepare representative disjoint shards at each
 ramp size and keep both teacher routes active. Record verified tokens per
 second, acceptance yield, Batch turnaround, reported spend, and the time from
