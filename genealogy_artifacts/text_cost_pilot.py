@@ -12,12 +12,12 @@ import requests
 from jinja2 import TemplateError
 
 from .campaign_transport import BATCHES
-from .math_scoring import final_box, grade_math, integer_grade, parse_math_reference
+from .math_scoring import integer_grade, math_precheck, parse_math_reference
 from .prompts import normalized
 from .recipe import canonical, checksum, identity, read_json, read_recipe
 from .responses import parse_chat_response, provider_reasoning, training_reasoning
 from .text_pilot_sources import CHOICES, MULTIPART, SOURCES
-from .tokenization import IGNORE, assistant_suffix, conversation, load_recipe_tokenizer
+from .tokenization import IGNORE, encode_conversation, load_recipe_tokenizer
 
 API = "https://openrouter.ai/api/v1"
 LIVE = API + "/chat/completions"
@@ -31,10 +31,6 @@ ROUTES = {
     "maverick": ("meta-llama/llama-4-maverick", "parasail/fp8"),
     "inkling": ("thinkingmachines/inkling-2-small", "primeintellect/fp4"),
 }
-FINAL_CUE = re.compile(
-    r"(?:^\s*####|\b(?:final\s+)?answer\s*(?:\*\*)?\s*(?:is\b|:))", re.I
-)
-BARE_NUMBER = re.compile(r"[+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:\s*/\s*[+-]?\d+)?%?")
 
 
 def jsonl(path):
@@ -69,7 +65,13 @@ def family_fingerprints(repo, previous):
     for path in previous:
         prior = read_json(path)
         for case in prior["cases"]:
-            blocked.add(identity(normalized(case["question"])))
+            if case.get("family"):
+                blocked.add(case["family"])
+            for message in case.get("messages", []):
+                if message["role"] == "user":
+                    blocked.add(identity(normalized(message["content"])))
+            if case.get("question"):
+                blocked.add(identity(normalized(case["question"])))
         checked.append({"file": path.name, "sha256": checksum(path)})
     return blocked, checked
 
@@ -156,8 +158,8 @@ def select(args):
     )
 
 
-def catalog_route(key):
-    catalog_model, tag = ROUTES[key]
+def catalog_route(key, route=None):
+    catalog_model, tag = route or ROUTES[key]
     with requests.get(f"{API}/models/{catalog_model}/endpoints", timeout=15) as reply:
         reply.raise_for_status()
         endpoints = reply.json()["data"]["endpoints"]
@@ -200,13 +202,15 @@ def input_bound(params):
     return len(canonical(params).encode("utf-8")) + 512
 
 
-def make_case(row, teacher, route, pool, *, canary):
+def make_case(row, teacher, route, pool, *, canary, max_completion_tokens=None):
     kind = row["kind"]
     messages = [dict(message) for message in row["messages"]]
     params = {"messages": messages, "temperature": 0}
     if route["reasoning"]:
         params["reasoning"] = {"effort": "low"}
     completion_limit = route["max_completion_tokens"]
+    if max_completion_tokens is not None:
+        completion_limit = min(completion_limit, max_completion_tokens)
     # Count the longest possible max_tokens field in the wire bound.
     parameters = {**params, "max_tokens": completion_limit}
     prompt_bound = input_bound(parameters)
@@ -287,6 +291,10 @@ def build(args):
         catalog(),
         max_usd=args.max_usd,
     )
+    if args.judge_policy:
+        from .text_pilot_judges import read_policy
+
+        result["judge_policy"] = read_policy(result, args.judge_policy)
     result["selection_sha256"] = checksum(args.selection)
     new_json(args.out, result)
     print(
@@ -301,26 +309,7 @@ def build(args):
 
 
 def render(case, tokenizer, final, reasoning):
-    prompt = case["messages"]
-    if reasoning is not None:
-        # The Apertus template requires a consistent assistant content format.
-        prompt = [
-            {
-                **msg,
-                "content": {"blocks": [{"type": "response", "text": msg["content"]}]},
-            }
-            if msg["role"] == "assistant"
-            else msg
-            for msg in prompt
-        ]
-    prefix = tokenizer.apply_chat_template(
-        prompt, tokenize=True, add_generation_prompt=True, return_dict=False
-    )
-    assistant = conversation("", final, reasoning)[-1]
-    full = tokenizer.apply_chat_template(
-        [*prompt, assistant], tokenize=True, return_dict=False
-    )
-    ids, labels = assistant_suffix(prefix, full)
+    ids, labels = encode_conversation(tokenizer, case["messages"], final, reasoning)
     return len(ids), sum(label != IGNORE for label in labels)
 
 
@@ -328,38 +317,7 @@ def legacy_json(case):
     return case["parameters"].get("response_format", {}).get("type") == "json_schema"
 
 
-def freeform_math_final(content):
-    # Restrict unboxed grading to the conclusion, so reference numbers in the
-    # derivation cannot earn a pass.
-    lines = content.strip().splitlines()
-    if not lines:
-        return None
-    if lines[-1].strip() == r"\]" and len(lines) > 1:
-        return lines[-2].strip()
-    line = lines[-1].strip().rstrip(".").strip("*`").strip()
-    cue = FINAL_CUE.search(line)
-    if cue:
-        conclusion = line[cue.end() :].strip(" *`")
-        return final_box(conclusion) or conclusion
-    if boxed := final_box(content):
-        return boxed
-    if BARE_NUMBER.fullmatch(line) or (
-        line.startswith(("$", r"\(", r"\[", r"\frac"))
-        and (line.endswith(("$", r"\)", r"\]")) or line.startswith(r"\frac"))
-    ):
-        return line
-    return None
-
-
-def math_expression(value):
-    value = value.strip().rstrip(".").strip(" *`")
-    for left, right in (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")):
-        if value.startswith(left) and value.endswith(right):
-            return value[len(left) : -len(right)].strip()
-    return value
-
-
-def grade(case, receipt, route, tokenizer, *, math_audited=False):
+def grade(case, receipt, route, tokenizer):
     if receipt.get("status"):
         return {"status": receipt["status"]}
     raw = receipt.get("body")
@@ -375,6 +333,8 @@ def grade(case, receipt, route, tokenizer, *, math_audited=False):
     try:
         choice = raw["choices"][0]
         finish = choice.get("finish_reason")
+        if choice.get("message", {}).get("refusal") or finish == "content_filter":
+            return {"status": "teacher_refusal"}
         if finish == "length":
             return {"status": "truncated"}
         if finish != "stop":
@@ -407,31 +367,28 @@ def grade(case, receipt, route, tokenizer, *, math_audited=False):
             return {"status": "schema_drop"}
     except (TypeError, AttributeError, IndexError, KeyError, ValueError):
         return {"status": "schema_drop"}
-    if case["kind"] == "math" and not math_audited:
-        answer = (
-            (final_box(final) or final)
-            if legacy_json(case)
-            else freeform_math_final(final)
+    status = "format_usable"
+    if case["kind"] == "math":
+        status, extracted = math_precheck(
+            final,
+            case["reference"],
+            case["id"],
+            structured=legacy_json(case),
         )
-        if answer is None:
-            return {"status": "ungradable"}
-        guess = math_expression(answer)
-        try:
-            same = integer_grade(guess, case["reference"])
-            if same is None:
-                same, _ = grade_math(guess, case["reference"], case["id"])
-        except ValueError:
-            return {"status": "ungradable"}
-        if not same:
-            return {"status": "verifier_rejection"}
+    else:
+        extracted = None
+    if case["kind"] == "if" and case.get("if_checks"):
+        from .text_pilot_sources import passes_if_checks
+
+        if passes_if_checks(case["if_checks"], final, case["id"]) is False:
+            status = "deterministic_if_fail"
     try:
         sequence, supervised = render(case, tokenizer, final, reasoning)
     except (TemplateError, TypeError, ValueError):
         return {"status": "template_failure"}
     return {
-        "status": "over_context"
-        if sequence > TARGET_CONTEXT
-        else ("math_verified" if case["kind"] == "math" else "format_usable"),
+        "status": "over_context" if sequence > TARGET_CONTEXT else status,
+        "extracted_final": extracted,
         "sequence_tokens": sequence,
         "supervised_tokens": supervised,
         "native_reasoning_returned": bool(native),
@@ -439,6 +396,7 @@ def grade(case, receipt, route, tokenizer, *, math_audited=False):
 
 
 def main():
+    from .text_pilot_judges import judge
     from .text_pilot_report import agentic_cost, report
     from .text_pilot_runtime import run
 
@@ -455,6 +413,7 @@ def main():
     builder.add_argument("--selection", required=True, type=Path)
     builder.add_argument("--workbook", required=True, type=Path)
     builder.add_argument("--out", required=True, type=Path)
+    builder.add_argument("--judge-policy", type=Path)
     builder.add_argument(
         "--max-usd", type=Decimal, help="Reject quotes above this amount"
     )
@@ -472,11 +431,20 @@ def main():
     reporter.add_argument("--manifest", required=True, type=Path)
     reporter.add_argument("--workbook", required=True, type=Path)
     reporter.add_argument("--audit", type=Path)
+    reporter.add_argument("--judge-policy", type=Path)
     reporter.add_argument("--math-audit", type=Path)
     reporter.add_argument("--agentic", type=Path)
     reporter.add_argument("--agentic-ledger", type=Path)
     reporter.add_argument("--out", required=True, type=Path)
     reporter.set_defaults(action=report)
+
+    judging = commands.add_parser("judge")
+    judging.add_argument("--repo", required=True, type=Path)
+    judging.add_argument("--manifest", required=True, type=Path)
+    judging.add_argument("--judge-policy", type=Path)
+    judging.add_argument("--approved-quote-sha256")
+    judging.add_argument("--seconds", type=int, default=300)
+    judging.set_defaults(action=judge)
     agentic = commands.add_parser("agentic-cost")
     agentic.add_argument("--ledger", required=True, type=Path)
     agentic.add_argument("--frozen", required=True, type=Path)

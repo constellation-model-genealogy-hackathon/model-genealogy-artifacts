@@ -41,7 +41,7 @@ MULTIPART = re.compile(
 CHOICES = re.compile(r"(?:^|\s)[A-D]\s*[:：.．、](?=\s|\$)")
 
 
-def math_rows():
+def math_rows(multiplier=1):
     model, revision = SOURCES["math"]
     fs = HfFileSystem(token=False)
     for shard in range(3):
@@ -54,7 +54,9 @@ def math_rows():
             for group in groups:
                 size = parquet.metadata.row_group(group).num_rows
                 indices = sorted(
-                    random.Random(91 * shard + group).sample(range(size), min(44, size))
+                    random.Random(91 * shard + group).sample(
+                        range(size), min(44 * multiplier, size)
+                    )
                 )
                 values = parquet.read_row_group(
                     group, columns=["problem", "answer", "problem_is_valid"]
@@ -87,11 +89,12 @@ def jsonl_window(dataset, revision, filename, size, start):
     return rows
 
 
-def jsonl_rows(kind):
+def jsonl_rows(kind, multiplier=1):
     dataset, revision = SOURCES[kind]
     windows = [
         (filename, size, (2 * i + 1) * size // (2 * count))
-        for filename, size, count in FILES[kind]
+        for filename, size, base in FILES[kind]
+        for count in (base * multiplier,)
         for i in range(count)
     ]
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -169,6 +172,11 @@ def example(kind, row_id, row):
         "family": identity(normalized(user[0])),
         "messages": messages,
         "reference": answer,
+        **(
+            {"if_checks": row["verifier_metadata"]}
+            if kind == "if" and row.get("verifier_metadata")
+            else {}
+        ),
     }
 
 
@@ -176,8 +184,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=SOURCES)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--multiplier", type=int, default=1)
     args = parser.parse_args()
-    rows = math_rows() if args.kind == "math" else jsonl_rows(args.kind)
+    if not 1 <= args.multiplier <= 8:
+        raise ValueError("Source sampling multiplier must be 1 through 8")
+    rows = (
+        math_rows(args.multiplier)
+        if args.kind == "math"
+        else jsonl_rows(args.kind, args.multiplier)
+    )
     candidates = {}
     for row_id, row in rows:
         if record := example(args.kind, row_id, row):
@@ -190,3 +205,21 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def passes_if_checks(metadata, reply, key):
+    from .posttrain_data import instruction_task
+
+    try:
+        task = instruction_task(metadata, key, nemotron=True)
+        return task.score(reply) == 1
+    except (
+        ImportError,
+        LookupError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        RuntimeError,
+    ):
+        # No usable deterministic result. Semantic grading still sees the full prefix.
+        return None

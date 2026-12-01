@@ -6,8 +6,10 @@ import unicodedata
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from huggingface_hub import hf_hub_download
+import requests
+from huggingface_hub import hf_hub_download, hf_hub_url
 
+from .judge_policy import SOURCE_KINDS
 from .recipe import (
     SPLITS,
     allocate,
@@ -47,7 +49,20 @@ def family_split(family_id, partition):
 
 def adapt(source, row, row_index):
     adapter = source["adapter"]
-    if adapter == "columns":
+    extra = {}
+    if adapter == "nemotron_chat":
+        from .text_pilot_sources import instruction_target
+
+        target = instruction_target(row)
+        if target is None:
+            return None
+        messages, final = target
+        prompt = next(msg["content"] for msg in messages if msg["role"] == "user")
+        reasoning = ""
+        extra = {"messages": messages}
+        if row.get("verifier_metadata"):
+            extra["if_checks"] = row["verifier_metadata"]
+    elif adapter == "columns":
         columns = source["columns"]
         prompt = row[columns["question"]]
         final = row[columns["answer"]]
@@ -75,6 +90,7 @@ def adapt(source, row, row_index):
     family_id = identity(normalized(prompt))
     key = [source["dataset"], source["revision"], source["file"], row_index, prompt]
     return {
+        **extra,
         "prompt_id": identity(key),
         "family_id": family_id,
         "source_row": row_index,
@@ -84,54 +100,88 @@ def adapt(source, row, row_index):
     }
 
 
-def prompt_pool(source, partition, split, require_reasoning):
+def raw_source_rows(source):
+    if Path(source["file"]).suffix == ".jsonl":
+        url = hf_hub_url(
+            source["dataset"],
+            source["file"],
+            repo_type="dataset",
+            revision=source["revision"],
+        )
+        # These pinned public files are multi-gigabyte. Read only the needed prefix.
+        with requests.get(url, stream=True, timeout=(10, 60)) as stream:
+            stream.raise_for_status()
+            for line in stream.iter_lines(chunk_size=64 * 1024):
+                yield json.loads(line) if line.strip() else None
+        return
     path = hf_hub_download(
         source["dataset"],
         source["file"],
         repo_type="dataset",
         revision=source["revision"],
     )
-    seen = set()
-    index = 0
     columns = (
         sorted(set(source["columns"].values()))
         if source["adapter"] == "columns"
+        else None
+        if source["adapter"] == "nemotron_chat"
         else ["question", "answer"]
         if source["adapter"] == "gsm8k"
         else ["question", "support", "correct_answer"]
     )
     for batch in pq.ParquetFile(path).iter_batches(batch_size=4096, columns=columns):
-        for raw in batch.to_pylist():
-            prompt = adapt(source, raw, index)
-            index += 1
-            if prompt is None:
-                continue
-            family = prompt["family_id"]
-            if family in seen or family_split(family, partition) != split:
-                continue
-            if require_reasoning and not prompt["reference_reasoning"]:
-                continue
-            seen.add(family)
-            yield prompt
+        yield from batch.to_pylist()
+
+
+def prompt_pool(source, partition, split, require_reasoning):
+    seen = set()
+    for index, raw in enumerate(raw_source_rows(source)):
+        if raw is None:
+            continue
+        prompt = adapt(source, raw, index)
+        if prompt is None:
+            continue
+        family = prompt["family_id"]
+        if family in seen or family_split(family, partition) != split:
+            continue
+        if require_reasoning and not prompt["reference_reasoning"]:
+            continue
+        seen.add(family)
+        yield prompt
 
 
 def request_row(config, recipe, domain, teacher, prompt):
     fmt = recipe["response_format"]
     source = config["sources"][domain]
-    message = (
-        prompt["question"]
-        + "\n\n"
-        + FORMAT_INSTRUCTIONS[fmt]
-        + " "
-        + ANSWER_INSTRUCTIONS[source["verifier"]]
-    )
+    kind = SOURCE_KINDS.get(source["dataset"])
+    if fmt == "native" and kind is None:
+        raise ValueError("Native collection requires a supported judge dataset")
+    if kind == "if" and (fmt != "native" or "messages" not in prompt):
+        raise ValueError("Nemotron judging requires the full native conversation")
+    message = prompt["question"]
+    if fmt != "native":
+        message += (
+            "\n\n"
+            + FORMAT_INSTRUCTIONS[fmt]
+            + " "
+            + ANSWER_INSTRUCTIONS[source["verifier"]]
+        )
     route = config["teachers"].get(teacher)
     route_identity = (
         None
         if route is None
         else {key: value for key, value in route.items() if key != "api_key_env"}
     )
-    request_id = identity([prompt["prompt_id"], message, teacher, route_identity])
+    target = prompt.get("messages", message)
+    request_id = identity([prompt["prompt_id"], target, teacher, route_identity])
+    if kind:
+        prompt = {
+            **prompt,
+            "judge_kind": kind,
+            "reference_revision": source["revision"],
+            "reference_dataset": source["dataset"],
+            "reference_file": source["file"],
+        }
     return dict(
         prompt,
         domain=domain,
@@ -158,16 +208,14 @@ def manifest_rows(config, recipe, *, match_independent=False):
             require_reasoning = recipe["response_format"] == "reasoning_and_final" and (
                 match_independent or domain in independent_domains
             )
-            pools[domain] = iter(
-                sorted(
-                    prompt_pool(
-                        config["sources"][domain],
-                        config["split"],
-                        recipe["split"],
-                        require_reasoning,
-                    ),
-                    key=lambda row: row["family_id"],
-                )
+            source = config["sources"][domain]
+            pool = prompt_pool(
+                source, config["split"], recipe["split"], require_reasoning
+            )
+            pools[domain] = (
+                pool
+                if Path(source["file"]).suffix == ".jsonl"
+                else iter(sorted(pool, key=lambda row: row["family_id"]))
             )
         accepted = 0
         while accepted < count:
@@ -252,6 +300,21 @@ def validate_manifest_row(config, recipe, row, allowed=None):
             row["question"],
         ]
     )
+    if actual.get("judge_kind") == "if":
+        messages = row["messages"]
+        if (
+            not messages
+            or messages[-1]["role"] != "user"
+            or any(
+                set(msg) != {"role", "content"}
+                or not isinstance(msg["content"], str)
+                or msg["role"] not in {"system", "user", "assistant"}
+                for msg in messages
+            )
+            or next(msg["content"] for msg in messages if msg["role"] == "user")
+            != row["question"]
+        ):
+            raise ValueError("Invalid Nemotron conversation")
     if (
         actual != row
         or prompt_id != row["prompt_id"]

@@ -228,7 +228,7 @@ def test_archive_keeps_raw_rejections_and_explicit_verdicts():
     assert [record["accepted"] for record in archive] == [
         True,
         False,
-        True,
+        False,
         False,
         False,
     ]

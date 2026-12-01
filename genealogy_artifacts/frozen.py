@@ -10,9 +10,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .judge_policy import campaign_reference_key, reference_evidence
+from .math_scoring import math_precheck
 from .recipe import allocate, canonical, checksum, new_directory, read_json, write_json
 from .responses import lookup, training_reasoning, verify
-from .tokenization import IGNORE, encode, encode_many
+from .tokenization import IGNORE, encode, encode_conversation, encode_many
 
 AGENTIC_APPROVAL_PREFIX = "agentic:"
 
@@ -37,7 +39,12 @@ SCHEMA = pa.schema(
 )
 
 
-def tokenize_response(tokenizer, row, response, context):
+def tokenize_response(tokenizer, row, response, context, *, queue_judge=False):
+    if row.get("judge_kind") and row["teacher"] != "independent":
+        result, encoded = tokenize_judged_response(tokenizer, row, response, context)
+        if result == "judge_pending" and not queue_judge:
+            return result, None
+        return result, encoded
     result = verify(row, response)
     if result != "accepted":
         return result, None
@@ -47,6 +54,58 @@ def tokenize_response(tokenizer, row, response, context):
     except ValueError:
         return "template_boundary", None
     return check_context(ids, labels, context)
+
+
+def tokenize_judged_response(tokenizer, row, response, context):
+    from jinja2 import TemplateError
+
+    from .text_pilot_sources import passes_if_checks
+
+    if response is None or response["status"] != "complete":
+        return ("missing" if response is None else response["status"]), None
+    final = response.get("final")
+    reasoning = training_reasoning(row, response)
+    if (
+        not isinstance(final, str)
+        or not final.strip()
+        or reasoning is not None
+        and not isinstance(reasoning, str)
+        or any("<|" in text for text in (final, reasoning or ""))
+    ):
+        return "invalid_format", None
+    messages = row.get("messages") or [{"role": "user", "content": row["question"]}]
+    try:
+        fit, encoded = check_context(
+            *encode_conversation(tokenizer, messages, final, reasoning), context
+        )
+    except (TemplateError, TypeError, ValueError):
+        return "template_boundary", None
+    if fit != "accepted":
+        return fit, None
+    kind = row["judge_kind"]
+    if (
+        kind == "math"
+        and math_precheck(
+            final,
+            reference_evidence(
+                row["reference_revision"],
+                row["reference_final"],
+                row.get("reference_correction"),
+                campaign_reference_key(row),
+            )[1],
+            row["request_id"],
+            structured=row["response_format"] != "native",
+        )[0]
+        == "math_verified"
+    ):
+        return "accepted", encoded
+    if (
+        kind == "if"
+        and row.get("if_checks")
+        and passes_if_checks(row["if_checks"], final, row["request_id"]) is False
+    ):
+        return "deterministic_if_fail", None
+    return "judge_pending", encoded
 
 
 def tokenization_input(row, response):
@@ -65,6 +124,9 @@ def tokenize_responses(tokenizer, rows):
     inputs = []
     accepted = []
     for index, (row, response, context) in enumerate(rows):
+        if row.get("judge_kind") and row["teacher"] != "independent":
+            results.append(tokenize_judged_response(tokenizer, row, response, context))
+            continue
         result = verify(row, response)
         results.append((result, None))
         if result == "accepted":
@@ -76,7 +138,9 @@ def tokenize_responses(tokenizer, rows):
         encodings = list(encode_many(tokenizer, inputs))
     except ValueError:
         # Isolate any malformed template input to its individual request.
-        return [tokenize_response(tokenizer, *entry) for entry in rows]
+        return [
+            tokenize_response(tokenizer, *entry, queue_judge=True) for entry in rows
+        ]
     for (index, context), encoded in zip(accepted, encodings, strict=True):
         if encoded is None:
             results[index] = ("template_boundary", None)
@@ -251,6 +315,9 @@ def freeze(
             cell["realized_assistant_tokens"] += supervised
             input_tokens += len(ids) // 4 if packed else len(ids)
             dispositions["selected"] += 1
+            generation = response["generation"]
+            if row.get("messages"):
+                generation = {**generation, "conversation_prefix": row["messages"]}
             buffer.append(
                 {
                     "request_id": row["request_id"],
@@ -263,7 +330,7 @@ def freeze(
                     "visible_reasoning": training_reasoning(row, response),
                     "actual_teacher": response.get("actual_model"),
                     "actual_provider": response.get("actual_provider"),
-                    "generation_json": canonical(response["generation"]),
+                    "generation_json": canonical(generation),
                     "assistant_tokens": assistant,
                     "supervised_tokens": supervised,
                     "input_ids": ids,

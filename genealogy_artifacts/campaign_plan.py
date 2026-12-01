@@ -22,6 +22,12 @@ from .campaign_store import (
     record_group,
 )
 from .campaign_transport import BATCHES, batch_body
+from .judge_policy import (
+    SOURCE_KINDS,
+    campaign_reference_key,
+    policy_hash,
+    reference_evidence,
+)
 from .prompts import validate_manifest_row
 from .recipe import (
     allocate,
@@ -93,6 +99,28 @@ def validate_spec(spec, config, digest):
         raise ValueError(
             "Cohort requires all training recipes at 1B tokens and 105+15 min"
         )
+
+    judge_kinds = {
+        SOURCE_KINDS[config["sources"][domain]["dataset"]]
+        for name in names
+        for domain, teacher, _ in config["recipes"][name]["mix"]
+        if config["sources"][domain]["dataset"] in SOURCE_KINDS
+        and teacher != "independent"
+    }
+    if any(
+        teacher == "independent"
+        and config["sources"][domain]["dataset"] in SOURCE_KINDS
+        for name in names
+        for domain, teacher, _ in config["recipes"][name]["mix"]
+    ):
+        raise ValueError("Judged campaign cells require archived teacher replies")
+    judge = spec.get("judge_policy")
+    if judge_kinds:
+        if judge is None or not judge_kinds <= judge["datasets"].keys():
+            raise ValueError("Campaign requires a judge policy for each judged dataset")
+        policy_hash(judge)
+    elif judge is not None:
+        raise ValueError("Campaign judge policy requires judged teacher sources")
 
     number(spec["account_concurrency"], "account_concurrency", minimum=1, integer=True)
     number(spec.get("shard_rows", 4096), "shard_rows", minimum=1, integer=True)
@@ -294,6 +322,17 @@ def add_prompt(db, config, name, recipe, buckets, reserve, row, spec):
     teacher = row["teacher"]
     request_id, family = row["request_id"], row["family_id"]
     bucket = buckets[row["domain"], teacher]
+    if row.get("judge_kind") == "math":
+        key = campaign_reference_key(row)
+        correction = spec.get("judge_policy", {}).get("corrections", {}).get(key)
+        if correction is not None:
+            reference_evidence(
+                row["reference_revision"],
+                row["reference_final"],
+                correction,
+                key,
+            )
+            row = {**row, "reference_correction": correction}
     serialized = canonical(row)
     batch = spec["routes"].get(teacher, {}).get("batch")
     if not reserve and batch:
@@ -315,7 +354,8 @@ def add_prompt(db, config, name, recipe, buckets, reserve, row, spec):
     ):
         raise ValueError(f"Primary and reserve families must be disjoint: {family}")
     settings = spec["routes"].get(teacher, {})
-    inputs = len(row["message"].encode()) + settings.get("input_overhead", 0)
+    text = canonical(row["messages"]) if "messages" in row else row["message"]
+    inputs = len(text.encode()) + settings.get("input_overhead", 0)
     result = db.execute(
         "INSERT OR IGNORE INTO requests(id,teacher,reserve,row,input_bound) "
         "VALUES (?,?,?,?,?)",
@@ -463,8 +503,9 @@ def report_plan(db, config, spec):
         )
         for reserve, pending, pending_inputs in db.execute(
             "SELECT reserve,COUNT(*),SUM(input_bound) FROM requests r WHERE teacher=? "
-            f"AND state='ready' AND ((? AND reserve=0) OR {ELIGIBLE}) GROUP BY reserve",
-            (teacher, collect_all),
+            f"AND state='ready' AND (? OR (? AND reserve=0) OR {ELIGIBLE}) "
+            "GROUP BY reserve",
+            (teacher, "judge_policy" in spec, collect_all),
         ):
             batch = settings.get("batch") if not reserve else None
             input_price = (
@@ -477,6 +518,11 @@ def report_plan(db, config, spec):
                 if batch
                 else settings["live_output_usd_per_million"]
             )
+            if batch and "judge_policy" in spec:
+                input_price = max(input_price, settings["live_input_usd_per_million"])
+                output_price = max(
+                    output_price, settings["live_output_usd_per_million"]
+                )
             cost += (
                 pending_inputs * price(input_price)
                 + pending * output_limit * price(output_price)
@@ -497,8 +543,11 @@ def report_plan(db, config, spec):
             "estimated_spend_usd": str(cost),
         }
         estimated += cost
-    if estimated > price(spec["spend_cap_usd"]):
-        blockers.append(f"Estimated spend {estimated} exceeds the approved spend cap")
+    fees = estimated * price(spec.get("credit_fee_rate", 0))
+    judge_max = price(spec.get("judge_policy", {}).get("max_usd", 0))
+    combined = estimated + fees + judge_max
+    if combined > price(spec["spend_cap_usd"]):
+        blockers.append(f"Combined estimate {combined} exceeds the approved spend cap")
 
     datasets = {}
     for cell in db.execute("SELECT * FROM cells ORDER BY recipe,domain,teacher"):
@@ -552,6 +601,16 @@ def report_plan(db, config, spec):
         "planned_remaining_unique_teacher_tokens": sum(planned.values()),
         "required_cohort_teacher_tokens_per_second": sum(planned.values()) / collection,
         "estimated_spend_usd": str(estimated),
+        **(
+            {
+                "judge_max_usd": spec["judge_policy"]["max_usd"],
+                "judge_policy_sha256": policy_hash(spec["judge_policy"]),
+                "openrouter_credit_fee_usd": str(fees),
+                "combined_upper_estimate_usd": str(combined),
+            }
+            if "judge_policy" in spec
+            else {}
+        ),
         "blockers": blockers,
     }
 

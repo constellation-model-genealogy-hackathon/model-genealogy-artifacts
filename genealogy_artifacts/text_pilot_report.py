@@ -8,6 +8,7 @@ from contextlib import closing
 from decimal import Decimal
 from statistics import median
 
+from .judge_policy import policy_hash, summarize_judges
 from .recipe import canonical, checksum, identity, read_json, require_approval
 from .responses import provider_reasoning
 from .text_cost_pilot import (
@@ -18,6 +19,7 @@ from .text_cost_pilot import (
     new_json,
     tokenizer_for,
 )
+from .text_pilot_judges import case_for_policy, judge_path, outcome, read_policy
 
 USABLE = {"math_verified", "format_usable"}
 AGENTIC_DATASETS = {
@@ -40,22 +42,47 @@ def receipt_cost(receipt, route):
     return None, "unreconciled"
 
 
-def score_cases(manifest, receipts, tokenizer, math_review):
+def score_cases(manifest, receipts, tokenizer, math_review, *, policy=None, queue=None):
     by_pool = defaultdict(list)
     used_reviews = set()
-    for case in manifest["cases"]:
+    digest = policy_hash(policy) if policy is not None else None
+    for original in manifest["cases"]:
+        case = case_for_policy(original, policy) if policy is not None else original
         rid = case["id"]
         route = manifest["routes"][case["teacher"]]
         receipt = receipts.get(rid, {"status": "not_dispatched"})
         result = grade(case, receipt, route, tokenizer)
         if rid in math_review:
-            if case["kind"] != "math" or result["status"] != "verifier_rejection":
-                raise ValueError(f"Math audit requires an automatic rejection: {rid}")
-            result = grade(case, receipt, route, tokenizer, math_audited=True)
-            result.update(
-                automatic_status="verifier_rejection", math_audit=math_review[rid]
-            )
+            audit_status = (
+                result
+                if case == original
+                else grade(original, receipt, route, tokenizer)
+            )["status"]
+            if case["kind"] != "math" or audit_status not in {
+                "verifier_rejection",
+                "ungradable",
+            }:
+                raise ValueError(f"Math audit requires a deterministic non-pass: {rid}")
+            result["math_audit"] = math_review[rid]
             used_reviews.add(rid)
+        judge_record, judge_status = (None, None)
+        if policy is not None:
+            judge_record, judge_status = outcome(
+                queue, policy, digest, case, receipt, result
+            )
+        if result.get("math_audit") == "bad_reference" and (
+            policy is None or case["revision"] == original["revision"]
+        ):
+            judge_status = "reference_issue"
+        result.update(
+            accepted=(
+                result["status"] == "math_verified"
+                and judge_status != "reference_issue"
+            )
+            or judge_status == "accepted",
+            judge=judge_record,
+            judge_disposition=judge_status,
+        )
         cost, billing = receipt_cost(receipt, route)
         usage = (receipt.get("body") or {}).get("usage") or {}
         result.update(
@@ -143,14 +170,18 @@ def semantic_tokens(rows, reviewed, selected):
     return total
 
 
-def cost_interval(rows, tokens_needed):
+def admitted(row, *, judged):
+    return row["accepted"] if judged else row["status"] in USABLE
+
+
+def cost_interval(rows, tokens_needed, *, judged=False):
     groups = [[r for r in rows if r["stratum"] == s] for s in range(1, 5)]
     rng = random.Random(19)
     results = []
     for _ in range(600):
         sample = [r for group in groups for r in rng.choices(group, k=len(group))]
         retained = sum(
-            r.get("supervised_tokens", 0) for r in sample if r["status"] in USABLE
+            r.get("supervised_tokens", 0) for r in sample if admitted(r, judged=judged)
         )
         if retained:
             results.append(
@@ -166,11 +197,11 @@ def cost_interval(rows, tokens_needed):
     }
 
 
-def context_yield(rows, context):
+def context_yield(rows, context, *, judged=False):
     retained = [
         row
         for row in rows
-        if row["status"] in USABLE and row["sequence_tokens"] <= context
+        if admitted(row, judged=judged) and row["sequence_tokens"] <= context
     ]
     return {
         "rows": len(retained),
@@ -178,7 +209,7 @@ def context_yield(rows, context):
     }
 
 
-def summarize(pool, rows, reviewed, packet):
+def summarize(pool, rows, reviewed, packet, *, judged=False, collection_window=None):
     statuses = Counter(r["status"] for r in rows)
     canaries = [r for r in rows if r["canary"]]
     approved = all(
@@ -187,7 +218,9 @@ def summarize(pool, rows, reviewed, packet):
     ) and any(r["status"] in USABLE for r in canaries)
     seen = sum(r["status"] != "not_dispatched" for r in rows)
     target = rows[0]["target_tokens"]
-    retained = sum(r.get("supervised_tokens", 0) for r in rows if r["status"] in USABLE)
+    retained = sum(
+        r.get("supervised_tokens", 0) for r in rows if admitted(r, judged=judged)
+    )
     billed = sum(r["cost"] for r in rows if r["cost"] is not None)
     semantic = semantic_tokens(rows, reviewed, {r["id"] for r in packet})
     latencies = [r["seconds"] for r in rows if r["seconds"] is not None]
@@ -216,7 +249,8 @@ def summarize(pool, rows, reviewed, packet):
             Counter(reviewed[item["id"]] for item in packet if item["id"] in reviewed)
         ),
         "yield_by_context": {
-            str(context): context_yield(rows, context) for context in CONTEXTS
+            str(context): context_yield(rows, context, judged=judged)
+            for context in CONTEXTS
         },
         "projection_usd": None,
         "semantic_projection_usd": None,
@@ -231,11 +265,49 @@ def summarize(pool, rows, reviewed, packet):
             float(billed * 1_000_000 / retained), 2
         )
         output["projection_usd"] = round(float(billed * target / retained), 2)
-        output["sample_interval_95"] = cost_interval(rows, target)
+        output["sample_interval_95"] = cost_interval(rows, target, judged=judged)
         if semantic and not pool.endswith("/math"):
             output["semantic_projection_usd"] = round(
                 float(billed * target / semantic), 2
             )
+    if judged:
+        accepted = retained
+        pieces = {r["judge"]["id"]: r["judge"] for r in rows if r.get("judge")}
+        elapsed = None
+        if collection_window:
+            start, end = collection_window
+            end = (
+                max(end, *(r.get("completed") or 0 for r in pieces.values()))
+                if pieces
+                else end
+            )
+            elapsed = end - start if end > start else None
+        metrics = summarize_judges(pieces.values(), accepted, elapsed)
+        metrics["not_queued"] = sum(
+            r.get("judge_disposition") == "judge_unresolved" and not r.get("judge")
+            for r in rows
+        )
+        metrics["backlog"] += metrics["not_queued"]
+        output["judges"] = metrics
+        output["qualified_projection"] = True
+        output["projection_usd"] = (
+            round(float(billed * target / accepted), 2)
+            if accepted
+            and seen == len(rows)
+            and all(r["cost"] is not None for r in rows)
+            else None
+        )
+        output["projected_direct_judge_usd"] = (
+            round(metrics["judge_usd"] * target / accepted, 2)
+            if output["projection_usd"] is not None
+            and metrics["backlog"] == 0
+            and metrics["unpriced"] == 0
+            else None
+        )
+        output["semantic_projection_usd"] = None
+        output["known_cost_usd_per_accepted_token"] = (
+            (float(billed) + metrics["judge_usd"]) / accepted if accepted else None
+        )
     return output
 
 
@@ -268,6 +340,8 @@ def combine(pools, workbook, agentic):
                 if pair["domain"] == "math"
                 else "text_format_usable"
             )
+        if pool.get("qualified_projection"):
+            basis = "text_qualified_admission"
         if pair["domain"] == "agentic" and (obs := observations.get(key)):
             projection = float(
                 Decimal(str(obs["billed_usd"])) * target / obs["student_tokens"]
@@ -278,18 +352,35 @@ def combine(pools, workbook, agentic):
             if key[0] == "medium":
                 projection /= 2
             basis = "workbook_allowance_batch_rates"
-        result.append({**pair, "projection_usd": round(projection, 2), "basis": basis})
+        result.append(
+            {
+                **pair,
+                "projection_usd": round(projection, 2),
+                "basis": basis,
+                "projected_direct_judge_usd": pool.get("projected_direct_judge_usd"),
+            }
+        )
     categorized = defaultdict(Decimal)
     for row in result:
         categorized[row["basis"]] += Decimal(str(row["projection_usd"]))
     total = sum(categorized.values())
     fee = total * Decimal(str(workbook["budget"]["credit_fee_rate"]))
+    direct = sum(Decimal(str(row["projected_direct_judge_usd"] or 0)) for row in result)
     return {
         "pairs": result,
         "projected_inference_usd_by_basis": {k: str(v) for k, v in categorized.items()},
         "projected_inference_usd": str(round(total, 2)),
         "credit_purchase_fee_usd": str(round(fee, 2)),
         "total_with_workbook_credit_fee_usd": str(round(total + fee, 2)),
+        "projected_direct_judge_usd_priced_pairs": str(round(direct, 2)),
+        "combined_priced_estimate_usd": str(round(total + fee + direct, 2)),
+        "judge_projection_missing_pairs": [
+            [row["teacher"], row["dataset"]]
+            for row in result
+            if (pool := estimates.get(f"{row['teacher']}/{row['domain']}", {}))
+            and pool.get("qualified_projection")
+            and row["projected_direct_judge_usd"] is None
+        ],
     }
 
 
@@ -311,7 +402,7 @@ def archive_rows(manifest, receipts, grouped, reviewed, agentic_ledger=None):
         for scored in rows:
             rid, status = scored["id"], scored["status"]
             receipt = receipts.get(rid)
-            if receipt is None or status == "pending_or_ambiguous":
+            if receipt is None:
                 continue
             case = cases[rid]
             verdict = reviewed.get(rid)
@@ -321,8 +412,9 @@ def archive_rows(manifest, receipts, grouped, reviewed, agentic_ledger=None):
                 pool=pool,
                 kind=case["kind"],
                 messages=case["messages"],
-                accepted=status == "math_verified"
-                or (status == "format_usable" and verdict == "pass"),
+                accepted=scored.get("accepted", status == "math_verified"),
+                judge=scored.get("judge"),
+                judge_disposition=scored.get("judge_disposition"),
                 status=status,
                 semantic_verdict=verdict,
                 receipt=receipt,
@@ -467,7 +559,18 @@ def report(args):
             }:
                 raise ValueError(f"Invalid or duplicate math audit entry {rid}")
             math_review[rid] = verdict
-    rows = score_cases(manifest, receipts, tokenizer, math_review)
+    policy = read_policy(manifest, args.judge_policy)
+    path = judge_path(args.manifest)
+    if policy is not None and path.is_file():
+        with closing(
+            sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as queue:
+            queue.row_factory = sqlite3.Row
+            rows = score_cases(
+                manifest, receipts, tokenizer, math_review, policy=policy, queue=queue
+            )
+    else:
+        rows = score_cases(manifest, receipts, tokenizer, math_review, policy=policy)
     allocate_batch_cost(rows, receipts, jobs)
     packets = {pool: audit_packet(replies) for pool, replies in rows.items()}
     admitted = {r["id"] for packet in packets.values() for r in packet}
@@ -482,8 +585,23 @@ def report(args):
             ):
                 raise ValueError(f"Invalid or duplicate audit entry {rid}")
             reviewed[rid] = verdict
+    window = (
+        (
+            json.loads(metadata["collection_started_at"]),
+            json.loads(metadata["collection_finished_at"]),
+        )
+        if {"collection_finished_at", "collection_started_at"} <= metadata.keys()
+        else None
+    )
     summaries = [
-        summarize(pool, group, reviewed, packets[pool])
+        summarize(
+            pool,
+            group,
+            reviewed,
+            packets[pool],
+            judged=policy is not None,
+            collection_window=window,
+        )
         for pool, group in sorted(rows.items())
     ]
     args.out.mkdir(mode=0o700)

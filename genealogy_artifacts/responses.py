@@ -107,7 +107,8 @@ def chat_request(route, row):
     validate_reasoning_parameters(route["parameters"])
     return {
         "model": route["model"],
-        "messages": [{"role": "user", "content": row["message"]}],
+        "messages": row.get("messages")
+        or [{"role": "user", "content": row["message"]}],
         **route["parameters"],
     }
 
@@ -207,8 +208,17 @@ def training_reasoning(row, payload):
 
 
 def parse_chat_response(route, row, raw, *, transport="live"):
-    choice = raw["choices"][0]
-    message = choice["message"]
+    judged = bool(row.get("judge_kind"))
+    try:
+        choice = raw["choices"][0]
+        message = choice["message"]
+    except (KeyError, TypeError, IndexError):
+        if not judged:
+            raise
+        choice, message = {}, {}
+    if judged and not isinstance(message, dict):
+        message = {}
+
     if not isinstance(message, dict):
         raise ValueError("Chat completion message must be an object")
     native = provider_reasoning(message)
@@ -228,8 +238,15 @@ def parse_chat_response(route, row, raw, *, transport="live"):
         "native_reasoning": native,
         "status": "complete" if choice.get("finish_reason") == "stop" else "incomplete",
     }
+    if judged:
+        payload["raw_teacher_receipt"] = raw
+        if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+            payload["status"] = "teacher_refusal"
     try:
-        body = json.loads(message["content"])
+        if row["response_format"] == "native":
+            body = {"final": message["content"]}
+        else:
+            body = json.loads(message["content"])
         if not isinstance(body, dict):
             raise ValueError("Expected JSON object")
         allowed = {"final"}
@@ -247,7 +264,14 @@ def parse_chat_response(route, row, raw, *, transport="live"):
             payload["status"] = "invalid_format"
     if transport == "batch":
         payload["generation"]["transport"] = transport
-    validate_route(route, row, payload)
+    try:
+        validate_route(route, row, payload)
+    except ValueError:
+        if not judged:
+            raise
+        payload["status"] = "provenance_mismatch"
+    if judged and raw.get("error"):
+        payload["status"] = "provider_error"
     # Reject values that cannot be stored in the SQLite JSON payload.
     json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return payload

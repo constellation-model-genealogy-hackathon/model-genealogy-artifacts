@@ -17,7 +17,7 @@ import requests
 from . import campaign_transport as batch
 from .recipe import canonical, require_approval
 from .responses import bounded_json, validate_reasoning_parameters
-from .text_cost_pilot import API, LIVE, catalog, grade, tokenizer_for
+from .text_cost_pilot import API, LIVE, catalog, catalog_route, grade, tokenizer_for
 
 KEY_NAME = "GENEALOGY_TEXT_PILOT_KEY"
 PAGE_BYTES = 32 << 20
@@ -27,6 +27,7 @@ SAFE_CANARIES = {
     "verifier_rejection",
     "ungradable",
     "over_context",
+    "deterministic_if_fail",
 }
 LIVE_WORKERS = 12
 
@@ -393,7 +394,7 @@ def collect_batch(ledger, wave, routes, wait_seconds, *, page_limit=500):
     raise TimeoutError(f"Batch wave {wave} is still pending; resume this manifest")
 
 
-def approved_pools(cases, receipts, routes, tokenizer, transport):
+def approved_pools(cases, receipts, routes, tokenizer, transport, *, calibration=False):
     safe = set()
     for pool in {
         c["pool"] for c in cases if routes[c["teacher"]]["transport"] == transport
@@ -408,12 +409,17 @@ def approved_pools(cases, receipts, routes, tokenizer, transport):
             )["status"]
             for case in canaries
         }
-        if outcomes <= SAFE_CANARIES and outcomes & {"math_verified", "format_usable"}:
+        useful = {"math_verified", "format_usable"}
+        if calibration:
+            useful |= {"verifier_rejection", "ungradable"}
+        if outcomes <= SAFE_CANARIES and outcomes & useful:
             safe.add(pool)
     return safe
 
 
-def run_live_waves(ledger, cases, routes, tokenizer, key, canaries_only):
+def run_live_waves(
+    ledger, cases, routes, tokenizer, key, canaries_only, *, calibration=False
+):
     pools = {}
     for case in cases:
         pools.setdefault(case["pool"], []).append(case)
@@ -421,7 +427,12 @@ def run_live_waves(ledger, cases, routes, tokenizer, key, canaries_only):
 
     def admit(pool):
         if pool in qualified or not approved_pools(
-            pools[pool], ledger.receipts(), routes, tokenizer, "live"
+            pools[pool],
+            ledger.receipts(),
+            routes,
+            tokenizer,
+            "live",
+            calibration=calibration,
         ):
             return []
         qualified.add(pool)
@@ -441,7 +452,9 @@ def run_live_waves(ledger, cases, routes, tokenizer, key, canaries_only):
     return qualified
 
 
-def run_batch_waves(args, digest, routes, cases, *, provider_max=False):
+def run_batch_waves(
+    args, digest, routes, cases, *, provider_max=False, calibration=False
+):
     tokenizer, _ = tokenizer_for(args.repo)
     page_limit = 1 if provider_max else 500
     with closing(Ledger(args.manifest.parent, digest)) as ledger:
@@ -451,7 +464,14 @@ def run_batch_waves(args, digest, routes, cases, *, provider_max=False):
         collect_batch(
             ledger, "canary", routes, args.batch_wait_seconds, page_limit=page_limit
         )
-        qualified = approved_pools(cases, ledger.receipts(), routes, tokenizer, "batch")
+        qualified = approved_pools(
+            cases,
+            ledger.receipts(),
+            routes,
+            tokenizer,
+            "batch",
+            calibration=calibration,
+        )
         print(f"Batch canaries qualified {', '.join(sorted(qualified))}", flush=True)
         if not args.canaries_only:
             submit_batch(
@@ -478,9 +498,17 @@ def run(args):
     max_usd = Decimal(manifest["max_usd"])
     quote = Decimal(manifest["quote_usd"])
     completion_policy = manifest.get("completion_policy", "64k")
+    from .judge_teacher_sample import PROFILE, validate_batch_routes
+    from .text_pilot_judges import read_policy, stage_quote
+
+    policy = read_policy(manifest, None)
+
+    profile, cases = manifest["profile"], manifest["cases"]
     if (
-        manifest["profile"] != "text-cost-v1"
-        or len(manifest["cases"]) != 264
+        profile not in {"text-cost-v1", PROFILE}
+        or (profile == "text-cost-v1" and len(cases) != 264)
+        or (profile == PROFILE and not cases)
+        or len({case["id"] for case in cases}) != len(cases)
         or completion_policy not in {"64k", "provider_max"}
         or not max_usd.is_finite()
         or not quote.is_finite()
@@ -489,7 +517,25 @@ def run(args):
     ):
         raise ValueError("Invalid reviewed scope or quote")
     routes = manifest["routes"]
-    if routes != catalog():
+    validate_batch_routes(routes)
+    if profile == PROFILE:
+        with ThreadPoolExecutor(max_workers=len(routes)) as workers:
+            live_catalog = dict(
+                zip(
+                    routes,
+                    workers.map(
+                        lambda name: catalog_route(
+                            name,
+                            (routes[name]["catalog_model"], routes[name]["provider"]),
+                        ),
+                        routes,
+                    ),
+                    strict=True,
+                )
+            )
+    else:
+        live_catalog = catalog()
+    if routes != live_catalog:
         raise ValueError("Pinned catalog terms changed; review a new manifest")
     tokenizer, hashes = tokenizer_for(args.repo)
     if hashes != manifest["tokenizer_hashes"]:
@@ -513,6 +559,7 @@ def run(args):
             "SELECT 1 FROM meta WHERE key='usage_before'"
         ).fetchone():
             ledger.value("usage_before", usage)
+            ledger.value("collection_started_at", time.time())
         batch_result = batch_worker.submit(
             run_batch_waves,
             args,
@@ -520,9 +567,16 @@ def run(args):
             routes,
             medium,
             provider_max=completion_policy == "provider_max",
+            calibration=profile == PROFILE,
         )
         live_pools = run_live_waves(
-            ledger, live, routes, tokenizer, key, args.canaries_only
+            ledger,
+            live,
+            routes,
+            tokenizer,
+            key,
+            args.canaries_only,
+            calibration=profile == PROFILE,
         )
         ledger.value("qualified_pools", sorted(live_pools))
         try:
@@ -530,3 +584,6 @@ def run(args):
             ledger.value("qualified_pools", sorted(live_pools | batch_pools))
         finally:
             ledger.value("usage_after", key_usage(key))
+            ledger.value("collection_finished_at", time.time())
+    if policy is not None:
+        print(canonical(stage_quote(args.repo, args.manifest)))

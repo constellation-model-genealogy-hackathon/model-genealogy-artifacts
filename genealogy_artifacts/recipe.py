@@ -79,7 +79,11 @@ def read_recipe(path):
         mix = recipe["mix"]
         if not mix and recipe["split"] != "evaluation":
             continue
-        if recipe["response_format"] not in ("final_only", "reasoning_and_final"):
+        if recipe["response_format"] not in (
+            "final_only",
+            "reasoning_and_final",
+            "native",
+        ):
             raise ValueError(f"{name}: unsupported response format")
         if recipe["verification"] != "source_answer":
             raise ValueError(f"{name}: unsupported verification policy")
