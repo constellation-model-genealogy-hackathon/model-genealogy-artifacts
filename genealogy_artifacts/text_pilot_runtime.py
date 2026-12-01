@@ -17,7 +17,7 @@ import requests
 from . import campaign_transport as batch
 from .recipe import canonical, require_approval
 from .responses import bounded_json, validate_reasoning_parameters
-from .text_cost_pilot import API, LIVE, SPEND_LIMIT, catalog, grade, tokenizer_for
+from .text_cost_pilot import API, LIVE, catalog, grade, tokenizer_for
 
 KEY_NAME = "GENEALOGY_TEXT_PILOT_KEY"
 PAGE_BYTES = 32 << 20
@@ -287,7 +287,7 @@ def submit_batch(ledger, wave, routes, cases):
         )
 
 
-def collect_batch(ledger, wave, routes, wait_seconds):
+def collect_batch(ledger, wave, routes, wait_seconds, *, page_limit=500):
     job = ledger.db.execute(
         "SELECT ids,created,provider_id,cursor,terminal FROM batches WHERE wave=?",
         (wave,),
@@ -314,6 +314,7 @@ def collect_batch(ledger, wave, routes, wait_seconds):
                     },
                     (8, 45),
                     response_limit=PAGE_BYTES,
+                    page_limit=page_limit,
                 )
             except requests.HTTPError as error:
                 if error.response.status_code not in {404, 409, 429} and (
@@ -434,13 +435,16 @@ def run_live_waves(ledger, cases, routes, tokenizer, key, canaries_only):
     return qualified
 
 
-def run_batch_waves(args, digest, routes, cases):
+def run_batch_waves(args, digest, routes, cases, *, provider_max=False):
     tokenizer, _ = tokenizer_for(args.repo)
+    page_limit = 1 if provider_max else 500
     with closing(Ledger(args.manifest.parent, digest)) as ledger:
         submit_batch(
             ledger, "canary", routes, [case for case in cases if case["canary"]]
         )
-        collect_batch(ledger, "canary", routes, args.batch_wait_seconds)
+        collect_batch(
+            ledger, "canary", routes, args.batch_wait_seconds, page_limit=page_limit
+        )
         qualified = approved_pools(cases, ledger.receipts(), routes, tokenizer, "batch")
         print(f"Batch canaries qualified {', '.join(sorted(qualified))}", flush=True)
         if not args.canaries_only:
@@ -454,7 +458,9 @@ def run_batch_waves(args, digest, routes, cases):
                     if not case["canary"] and case["pool"] in qualified
                 ],
             )
-            collect_batch(ledger, "sample", routes, args.batch_wait_seconds)
+            collect_batch(
+                ledger, "sample", routes, args.batch_wait_seconds, page_limit=page_limit
+            )
         return qualified
 
 
@@ -463,12 +469,17 @@ def run(args):
     digest = hashlib.sha256(source).hexdigest()
     require_approval(digest, args.approved_sha256)
     manifest = json.loads(source)
+    max_usd = Decimal(manifest["max_usd"])
+    quote = Decimal(manifest["quote_usd"])
+    completion_policy = manifest.get("completion_policy", "64k")
     if (
         manifest["profile"] != "text-cost-v1"
         or len(manifest["cases"]) != 264
-        or Decimal(manifest["quote_usd"]) > SPEND_LIMIT
-        or sum(Decimal(case["upper_usd"]) for case in manifest["cases"])
-        != Decimal(manifest["quote_usd"])
+        or completion_policy not in {"64k", "provider_max"}
+        or not max_usd.is_finite()
+        or not quote.is_finite()
+        or not 0 < quote <= max_usd
+        or sum(Decimal(case["upper_usd"]) for case in manifest["cases"]) != quote
     ):
         raise ValueError("Invalid reviewed scope or quote")
     routes = manifest["routes"]
@@ -479,9 +490,10 @@ def run(args):
         raise ValueError("The tokenizer differs from the approved manifest")
     key = credential(args.env_file)
     usage = key_usage(key)
-    if usage["limit_remaining"] is not None and Decimal(
-        str(usage["limit_remaining"])
-    ) < Decimal(manifest["quote_usd"]):
+    if (
+        usage["limit_remaining"] is not None
+        and Decimal(str(usage["limit_remaining"])) < quote
+    ):
         raise ValueError("Insufficient remaining OpenRouter key allowance")
     os.environ[KEY_NAME] = key
     cases = manifest["cases"]
@@ -496,7 +508,12 @@ def run(args):
         ).fetchone():
             ledger.value("usage_before", usage)
         batch_result = batch_worker.submit(
-            run_batch_waves, args, digest, routes, medium
+            run_batch_waves,
+            args,
+            digest,
+            routes,
+            medium,
+            provider_max=completion_policy == "provider_max",
         )
         live_pools = run_live_waves(
             ledger, live, routes, tokenizer, key, args.canaries_only

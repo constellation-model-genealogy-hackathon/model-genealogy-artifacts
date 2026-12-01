@@ -140,9 +140,9 @@ def inline_results(session, route, url, timeout):
     }, metadata
 
 
-def poll(session, route, job, timeout, *, response_limit=None):
+def poll(session, route, job, timeout, *, response_limit=None, page_limit=500):
     url = f"{BATCHES}/{batch_id(job['provider_id'])}"
-    params = {"limit": 500}
+    params = {"limit": page_limit}
     if job["cursor"]:
         params["cursor"] = job["cursor"]
     streaming = {"stream": True} if response_limit is not None else {}

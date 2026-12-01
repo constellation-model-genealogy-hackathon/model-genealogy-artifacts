@@ -213,7 +213,7 @@ def input_bound(params):
     return len(canonical(params).encode("utf-8")) + 512
 
 
-def make_case(row, teacher, route, pool, *, canary):
+def make_case(row, teacher, route, pool, *, canary, provider_max=False):
     kind = row["kind"]
     messages = [dict(message) for message in row["messages"]]
     params = {"messages": messages, "temperature": 0}
@@ -229,14 +229,16 @@ def make_case(row, teacher, route, pool, *, canary):
         if kind == "math":
             messages[-1]["content"] += " In final, give only the single expression."
         params["response_format"] = STRUCTURE
-    # Recompute the wire bound with the longest contemplated max_tokens field.
-    parameters = {**params, "max_tokens": TARGET_CONTEXT}
+    completion_limit = route["max_completion_tokens"]
+    if not provider_max:
+        completion_limit = min(TARGET_CONTEXT, completion_limit)
+    # Count the longest possible max_tokens field in the wire bound.
+    parameters = {**params, "max_tokens": completion_limit}
     prompt_bound = input_bound(parameters)
     if route["max_prompt_tokens"] and prompt_bound > route["max_prompt_tokens"]:
         raise ValueError(f"{teacher}: prompt exceeds its reported limit")
     parameters["max_tokens"] = min(
-        TARGET_CONTEXT,
-        route["max_completion_tokens"],
+        completion_limit,
         route["context_length"] - prompt_bound,
     )
     if parameters["max_tokens"] <= 0:
@@ -257,7 +259,11 @@ def make_case(row, teacher, route, pool, *, canary):
     }
 
 
-def make_manifest(selection, workbook, routes):
+def make_manifest(
+    selection, workbook, routes, *, provider_max=False, max_usd=SPEND_LIMIT
+):
+    if not max_usd.is_finite() or max_usd <= 0:
+        raise ValueError("Pilot spending limit must be finite and positive")
     cases = []
     pairs = [row for row in workbook["pairs"] if row["domain"] != "agentic"]
     if len(pairs) != 11:
@@ -272,15 +278,25 @@ def make_manifest(selection, workbook, routes):
         for i, row in enumerate(rows):
             # Include a short and a long case in the technical gate.
             cases.append(
-                make_case(row, teacher, routes[teacher], pair, canary=i in (0, 18))
+                make_case(
+                    row,
+                    teacher,
+                    routes[teacher],
+                    pair,
+                    canary=i in (0, 18),
+                    provider_max=provider_max,
+                )
             )
     price = sum(Decimal(case["upper_usd"]) for case in cases)
-    if price > SPEND_LIMIT or len({case["id"] for case in cases}) != len(cases):
-        raise ValueError(f"Pilot exceeds approved scope or spend bound ({price})")
+    if price > max_usd:
+        raise ValueError(f"Pilot quote ${price} exceeds the ${max_usd} spending limit")
+    if len({case["id"] for case in cases}) != len(cases):
+        raise ValueError("Pilot request IDs must be unique")
     return {
         "version": 1,
         "profile": "text-cost-v1",
-        "max_usd": str(SPEND_LIMIT),
+        "max_usd": str(max_usd),
+        "completion_policy": "provider_max" if provider_max else "64k",
         "quote_usd": str(price),
         "routes": routes,
         "cases": cases,
@@ -294,7 +310,11 @@ def make_manifest(selection, workbook, routes):
 
 def build(args):
     result = make_manifest(
-        read_json(args.selection), read_json(args.workbook), catalog()
+        read_json(args.selection),
+        read_json(args.workbook),
+        catalog(),
+        provider_max=args.provider_max,
+        max_usd=args.max_usd,
     )
     result["selection_sha256"] = checksum(args.selection)
     new_json(args.out, result)
@@ -422,6 +442,12 @@ def main():
     builder.add_argument("--selection", required=True, type=Path)
     builder.add_argument("--workbook", required=True, type=Path)
     builder.add_argument("--out", required=True, type=Path)
+    builder.add_argument(
+        "--provider-max",
+        action="store_true",
+        help="Use each pinned route's maximum completion within its context window",
+    )
+    builder.add_argument("--max-usd", type=Decimal, default=SPEND_LIMIT)
     builder.set_defaults(action=build)
     runner = commands.add_parser("run")
     runner.add_argument("--repo", required=True, type=Path)

@@ -420,6 +420,10 @@ retry. Ambiguous requests retain their claims. The report includes paid
 rejections in the cost numerator and counts supervised Apertus tokens at
 contexts from 4K to 64K. Import semantic verdicts with `report --audit` and
 reviewed math false negatives with `report --math-audit`.
+For a fresh text pilot, `build --provider-max --max-usd LIMIT` quotes the
+advertised completion limit of each pinned route, clamped to the context left
+after the prompt. The student context still determines which replies
+contribute supervised tokens. Use a new output directory for the new manifest.
 Use `agentic-cost --ledger ... --frozen ... --out ...` with a settled live
 agentic ledger and its Apertus views. Pass the resulting JSONL to
 `report --agentic` to update the workbook estimate for those pairs.

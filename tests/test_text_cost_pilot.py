@@ -91,6 +91,22 @@ def test_manifest_pins_matched_rows_schema_and_route_caps():
         if case["kind"] == "if":
             assert "response_format" not in params
 
+    routes = {kind: route(kind) for kind in ROUTES}
+    routes["medium"]["context_length"] = 100_000
+    with pytest.raises(ValueError, match="exceeds.*spending limit"):
+        make_manifest(
+            selection, workbook, routes, provider_max=True, max_usd=Decimal("1")
+        )
+    maxed = make_manifest(selection, workbook, routes, provider_max=True)
+    assert maxed["completion_policy"] == "provider_max"
+    assert maxed["student_context"] == info["student_context"]
+    for case in maxed["cases"]:
+        configured = routes[case["teacher"]]
+        assert case["parameters"]["max_tokens"] == min(
+            configured["max_completion_tokens"],
+            configured["context_length"] - case["input_bound"],
+        )
+
 
 def test_multiturn_target_preserves_reasoning_and_masks_history():
     class StrictTokenizer:
