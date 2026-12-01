@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,7 +18,7 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
-from genealogy_artifacts.envscaler_worker import verifier_reward
+from genealogy_artifacts.envscaler_worker import EnvScalerSessions, verifier_reward
 from genealogy_artifacts.posttrain_data import Task, encode_sft
 from genealogy_artifacts.posttrain_recipe import read_posttrain_recipe, validate_backend
 from genealogy_artifacts.posttrain_rollouts import Trajectory, trim_responses
@@ -182,6 +183,36 @@ def test_envscaler_failed_check_aborts_reward():
                 else (False, None, "broken")
             ),
         )
+
+
+def test_envscaler_rejects_invalid_function_arguments(monkeypatch):
+    session = EnvScalerSessions.__new__(EnvScalerSessions)
+    env = SimpleNamespace(
+        tools=[{"name": "list_tasks"}],
+        env_instance=SimpleNamespace(list_tasks=lambda: []),
+        step=lambda _: pytest.fail("invalid action executed"),
+    )
+    session.sessions = {"s": (env, None)}
+    action = {"name": "list_tasks", "arguments": {"bogus": 1}}
+    result = session.step("s", action)
+    assert result["invalid_action"] is True
+
+    adapter = harmony()
+    from openai_harmony import ToolDescription
+
+    row = Trajectory(
+        Task("tool", [], agent={"url": "test"}),
+        [0],
+        [False],
+        tools={"list_tasks": ToolDescription.new("list_tasks", "", {})},
+    )
+    monkeypatch.setattr(adapter, "worker", lambda *a, **k: result)
+    tokens = adapter.encoding.encode(
+        '<|channel|>commentary to=functions.list_tasks<|message|>{"bogus":1}<|call|>',
+        allowed_special="all",
+    )
+    assert adapter.advance(row, None, None, tokens, False, 1, 2048, adapter.stops)
+    assert row.stop_reason == "malformed_action" and row.reward == 0
 
 
 def test_harmony_role_validation_and_finite_arguments(monkeypatch):

@@ -170,6 +170,9 @@ class HarmonyRollout:
             session=item.session,
             action={"name": name, "arguments": arguments},
         )
+        if result.get("invalid_action"):
+            item.stop_reason = "malformed_action"
+            return True
         if result["done"]:
             item.reward = result["reward"]
             return True

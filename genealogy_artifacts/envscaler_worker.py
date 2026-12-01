@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -89,6 +90,16 @@ class EnvScalerSessions:
                 }
         elif name not in tools or name.startswith("_"):
             return {"observation": "Use a tool from the supplied list.", "done": False}
+        if name != "chat_with_user":
+            signature = inspect.signature(getattr(env.env_instance, name))
+            try:
+                signature.bind(**action["arguments"])
+            except TypeError:
+                return {
+                    "invalid_action": True,
+                    "done": False,
+                    "observation": "Arguments do not match the environment function.",
+                }
         response = {"tool_calls": [{"function": action}]}
         random.setstate(rng)
         observation, reward, done, truncated, _ = env.step(response)
