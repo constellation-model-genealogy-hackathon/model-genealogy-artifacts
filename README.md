@@ -182,10 +182,12 @@ A `kind: frozen` source uses its approved tokenizer-matched IDs and labels.
 If the original pinned tokenizer assets are in a separate local directory,
 set `model.tokenizer` to that path. The runner checks that the override uses
 the checkpoint's token-ID mapping and special tokens. A `kind: frozen_text` source takes
-`path` and `approved_recipe_sha256` and renders the accepted teacher answer
-with the student tokenizer. Set `visible_reasoning: true` on that source
-to include accepted visible reasoning. GPT-OSS uses the Harmony `thinking`
-field. The cache reports token counts under the student tokenizer.
+`path` and `approved_recipe_sha256` and renders accepted teacher reasoning and
+answers with the student tokenizer. Reasoning defaults to on. Use
+`visible_reasoning: false` for an explicit final-answer-only control. The
+renderer uses the reasoning channel in Apertus, GPT-OSS, and Gemma 4
+templates that support it. Other templates receive the reasoning and final
+answer in the assistant's text. The cache reports student-token counts.
 
 ```bash
 uv run posttrain sft.yaml --prepare-sft-cache /scratch/sft-cache
@@ -259,7 +261,15 @@ Within a manifest, normalized question families are deduplicated across source
 domains before their teacher allocations are filled.
 
 - Use one response store for all recipes. `collect` can import a JSONL file using `--import-file`, or call the configured endpoint with a bounded `--live-requests` count. Independent targets come from the pinned sources. Collecting without the live flag issues zero teacher requests.
-- Import rows specify `request_id`, `status`, `final`, `visible_reasoning`, `actual_model`, `actual_provider` and `generation`. The `generation` object carries `endpoint`, `provider_route` and `parameters`. Include the upstream response ID, finish reason and usage when available. Status is `complete`, `incomplete` or `invalid_format`.
+- Live and Batch collection keep the provider's returned reasoning and
+  supervise it with the verified final answer. A distinct answer-body
+  explanation is also retained. `final_only` describes the requested JSON
+  body and still accepts the provider's separate reasoning channel. Truncated
+  responses retain returned reasoning in their receipt and contribute zero
+  tokens to the verified quota. Routes can configure reasoning effort or a
+  bounded reasoning budget. Collection rejects requests that suppress the
+  reasoning channel.
+- Import rows specify `request_id`, `status`, `final`, `visible_reasoning`, `actual_model`, `actual_provider` and `generation`. Include `native_reasoning` for provider-returned reasoning text. The `generation` object carries `endpoint`, `provider_route` and `parameters`. Include the upstream response ID, finish reason and usage when available. Status is `complete`, `incomplete` or `invalid_format`.
 - Set `--workers N` to overlap teacher HTTP requests and reuse connections.
   The `--live-requests` cap still applies across all workers in the invocation.
   A failed request stops new submissions, while replies from requests already

@@ -280,7 +280,7 @@ def read_posttrain_recipe(path):
         if "path" in source:
             source["path"] = str((path.parent / source["path"]).resolve())
         if source["kind"] == "frozen_text":
-            source.setdefault("visible_reasoning", False)
+            source.setdefault("visible_reasoning", True)
             if type(source["visible_reasoning"]) is not bool:
                 raise ValueError(f"{name}.visible_reasoning must be boolean")
         if source["kind"] == "envscaler":

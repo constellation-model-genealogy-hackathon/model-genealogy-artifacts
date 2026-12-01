@@ -89,7 +89,19 @@ def clear_claim(db, request_id):
         )
 
 
+def validate_reasoning_parameters(parameters):
+    reasoning = parameters.get("reasoning", {})
+    if not isinstance(reasoning, dict):
+        raise ValueError("Teacher reasoning settings must be an object")
+    if (
+        reasoning.get("exclude", False) is not False
+        or parameters.get("include_reasoning", True) is not True
+    ):
+        raise ValueError("Teacher collection requires returned reasoning to be enabled")
+
+
 def chat_request(route, row):
+    validate_reasoning_parameters(route["parameters"])
     return {
         "model": route["model"],
         "messages": [{"role": "user", "content": row["message"]}],
@@ -146,11 +158,57 @@ def api_response(session, route, row, timeout=180, *, response_limit=None):
     return parse_chat_response(route, row, raw)
 
 
+def provider_reasoning(message):
+    """Use one provider representation, with summaries as a fallback."""
+    blocks = {"reasoning.text": [], "reasoning.summary": []}
+    details = message.get("reasoning_details")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            kind = detail.get("type")
+            if kind == "reasoning.text":
+                value = detail.get("text")
+            elif kind == "reasoning.summary":
+                value = detail.get("summary")
+            else:
+                continue
+            if isinstance(value, str) and value.strip() not in ("", "[REDACTED]"):
+                blocks[kind].append(value)
+    if blocks["reasoning.text"]:
+        return "\n\n".join(blocks["reasoning.text"])
+    for field in ("reasoning", "reasoning_content"):
+        value = message.get(field)
+        if isinstance(value, str) and value.strip() not in ("", "[REDACTED]"):
+            return value
+    return "\n\n".join(blocks["reasoning.summary"]) or None
+
+
+def training_reasoning(row, payload):
+    """Render native reasoning and any distinct answer-body explanation."""
+    explanation = (
+        payload.get("visible_reasoning")
+        if row["response_format"] == "reasoning_and_final"
+        else None
+    )
+    native = payload.get("native_reasoning")
+    if native is None:
+        return explanation
+    if not isinstance(native, str):
+        return native
+    if not native.strip():
+        return explanation
+    if isinstance(explanation, str) and explanation.strip() not in ("", native.strip()):
+        return f"{native}\n\n{explanation}"
+    return native
+
+
 def parse_chat_response(route, row, raw, *, transport="live"):
     choice = raw["choices"][0]
     message = choice["message"]
     if not isinstance(message, dict):
         raise ValueError("Chat completion message must be an object")
+    native = provider_reasoning(message)
     payload = {
         "actual_model": raw.get("model"),
         "actual_provider": raw.get("provider"),
@@ -163,21 +221,27 @@ def parse_chat_response(route, row, raw, *, transport="live"):
             "usage": raw.get("usage"),
         },
         "raw_final_channel": message.get("content"),
-        "provider_visible_reasoning": message.get("reasoning"),
+        # Older receipts used a diagnostic field that was never part of the target.
+        "native_reasoning": native,
         "status": "complete" if choice.get("finish_reason") == "stop" else "incomplete",
     }
     try:
         body = json.loads(message["content"])
         if not isinstance(body, dict):
             raise ValueError("Expected JSON object")
-        keys = {"final"}
+        allowed = {"final"}
         if row["response_format"] == "reasoning_and_final":
-            keys.add("reasoning")
-        if set(body) != keys or any(not isinstance(body[k], str) for k in keys):
+            allowed.add("reasoning")
+        required = {"final"} if native else allowed
+        if not required <= body.keys() <= allowed or any(
+            not isinstance(value, str) for value in body.values()
+        ):
             raise ValueError("Unexpected response fields")
         payload.update(final=body["final"], visible_reasoning=body.get("reasoning"))
     except (KeyError, TypeError, ValueError):
-        payload.update(final=None, visible_reasoning=None, status="invalid_format")
+        payload.update(final=None, visible_reasoning=None)
+        if payload["status"] == "complete":
+            payload["status"] = "invalid_format"
     if transport == "batch":
         payload["generation"]["transport"] = transport
     validate_route(route, row, payload)
@@ -214,11 +278,13 @@ def verify(row, payload):
     if payload["status"] != "complete":
         return payload["status"]
     final = payload.get("final")
-    reasoning = payload.get("visible_reasoning")
+    reasoning = training_reasoning(row, payload)
     if not isinstance(final, str) or not final.strip():
         return "invalid_format"
+    if reasoning is not None and not isinstance(reasoning, str):
+        return "invalid_format"
     if row["response_format"] == "reasoning_and_final" and (
-        not isinstance(reasoning, str) or not reasoning.strip()
+        not reasoning or not reasoning.strip()
     ):
         return "invalid_format"
     if any("<|" in text for text in (final, reasoning or "")):

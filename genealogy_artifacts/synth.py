@@ -22,6 +22,7 @@ from .responses import (
     independent_response,
     response_store,
     save_response,
+    validate_reasoning_parameters,
 )
 from .tokenization import load_recipe_tokenizer
 
@@ -78,6 +79,11 @@ def collect_live(config, rows, db, limit, workers):
                 failure = ValueError(
                     f"Missing API credential environment {route['api_key_env']}"
                 )
+                break
+            try:
+                validate_reasoning_parameters(route["parameters"])
+            except ValueError as error:
+                failure = error
                 break
             if claim(db, row["request_id"]):
                 pending[pool.submit(send, route, row)] = row

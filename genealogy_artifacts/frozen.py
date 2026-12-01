@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .recipe import allocate, canonical, checksum, new_directory, read_json, write_json
-from .responses import lookup, verify
+from .responses import lookup, training_reasoning, verify
 from .tokenization import IGNORE, encode, encode_many
 
 SCHEMA = pa.schema(
@@ -48,12 +48,7 @@ def tokenize_response(tokenizer, row, response, context):
 
 
 def tokenization_input(row, response):
-    reasoning = (
-        response["visible_reasoning"]
-        if row["response_format"] == "reasoning_and_final"
-        else None
-    )
-    return row["question"], response["final"], reasoning
+    return row["question"], response["final"], training_reasoning(row, response)
 
 
 def check_context(ids, labels, context):
@@ -263,7 +258,7 @@ def freeze(
                     "teacher": row["teacher"],
                     "prompt": row["question"],
                     "final_answer": response["final"],
-                    "visible_reasoning": response.get("visible_reasoning"),
+                    "visible_reasoning": training_reasoning(row, response),
                     "actual_teacher": response.get("actual_model"),
                     "actual_provider": response.get("actual_provider"),
                     "generation_json": canonical(response["generation"]),
