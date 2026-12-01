@@ -8,6 +8,7 @@ import random
 import re
 import resource
 import shutil
+import subprocess
 import uuid
 from collections import Counter
 from contextlib import ExitStack
@@ -22,18 +23,38 @@ import numpy as np
 import requests
 import torch
 import torch.distributed as dist
-from transformers import AutoTokenizer
 
 from .lora import base_identity
-from .posttrain import aggregate, evaluate_cases, evaluation_changes, log_stage_quotas
+from .posttrain import (
+    aggregate,
+    evaluate_cases,
+    evaluation_changes,
+    log_stage_quotas,
+    sft_metrics,
+)
+from .posttrain_cache import (
+    load_model_tokenizer,
+    load_sources,
+    open_cache,
+    tokenizer_identity,
+    tokenizer_path,
+)
 from .posttrain_data import (
     Task,
-    load_source,
     source_identity,
     stage_batches,
     validate_source_counts,
 )
 from .posttrain_harmony import HarmonyRollout
+from .posttrain_hybrid import (
+    CPU_RATIO,
+    HybridCheckpoint,
+    planned_layout,
+    set_lr,
+    sync_directory,
+    sync_file,
+    verify_layout,
+)
 from .posttrain_recipe import source_schedule
 from .posttrain_rollouts import eos_ids, request_worker, rollout, sample
 from .posttrain_updates import (
@@ -43,20 +64,23 @@ from .posttrain_updates import (
     rollout_statistics,
     schedule_lr,
     set_policy_scoring_mode,
+    sft_nll,
     slices,
     token_logps,
 )
 from .posttrain_weights import (
     TensorWriter,
+    checkpoint_tensors,
+    construct_sharded_model,
     load_sharded,
-    parameter_aliases,
+    read_config,
     save_sidecars,
 )
 from .recipe import checksum, identity, new_directory, read_json, write_json
 from .tokenization import IGNORE
 
 
-def engine_config(stage, world):
+def engine_config(stage, world, placement="cpu"):
     return {
         "train_micro_batch_size_per_gpu": 1,
         "gradient_accumulation_steps": 1,
@@ -71,7 +95,11 @@ def engine_config(stage, world):
         },
         "zero_optimization": {
             "stage": 3,
-            "offload_optimizer": {"device": "cpu", "pin_memory": True},
+            "offload_optimizer": {
+                "device": "cpu",
+                "pin_memory": True,
+                "ratio": CPU_RATIO if placement == "hybrid" else 1.0,
+            },
             "reduce_bucket_size": 25_000_000,
             "sub_group_size": 250_000_000,
             "stage3_prefetch_bucket_size": 0,
@@ -113,6 +141,18 @@ class Mesh:
         dist.scatter_object_list(result, rows, src=0, group=self.control)
         return result[0]
 
+    def all(self, function, *args):
+        try:
+            result = function(*args)
+            error = None
+        except Exception as exception:
+            error = f"Rank {self.rank}: {type(exception).__name__}: {exception}"
+        errors = [None] * self.world
+        dist.all_gather_object(errors, error, group=self.control)
+        if any(errors):
+            raise RuntimeError("; ".join(item for item in errors if item))
+        return result
+
     def gather(self, row):
         results = [None] * self.world if self.rank == 0 else None
         dist.gather_object(row, results, dst=0, group=self.control)
@@ -124,7 +164,11 @@ class CollectiveRollouts:
         self.mesh = mesh
         self.model = model
         self.tokenizer = tokenizer
-        self.adapter = HarmonyRollout(template_date)
+        self.adapter = (
+            HarmonyRollout(template_date)
+            if model.config.model_type == "gpt_oss"
+            else None
+        )
 
     def wave(self, prompts, cap, temperature, dummy):
         result = sample(
@@ -136,7 +180,10 @@ class CollectiveRollouts:
             synced_gpus=True,
             stops=list(
                 dict.fromkeys(
-                    [*self.adapter.stops, *eos_ids(self.model, self.tokenizer)]
+                    [
+                        *(self.adapter.stops if self.adapter else []),
+                        *eos_ids(self.model, self.tokenizer),
+                    ]
                 )
             ),
         )
@@ -165,10 +212,44 @@ class CollectiveRollouts:
                 if dummy is not None:
                     raise RuntimeError(f"Rank zero rollout failed: {dummy}")
                 return value
-            self.wave(self.mesh.scatter(None), cap, value, dummy)
+            if cap == "supervised":
+                self.evaluate_supervised(None, value)
+            else:
+                self.wave(self.mesh.scatter(None), cap, value, dummy)
+
+    def request_supervised(self, model, tokenizer, tasks, spec):
+        self.mesh.broadcast(("supervised", spec, None))
+        return self.evaluate_supervised(tasks, spec)
 
     def rollout(self, *args, **kwargs):
         return rollout(*args, **kwargs, sampler=self.sample, adapter=self.adapter)
+
+    @torch.no_grad()
+    def evaluate_supervised(self, tasks, spec):
+        def plan():
+            return sft_plan(
+                [("evaluation", task) for task in tasks],
+                {**spec, "micro_batch_size": spec["batch_size"]},
+                self.mesh.world,
+            )
+
+        local, info = distribute_plan(self.mesh, plan, lambda: 0)
+        tokens, _, _, _, iterations, dummy = info
+        loss = torch.zeros((), dtype=torch.float64, device=self.model.device)
+        for i in range(iterations):
+            if i < len(local):
+                nll = sft_nll(
+                    self.model,
+                    self.tokenizer,
+                    [row for _, row in local[i]],
+                    backend="selected",
+                )
+                loss += nll.double().sum()
+            else:
+                dummy_logps(self.model, self.tokenizer, dummy, self.model)
+        dist.all_reduce(loss)
+        if self.mesh.rank == 0:
+            return sft_metrics(tasks, loss.item(), tokens)
 
     def evaluate(self, recipe, sources, phase):
         python_rng = random.getstate()
@@ -184,6 +265,7 @@ class CollectiveRollouts:
                         sources,
                         phase,
                         rollout_fn=self.rollout,
+                        sft_fn=self.request_supervised,
                     )
                 )
         finally:
@@ -196,15 +278,24 @@ def sft_plan(batch, spec, world):
     targets = 0
     for source, row in batch:
         if len(row.tokens) > spec["context"]:
-            raise ValueError(f"SFT example {row.key} exceeds the configured context")
+            raise ValueError(
+                f"SFT example {source}/{row.key} exceeds configured context"
+            )
         count = sum(label != IGNORE for label in row.labels[1:])
         metrics = counts.setdefault(source, Counter())
         metrics.update(examples=1, input_tokens=len(row.tokens), target_tokens=count)
         targets += count
-    local = [
-        list(slices(batch[i::world], spec["micro_batch_size"])) for i in range(world)
-    ]
-    return (targets, counts, {}, sum(len(row.tokens) for _, row in batch)), local
+    width = spec["micro_batch_size"]
+    ordered = sorted(batch, key=lambda pair: len(pair[1].tokens), reverse=True)
+    local = [list(slices(ordered[i::world], width)) for i in range(world)]
+    if not targets:
+        raise ValueError("Supervised batch has no next-token labels")
+    return (
+        targets,
+        counts,
+        {},
+        sum(item["input_tokens"] for item in counts.values()),
+    ), local
 
 
 def rl_plan(batch, trajectories, spec, world):
@@ -251,6 +342,21 @@ def distribute_plan(mesh, planner, dummy):
     return shard, (tokens, counts, reasons, update_tokens, iterations, dummy_token)
 
 
+def dummy_logps(model, tokenizer, token, forward):
+    return token_logps(
+        model,
+        [[token, token]],
+        [[False, True]],
+        tokenizer.pad_token_id,
+        backend="selected",
+        forward=forward,
+    )
+
+
+def tool_seconds(sampler):
+    return sampler.adapter.tool_seconds if sampler.adapter else 0.0
+
+
 def update(engine, mesh, tokenizer, stage, minibatches, info):
     tokens, counts, reasons, update_tokens, iterations, dummy_token = info
     rl = stage["kind"] == "rl"
@@ -270,15 +376,7 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
                 engine.set_gradient_accumulation_boundary(index == iterations - 1)
                 if index >= len(minibatches):
                     objective = (
-                        token_logps(
-                            model,
-                            [[dummy_token, dummy_token]],
-                            [[False, True]],
-                            tokenizer.pad_token_id,
-                            backend="selected",
-                            forward=engine,
-                        ).sum()
-                        * 0
+                        dummy_logps(model, tokenizer, dummy_token, engine).sum() * 0
                     )
                 elif rl:
                     objective, old[index] = rl_objective(
@@ -291,11 +389,10 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
                     )
                 else:
                     rows = [row for _, row in minibatches[index]]
-                    objective = -token_logps(
+                    objective = sft_nll(
                         model,
-                        [row.tokens for row in rows],
-                        [[label != IGNORE for label in row.labels] for row in rows],
-                        tokenizer.pad_token_id,
+                        tokenizer,
+                        rows,
                         backend="selected",
                         forward=engine,
                     ).sum()
@@ -313,6 +410,10 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
             dist.all_reduce(loss)
             losses.append(loss.item())
             norms.append(norm)
+    if not rl and (not losses or not np.isfinite(losses[0])):
+        raise FloatingPointError(
+            "ZeRO-3 SFT has zero supervised tokens or nonfinite NLL"
+        )
     return {
         "loss": losses if rl else losses[0],
         "grad_norm": norms if rl else norms[0],
@@ -348,27 +449,93 @@ def restore_rng(value):
 def publish(path, state):
     temporary = path / ".resume-zero3.tmp"
     write_json(temporary, state)
+    sync_file(temporary)
     temporary.replace(path / "resume-zero3.json")
+    sync_directory(path)
 
 
-def save_checkpoint(path, mesh, engine, state, entry=None):
+def checkpoint_paths(engine, folder, tag, rank):
+    return [
+        Path(engine._get_zero_ckpt_name(str(folder), tag)),
+        Path(engine._get_ckpt_name(str(folder), tag)),
+        folder / tag / f"rng-{rank}.pt",
+    ]
+
+
+def checkpoint_receipt(path, digest=None):
+    return {"bytes": sync_file(path), "sha256": digest or checksum(path)}
+
+
+def verify_checkpoint_file(path, receipt, *, verify_digest):
+    if path.stat().st_size != receipt["bytes"] or (
+        verify_digest and checksum(path) != receipt["sha256"]
+    ):
+        raise ValueError(f"Checkpoint file changed: {path.name}")
+
+
+def save_checkpoint(
+    path,
+    mesh,
+    engine,
+    state,
+    entry=None,
+    *,
+    hybrid=None,
+    lr=None,
+    publish_state=publish,
+):
     start = perf_counter()
     previous = state.get("tag")
     tag = mesh.root(lambda: "step-" + uuid.uuid4().hex)
     folder = path / "zero-shards"
     saved = engine.save_checkpoint(str(folder), tag=tag, save_latest=False)
-    if not saved:
-        raise OSError(f"DeepSpeed did not save {tag}")
-    torch.save(rng_state(), folder / tag / f"rng-{mesh.rank}.pt")
+
+    def write_rank():
+        if not saved:
+            raise OSError(f"DeepSpeed did not save {tag}")
+        files = checkpoint_paths(engine, folder, tag, mesh.rank)
+        torch.save(rng_state(), files[-1])
+        receipts = {file.name: checkpoint_receipt(file) for file in files}
+        if hybrid:
+            digest = hybrid.save(folder / tag, state["step"], lr)
+            payload = folder / tag / f"hybrid-{mesh.rank}.bin"
+            metadata = payload.with_suffix(".json")
+            receipts[metadata.name] = checkpoint_receipt(metadata)
+            receipts[payload.name] = checkpoint_receipt(payload, digest)
+        return receipts
+
+    files = mesh.all(write_rank)
+    checkpoint_files = mesh.gather(files)
     peaks = mesh.gather(memory_metrics())
     state["tag"] = tag
     if entry is not None:
         entry["checkpoint_seconds"] = perf_counter() - start
         if mesh.rank == 0:
             entry["checkpoint_memory_by_rank"] = peaks
-    mesh.root(publish, path, state)
+
+    def commit():
+        state["checkpoint_files"] = {
+            name: receipt for rank in checkpoint_files for name, receipt in rank.items()
+        }
+        sync_directory(folder / tag)
+        sync_directory(folder)
+        publish_state(path, state)
+
+    mesh.root(commit)
     if previous:
         mesh.root(shutil.rmtree, folder / previous)
+    if mesh.rank == 0:
+        print(
+            json.dumps(
+                {
+                    "event": "checkpoint_committed",
+                    "tag": tag,
+                    "step": state["step"],
+                    "save_seconds": perf_counter() - start,
+                }
+            ),
+            flush=True,
+        )
 
 
 def export_fingerprint(path):
@@ -393,14 +560,17 @@ def export(path, mesh, engine, tokenizer, stage_report, provenance):
     import deepspeed
 
     model = engine.module
-    entries = list(parameter_aliases(model))
+    entries = list(checkpoint_tensors(model))
 
     with ExitStack() as stack:
         staging = mesh.root(stack.enter_context, new_directory(path))
         writer = TensorWriter(staging, len(entries))
-        for parameter, aliases in entries:
-            with deepspeed.zero.GatheredParameters(parameter):
-                value = parameter.detach().cpu() if mesh.rank == 0 else None
+        for tensor, aliases in entries:
+            if isinstance(tensor, torch.nn.Parameter):
+                with deepspeed.zero.GatheredParameters(tensor):
+                    value = tensor.detach().cpu() if mesh.rank == 0 else None
+            else:
+                value = tensor.detach().cpu() if mesh.rank == 0 else None
             # A failed write must reach every rank before the next parameter gather.
             mesh.root(writer.add, aliases[0], value)
             del value
@@ -414,6 +584,10 @@ def export(path, mesh, engine, tokenizer, stage_report, provenance):
                 staging / "export-provenance.json",
                 {**provenance, "fingerprint": fingerprint},
             )
+            for directory, _, files in os.walk(staging, topdown=False):
+                for filename in files:
+                    sync_file(Path(directory) / filename)
+                sync_directory(directory)
             stack.close()
             return fingerprint
 
@@ -452,17 +626,6 @@ def run_contract(recipe, world, recorded_workers=None):
     }
 
 
-def load_tokenizer(path):
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    if tokenizer.pad_token_id is None or not tokenizer.chat_template:
-        raise ValueError(
-            "GPT-OSS tokenizer must have a pad/EOS token and chat template"
-        )
-    return tokenizer
-
-
 def memory_metrics():
     result = {
         "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated(),
@@ -470,20 +633,54 @@ def memory_metrics():
         "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         * 1024,
     }
-    cgroup = next(
-        (
-            line[3:]
-            for line in Path("/proc/self/cgroup").read_text().splitlines()
-            if line.startswith("0::")
-        ),
-        "/",
-    )
-    folder = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
-    for key in ("memory.peak", "memory.max"):
-        file = folder / key
+    for folder in memory_cgroups():
+        file = folder / "memory.peak"
         if file.is_file():
-            result[key] = file.read_text().strip()
+            result["cgroup_peak_bytes"] = int(file.read_text())
+            break
     return result
+
+
+def memory_cgroups(
+    membership_path=Path("/proc/self/cgroup"),
+    mountinfo_path=Path("/proc/self/mountinfo"),
+):
+    # Resolve the mount root as well as the process path (containers may have
+    # a delegated cgroup subtree mounted as their filesystem root).
+    memberships = [
+        line.split(":", 2) for line in membership_path.read_text().splitlines()
+    ]
+    for line in mountinfo_path.read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        filesystem, _, options = right.split()[:3]
+        if filesystem != "cgroup2" and (
+            filesystem != "cgroup" or "memory" not in options.split(",")
+        ):
+            continue
+        member = next(
+            (
+                path
+                for _, controllers, path in memberships
+                if (filesystem == "cgroup2" and controllers == "")
+                or (filesystem == "cgroup" and "memory" in controllers.split(","))
+            ),
+            None,
+        )
+        if member is None:
+            continue
+        root, mount = (
+            Path(re.sub(r"\\([0-7]{3})", lambda value: chr(int(value[1], 8)), item))
+            for item in left.split()[3:5]
+        )
+        membership = Path(member)
+        relative = membership.relative_to(
+            root if membership.is_relative_to(root) else "/"
+        )
+        leaf = mount / relative
+        yield leaf
+        for parent in leaf.parents:
+            if parent.is_relative_to(mount):
+                yield parent
 
 
 def host_resources(path):
@@ -492,12 +689,185 @@ def host_resources(path):
         key, value = line.split(":", 1)
         if key in ("MemTotal", "MemAvailable"):
             values[key] = int(value.split()[0]) * 1024
+    limits = []
+    for folder in memory_cgroups():
+        for limit_name, current_name, inactive_name in (
+            ("memory.max", "memory.current", "inactive_file"),
+            ("memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file"),
+        ):
+            limit_file = folder / limit_name
+            if (
+                not limit_file.is_file()
+                or (value := limit_file.read_text().strip()) == "max"
+            ):
+                continue
+            limit, used = int(value), int((folder / current_name).read_text())
+            stat = folder / "memory.stat"
+            inactive = 0
+            if stat.is_file():
+                inactive = int(
+                    dict(line.split() for line in stat.read_text().splitlines()).get(
+                        inactive_name, 0
+                    )
+                )
+            # Checkpoint/cache I/O can leave reclaimable pages charged to this cgroup.
+            limits.append((limit, min(limit, max(0, limit - used + inactive))))
+    available = min([values["MemAvailable"], *(headroom for _, headroom in limits)])
     return {
         "scratch_available_bytes": shutil.disk_usage(path).free,
-        "memory_total_bytes": values.get("MemTotal"),
-        "memory_available_bytes": values.get("MemAvailable"),
-        "cgroup_memory_limit": memory_metrics().get("memory.max"),
+        "memory_total_bytes": values["MemTotal"],
+        "memory_available_bytes": values["MemAvailable"],
+        "cgroup_memory_limit": min((limit for limit, _ in limits), default=None),
+        "usable_host_headroom_bytes": available,
     }
+
+
+def device_resources():
+    device = torch.cuda.current_device()
+    properties = torch.cuda.get_device_properties(device)
+    free, total = torch.cuda.mem_get_info(device)
+    return {
+        "uuid": str(properties.uuid),
+        "name": properties.name,
+        "free_bytes": free,
+        "total_bytes": total,
+    }
+
+
+def gpu_topology(devices):
+    listing = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+        text=True,
+        timeout=20,
+    )
+    names = {
+        uuid.removeprefix("GPU-"): "GPU" + index
+        for index, uuid in (line.strip().split(", ") for line in listing.splitlines())
+    }
+    topo = subprocess.check_output(["nvidia-smi", "topo", "-m"], text=True, timeout=20)
+    topo = re.sub(r"\x1b\[[0-9;]*m", "", topo)
+    indices = [names[device["uuid"]] for device in devices]
+    header, *lines = [line.split() for line in topo.splitlines() if line.split()]
+    rows = {row[0]: row[1:] for row in lines if row[0] in indices}
+    return {
+        source: {target: rows[source][header.index(target)] for target in indices}
+        for source in indices
+    }
+
+
+def gpu_transient_bytes(model, world, bucket_elements):
+    largest = max(param.numel() for param in model.parameters())
+    module_gather = max(
+        sum(
+            ((param.numel() + world - 1) // world) * world
+            for param in module.parameters(recurse=False)
+        )
+        for module in model.modules()
+    )
+    # A large gradient retains its BF16 tensor alongside the FP32 cast.
+    # An unaligned reduce-scatter may require a further FP32 padded copy.
+    large_gradient = max(
+        6 * size + (4 * ((size + world - 1) // world) * world if size % world else 0)
+        for size in (param.numel() for param in model.parameters())
+    )
+    # Coalesced all-gather holds the BF16 flat buffer and reconstructed tensors.
+    # Small gradients have a persistent FP32 bucket and can be coalesced again.
+    gpu_transient = 4 * (module_gather + bucket_elements) + max(
+        large_gradient, 8 * bucket_elements
+    )
+    return largest, gpu_transient
+
+
+def preflight(source, config, path, mesh, *, needs_restore, committed_bytes):
+    zero = config["zero_optimization"]
+    ratio = zero["offload_optimizer"]["ratio"]
+
+    def inspect_layout():
+        with torch.device("meta"):
+            model = construct_sharded_model(read_config(source))
+        layout = planned_layout(model, mesh.world, zero["sub_group_size"], ratio)
+        largest, transient = gpu_transient_bytes(
+            model, mesh.world, zero["reduce_bucket_size"]
+        )
+        return layout, largest, transient
+
+    layout, largest, gpu_transient = mesh.root(inspect_layout)
+    devices = mesh.gather(mesh.all(device_resources))
+
+    def check():
+        host = host_resources(path)
+        cpu = sum(group["elements"] for group in layout if group["placement"] == "cpu")
+        gpu = sum(group["elements"] for group in layout if group["placement"] == "gpu")
+        if ratio < 1 and (not cpu or not gpu):
+            raise ValueError("Hybrid requires both CPU and GPU optimizer subgroups")
+        total = cpu + gpu
+        host_bytes = mesh.world * (4 * total + 16 * cpu)
+        gpu_bytes = 2 * total + 16 * gpu
+        checkpoint_bytes = mesh.world * 12 * total
+        # New checkpoint coexists with the committed one. Include the portable export
+        # and room for serial native restore and CPU-side tensor/gather buffers.
+        scratch = (
+            max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes)
+            + mesh.world * 2 * total
+        )
+        host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
+        gpu_floor = gpu_bytes + gpu_transient
+        large = total * mesh.world >= 100_000_000_000
+        topology = gpu_topology(devices)
+        if len(topology) != mesh.world:
+            raise ValueError("ZeRO-3 ranks must use distinct GPUs")
+        if large and not committed_bytes:
+            scratch = max(scratch, 4_000_000_000_000)
+        report = {
+            **host,
+            "devices": devices,
+            "gpu_topology": topology,
+            "subgroups": len(layout),
+            "layout_sha256": identity(layout),
+            "gpu_optimizer_fraction": gpu / total,
+            "host_state_bytes": host_bytes,
+            "gpu_state_bytes_per_rank": gpu_bytes,
+            "gpu_collective_bytes_per_rank": gpu_transient,
+            "host_bytes_required": host_peak,
+            "gpu_bytes_required_per_rank": gpu_floor,
+            "scratch_bytes_required": scratch,
+        }
+        print(
+            json.dumps(
+                {"event": "zero3_preflight", "checkpoint": str(source), **report}
+            ),
+            flush=True,
+        )
+        if (
+            large
+            and ratio < 1
+            and (
+                mesh.world != 8
+                or not all("B200" in item["name"] for item in devices)
+                or any(
+                    not link.startswith("NV")
+                    for a, row in topology.items()
+                    for b, link in row.items()
+                    if a != b
+                )
+            )
+        ):
+            raise ValueError(
+                "120B hybrid requires eight B200s with all-pairs NVLink connectivity"
+            )
+        if host["usable_host_headroom_bytes"] < host_peak:
+            raise ValueError("Insufficient host or cgroup memory headroom for ZeRO-3")
+        if min(item["free_bytes"] for item in devices) < gpu_floor:
+            raise ValueError(
+                "Insufficient free VRAM for estimated ZeRO-3 state and gathers"
+            )
+        if host["scratch_available_bytes"] < scratch:
+            raise ValueError(
+                "Insufficient free scratch for ZeRO-3 checkpoints and stage export"
+            )
+        return report
+
+    return layout, mesh.root(check)
 
 
 def clear_uncommitted(path, state, recipe):
@@ -514,9 +884,10 @@ def clear_uncommitted(path, state, recipe):
                 shutil.rmtree(folder)
 
 
-def run_locked(recipe, path, mesh, resume):
+def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     import deepspeed
 
+    started = perf_counter()
     deepspeed.init_distributed(dist_backend="nccl")
     pointer = path / "resume-zero3.json"
     owner = path / ".zero3-run.json"
@@ -537,13 +908,36 @@ def run_locked(recipe, path, mesh, resume):
         return None
 
     state = mesh.root(read_state)
+    prior_elapsed = state.get("elapsed_seconds", 0.0) if state else 0.0
+
+    def publish_progress(path, state):
+        state["elapsed_seconds"] = prior_elapsed + perf_counter() - started
+        publish(path, state)
+
     recorded_workers = None
     if state and mesh.root(
         lambda: state["stage"] == len(recipe.stages)
         or (state.get("pending_export") and state["stage"] == len(recipe.stages) - 1)
     ):
         recorded_workers = state["contract"]["environment_workers"]
+    tokenizer_directory = tokenizer_path(recipe)
+    tokenizer = mesh.all(load_model_tokenizer, recipe.model)
+    cached = None
+
+    def resolve_cache():
+        nonlocal cached
+        if sft_cache is None:
+            return None
+        manifest, cached = open_cache(recipe, sft_cache, tokenizer)
+        return manifest
+
+    cache = mesh.root(resolve_cache)
     contract = mesh.root(run_contract, recipe, mesh.world, recorded_workers)
+    contract.update(
+        tokenizer=mesh.root(tokenizer_identity, tokenizer_directory, tokenizer),
+        sft_cache=None if cache is None else identity(cache),
+        optimizer_placement=optimizer_placement,
+    )
     if state is not None:
         if state["contract"] != contract:
             raise ValueError("ZeRO-3 resume contract differs")
@@ -553,7 +947,11 @@ def run_locked(recipe, path, mesh, resume):
             "stage": 0,
             "step": 0,
             "contract": contract,
-            "template_date": mesh.root(lambda: datetime.now(UTC).date().isoformat()),
+            "template_date": (
+                cache["contract"]["template_date"]
+                if cache is not None
+                else mesh.root(lambda: datetime.now(UTC).date().isoformat())
+            ),
             "exports": {},
             "report": {
                 "recipe_sha256": recipe.digest,
@@ -561,6 +959,14 @@ def run_locked(recipe, path, mesh, resume):
                 "host_at_start": mesh.root(host_resources, path),
             },
         }
+
+    def check_committed_files():
+        if state.get("tag"):
+            folder = path / "zero-shards" / state["tag"]
+            for name, receipt in state["checkpoint_files"].items():
+                verify_checkpoint_file(folder / name, receipt, verify_digest=False)
+
+    mesh.root(check_committed_files)
     mesh.root(clear_uncommitted, path, state, recipe)
     report = state["report"]
     random.seed(recipe.seed + mesh.rank)
@@ -568,21 +974,24 @@ def run_locked(recipe, path, mesh, resume):
     torch.manual_seed(recipe.seed + mesh.rank)
     base = recipe.model["checkpoint"]
     template_date = state["template_date"]
-    tokenizer = None
-    sources = {}
+    sources = None
 
-    def load_sources():
-        sources.update(
-            {
-                name: load_source(spec, tokenizer, base, template_date=template_date)
-                for name, spec in recipe.datasets.items()
-            }
-        )
+    def read_sources():
+        nonlocal sources
+        sources = load_sources(recipe, tokenizer, template_date, cached)
 
     def finish_stage(index, name, fingerprint):
         state["exports"][name] = fingerprint
         state.update(stage=index + 1, step=0, initial_save=False, pending_export=False)
-        mesh.root(publish, path, state)
+
+        def commit():
+            sync_directory(path)
+            elapsed = prior_elapsed + perf_counter() - started
+            timing = report.setdefault("stage_active_seconds", {})
+            timing[name] = elapsed - sum(timing.values())
+            publish_progress(path, state)
+
+        mesh.root(commit)
 
     resume_stage = state["stage"]
     if resume_stage == len(recipe.stages):
@@ -611,10 +1020,9 @@ def run_locked(recipe, path, mesh, resume):
             if fingerprint is not None:
                 finish_stage(i, name, fingerprint)
                 continue
-        if tokenizer is None:
-            tokenizer = load_tokenizer(base)
-            if not pending_export or i < len(recipe.stages) - 1:
-                mesh.root(load_sources)
+        if not pending_export or i < len(recipe.stages) - 1:
+            if mesh.root(lambda: sources is None):
+                mesh.root(read_sources)
         source = str(path / recipe.stages[i - 1]["name"]) if i else base
         if resume and i == resume_stage and i:
             previous_stage = recipe.stages[i - 1]["name"]
@@ -625,7 +1033,21 @@ def run_locked(recipe, path, mesh, resume):
                 raise ValueError(
                     f"Stage export content differs from the resume pointer: {source}"
                 )
-        config = engine_config(stage, mesh.world)
+        config = engine_config(stage, mesh.world, optimizer_placement)
+        layout, resources = preflight(
+            source,
+            config,
+            path,
+            mesh,
+            needs_restore=bool(start or state.get("initial_save")),
+            committed_bytes=mesh.root(
+                lambda: sum(
+                    receipt["bytes"]
+                    for receipt in state.get("checkpoint_files", {}).values()
+                )
+            ),
+        )
+        stage_report.setdefault("preflight", resources)
         model = load_sharded(
             source,
             config,
@@ -635,17 +1057,73 @@ def run_locked(recipe, path, mesh, resume):
         engine, _, _, _ = deepspeed.initialize(model=model, config=config)
         del model
         try:
+            mesh.all(verify_layout, engine, layout)
+            hybrid = (
+                HybridCheckpoint(engine, layout, mesh.rank)
+                if optimizer_placement == "hybrid"
+                else None
+            )
             sampler = CollectiveRollouts(mesh, engine.module, tokenizer, template_date)
             if state.get("tag"):
                 tag = state["tag"]
                 folder = path / "zero-shards"
-                if start or state.get("initial_save", False):
+                needs_restore = start or state.get("initial_save", False)
+                restore_start = perf_counter()
+                rank_dir = folder / tag
+                rng_path = rank_dir / f"rng-{mesh.rank}.pt"
+
+                def validate_rank_files(receipts):
+                    files = (
+                        checkpoint_paths(engine, folder, tag, mesh.rank)
+                        if needs_restore
+                        else [rng_path]
+                    )
+                    if hybrid and needs_restore:
+                        files.extend(
+                            rank_dir / f"hybrid-{mesh.rank}.{ext}"
+                            for ext in ("json", "bin")
+                        )
+                    for file in files:
+                        verify_checkpoint_file(
+                            file, receipts[file.name], verify_digest=True
+                        )
+
+                receipts = mesh.root(lambda: state["checkpoint_files"])
+                mesh.all(validate_rank_files, receipts)
+                if needs_restore:
+                    restored_lr = (
+                        schedule_lr(stage, start - 1) if start else stage["lr"]
+                    )
+                    if hybrid:
+                        validated = mesh.all(
+                            hybrid.validate,
+                            rank_dir,
+                            start,
+                            restored_lr,
+                            receipts[f"hybrid-{mesh.rank}.bin"],
+                        )
                     loaded, _ = engine.load_checkpoint(str(folder), tag=tag)
                     if loaded is None:
                         raise OSError(f"Could not load ZeRO checkpoint {tag}")
+                    if hybrid:
+                        mesh.all(hybrid.restore, validated, start)
+                    set_lr(engine, restored_lr)
+                    print(
+                        json.dumps(
+                            {
+                                "event": "checkpoint_restored",
+                                "rank": mesh.rank,
+                                "stage": name,
+                                "step": start,
+                                "restore_seconds": perf_counter() - restore_start,
+                                "memory": memory_metrics(),
+                            }
+                        ),
+                        flush=True,
+                    )
                 restore_rng(
                     torch.load(
-                        folder / tag / f"rng-{mesh.rank}.pt",
+                        rng_path,
                         weights_only=True,
                     )
                 )
@@ -654,7 +1132,15 @@ def run_locked(recipe, path, mesh, resume):
                     recipe, sources, "initial"
                 )
                 state["initial_save"] = True
-                save_checkpoint(path, mesh, engine, state)
+                save_checkpoint(
+                    path,
+                    mesh,
+                    engine,
+                    state,
+                    hybrid=hybrid,
+                    lr=stage["lr"],
+                    publish_state=publish_progress,
+                )
 
             batches = None
             if not pending_export:
@@ -679,15 +1165,15 @@ def run_locked(recipe, path, mesh, resume):
                 )
             for step in range(start, stage["steps"]):
                 torch.cuda.reset_peak_memory_stats()
+                step_start = perf_counter()
                 batch = next(batches) if mesh.rank == 0 else None
                 lr = schedule_lr(stage, step)
-                for group in engine.optimizer.param_groups:
-                    group["lr"] = lr
+                set_lr(engine, lr)
                 metrics = {}
                 if stage["kind"] == "rl":
                     width = stage["samples_per_prompt"]
                     began = perf_counter()
-                    before_tools = sampler.adapter.tool_seconds
+                    before_tools = tool_seconds(sampler)
 
                     def roll():
                         trajectories = sampler.rollout(
@@ -713,18 +1199,25 @@ def run_locked(recipe, path, mesh, resume):
                     elapsed = perf_counter() - began
                     metrics.update(
                         generation_seconds=elapsed,
-                        tool_seconds=sampler.adapter.tool_seconds - before_tools,
+                        tool_seconds=tool_seconds(sampler) - before_tools,
                     )
                 else:
                     planner = partial(sft_plan, batch, stage, mesh.world)
-                minibatches, plan = distribute_plan(
-                    mesh, planner, lambda: tokenizer.pad_token_id
-                )
+                minibatches, plan = distribute_plan(mesh, planner, lambda: 0)
                 if stage["kind"] == "rl":
                     metrics["generated_tokens_per_second"] = plan[0] / elapsed
                 metrics.update(
                     update(engine, mesh, tokenizer, stage, minibatches, plan)
                 )
+                if stage["kind"] == "sft":
+                    seconds = metrics["backward_seconds"] + metrics["optimizer_seconds"]
+                    metrics.update(
+                        input_tokens_per_second=plan[3] / seconds,
+                        supervised_tokens_per_second=plan[0] / seconds,
+                    )
+                    metrics["sample_ids"] = mesh.root(
+                        lambda: [[source, row.key] for source, row in batch]
+                    )
                 memory = mesh.gather(memory_metrics())
                 record = {"stage": name, "step": step + 1, "lr": lr, **metrics}
                 if mesh.rank == 0:
@@ -740,17 +1233,45 @@ def run_locked(recipe, path, mesh, resume):
                         recipe, sources, f"{name}/{step + 1}"
                     )
                 interval = stage["checkpoint_every"]
+                record["step_seconds_before_checkpoint"] = perf_counter() - step_start
                 if (
                     due
                     or step + 1 == stage["steps"]
                     or interval
                     and (step + 1) % interval == 0
                 ):
-                    save_checkpoint(path, mesh, engine, state, record)
+                    save_checkpoint(
+                        path,
+                        mesh,
+                        engine,
+                        state,
+                        record,
+                        hybrid=hybrid,
+                        lr=lr,
+                        publish_state=publish_progress,
+                    )
                 mesh.root(lambda: print(json.dumps(record), flush=True))
 
             if not pending_export:
                 stage_report["totals"] = aggregate(stage_report["steps"])
+                if stage["kind"] == "sft":
+                    seconds = sum(
+                        record["step_seconds_before_checkpoint"]
+                        + record.get("checkpoint_seconds", 0)
+                        for record in stage_report["steps"]
+                    )
+                    totals = stage_report["totals"].values()
+                    stage_report["throughput"] = {
+                        "step_and_checkpoint_seconds": seconds,
+                        "input_tokens_per_second": sum(
+                            row["input_tokens"] for row in totals
+                        )
+                        / seconds,
+                        "supervised_tokens_per_second": sum(
+                            row["target_tokens"] for row in totals
+                        )
+                        / seconds,
+                    }
                 stage_report["evaluation"] = sampler.evaluate(recipe, sources, name)
                 previous = (
                     report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
@@ -761,7 +1282,7 @@ def run_locked(recipe, path, mesh, resume):
                     previous, stage_report["evaluation"]
                 )
                 state["pending_export"] = True
-                mesh.root(publish, path, state)
+                mesh.root(publish_progress, path, state)
 
             fingerprint = export(
                 path / name,
@@ -774,14 +1295,37 @@ def run_locked(recipe, path, mesh, resume):
             finish_stage(i, name, fingerprint)
         finally:
             engine.destroy()
-            sampler = engine = None
+            sampler = engine = hybrid = None
+            validated = None
             gc.collect()
             torch.cuda.empty_cache()
-    mesh.root(write_json, path / "report.json", report)
+
+    def finish_report():
+        seconds = state["elapsed_seconds"]
+        totals = [
+            counts
+            for stage in report["stages"].values()
+            if stage["kind"] == "sft"
+            for counts in stage["totals"].values()
+        ]
+        report["run_timing"] = {
+            "active_seconds": seconds,
+            "sft_input_tokens_per_second": sum(row["input_tokens"] for row in totals)
+            / seconds,
+            "sft_supervised_tokens_per_second": sum(
+                row["target_tokens"] for row in totals
+            )
+            / seconds,
+        }
+        write_json(path / "report.json", report)
+
+    mesh.root(finish_report)
     return report
 
 
-def run_zero3(recipe, output, *, resume, device):
+def run_zero3(
+    recipe, output, *, resume, device, optimizer_placement="cpu", sft_cache=None
+):
     if device != "cuda" or "LOCAL_RANK" not in os.environ:
         raise ValueError("ZeRO-3 requires torchrun with one process per CUDA GPU")
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -804,6 +1348,8 @@ def run_zero3(recipe, output, *, resume, device):
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             mesh.root(lock)
-            return run_locked(recipe, path, mesh, resume)
+            return run_locked(
+                recipe, path, mesh, resume, optimizer_placement, sft_cache
+            )
     finally:
         dist.destroy_process_group()

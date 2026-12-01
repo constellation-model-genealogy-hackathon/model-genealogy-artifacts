@@ -34,7 +34,7 @@ def schedule_lr(spec, step):
     return spec["lr"] * curve[spec["schedule"]]
 
 
-SELECTED_HEAD_TYPES = {"apertus1p5_text", "llama", "qwen2", "qwen3"}
+SELECTED_HEAD_TYPES = {"llama", "qwen2", "qwen3"}
 
 
 def token_logps(
@@ -54,7 +54,9 @@ def token_logps(
     with torch.autocast(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
-        if backend == "selected" and model.config.model_type == "gpt_oss":
+        if backend == "selected" and (
+            model.config.model_type in {"gpt_oss", "apertus1p5_text"}
+        ):
             positions = mask.any(dim=0).nonzero().flatten()
             logits = forward(
                 input_ids=inputs,
@@ -85,6 +87,17 @@ def token_logps(
     )
 
 
+def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None):
+    return -token_logps(
+        model,
+        [row.tokens for row in rows],
+        [[label != IGNORE for label in row.labels] for row in rows],
+        tokenizer.pad_token_id,
+        backend=backend,
+        forward=forward,
+    )
+
+
 def update_sft(model, tokenizer, spec, batch, optimizer, params):
     model.train()
     count = sum(sum(label != IGNORE for label in row.labels) for _, row in batch)
@@ -104,13 +117,7 @@ def update_sft(model, tokenizer, spec, batch, optimizer, params):
     loss = torch.zeros((), device=model.device)
     for minibatch in slices(batch, spec["micro_batch_size"]):
         rows = [row for _, row in minibatch]
-        logps = token_logps(
-            model,
-            [row.tokens for row in rows],
-            [[label != IGNORE for label in row.labels] for row in rows],
-            tokenizer.pad_token_id,
-        )
-        objective = -logps.sum() / count
+        objective = sft_nll(model, tokenizer, rows).sum() / count
         objective.backward()
         loss += objective.detach()
     norm = torch.nn.utils.clip_grad_norm_(

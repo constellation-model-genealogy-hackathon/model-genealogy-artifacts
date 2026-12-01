@@ -47,6 +47,7 @@ def number(value, scope, minimum=0, *, exclusive=False):
 
 SOURCES = {
     "frozen": (("path", "approved_recipe_sha256"), ()),
+    "frozen_text": (("path", "approved_recipe_sha256"), ("visible_reasoning",)),
     "sft_jsonl": (("path",), ()),
     "nemotron_if": (("path",), ()),
     "ifbench": (("path",), ()),
@@ -60,7 +61,7 @@ LORA_DEFAULTS = {
     "targets": ["q_proj", "v_proj"],
     "init": "random",
 }
-SFT_KINDS = {"frozen", "sft_jsonl"}
+SFT_KINDS = {"frozen", "frozen_text", "sft_jsonl"}
 REASONING_GYM_TASKS = ("chain_sum", "countdown")
 COMMON = {
     "schedule": "constant",
@@ -227,13 +228,17 @@ def read_posttrain_recipe(path):
     fields(
         model,
         ("checkpoint",),
-        ("lora", "activation_checkpointing"),
+        ("lora", "activation_checkpointing", "tokenizer"),
         scope="model",
     )
     model = {"lora": None, "activation_checkpointing": False, **model}
     if not isinstance(model["checkpoint"], str) or not model["checkpoint"]:
         raise ValueError("model.checkpoint must be a nonempty path")
     model["checkpoint"] = str((path.parent / model["checkpoint"]).resolve())
+    if "tokenizer" in model:
+        if not isinstance(model["tokenizer"], str) or not model["tokenizer"]:
+            raise ValueError("model.tokenizer must be a nonempty path")
+        model["tokenizer"] = str((path.parent / model["tokenizer"]).resolve())
     if type(model["activation_checkpointing"]) is not bool:
         raise ValueError("activation_checkpointing must be boolean")
     if (lora := model["lora"]) is not None:
@@ -274,6 +279,10 @@ def read_posttrain_recipe(path):
             integer(source["num_samples"], f"{name}.num_samples", 0)
         if "path" in source:
             source["path"] = str((path.parent / source["path"]).resolve())
+        if source["kind"] == "frozen_text":
+            source.setdefault("visible_reasoning", False)
+            if type(source["visible_reasoning"]) is not bool:
+                raise ValueError(f"{name}.visible_reasoning must be boolean")
         if source["kind"] == "envscaler":
             url = urlsplit(source["url"])
             if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username:
@@ -301,16 +310,16 @@ def read_posttrain_recipe(path):
         raise ValueError("evaluate_at requires at least one evaluation dataset")
     training_sources = {name for step in stages for name in step["mix"]}
     for name, spec in evaluations.items():
-        fields(
-            spec, ("limit", "max_new_tokens", "context"), ("batch_size",), scope=name
-        )
-        if (
-            name not in datasets
-            or datasets[name]["kind"] in SFT_KINDS
-            or name in training_sources
-        ):
-            raise ValueError("Evaluations require separate RL datasets")
+        if name not in datasets or name in training_sources:
+            raise ValueError("Evaluations require separate datasets")
         source = datasets[name]
+        supervised = source["kind"] in SFT_KINDS
+        required = (
+            ("limit", "context")
+            if supervised
+            else ("limit", "context", "max_new_tokens")
+        )
+        fields(spec, required, ("batch_size",), scope=name)
         for training in (datasets[key] for key in training_sources):
             if "path" in source and source["path"] == training.get("path"):
                 raise ValueError(f"{name} reuses a training data file")
@@ -326,7 +335,7 @@ def read_posttrain_recipe(path):
         spec.setdefault("batch_size", 8)
         for key, value in spec.items():
             integer(value, f"{name}.{key}")
-        if spec["max_new_tokens"] >= spec["context"]:
+        if not supervised and spec["max_new_tokens"] >= spec["context"]:
             raise ValueError("Evaluation max_new_tokens must be smaller than context")
     return PostTrainRecipe(path, model, seed, datasets, stages, evaluations)
 
@@ -347,7 +356,13 @@ def source_schedule(mix, count, seed):
     return result
 
 
-def validate_backend(recipe, backend):
+def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
+    if optimizer_placement not in {"cpu", "hybrid"}:
+        raise ValueError(f"Unknown optimizer placement: {optimizer_placement}")
+    if optimizer_placement == "hybrid" and (
+        backend != "zero3" or any(stage["kind"] != "sft" for stage in recipe.stages)
+    ):
+        raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
     if backend == "single":
         return
     if backend != "zero3":

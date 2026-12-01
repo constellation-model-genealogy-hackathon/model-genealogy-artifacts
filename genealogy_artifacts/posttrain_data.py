@@ -19,7 +19,7 @@ from .frozen import checked_dataset, frozen_rows, frozen_shards
 from .math_scoring import final_box, grade_math, integer_grade
 from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
 from .recipe import checksum, identity, read_json, require_approval
-from .tokenization import IGNORE
+from .tokenization import IGNORE, conversation
 
 ANSWER_FORMAT = "\nOn the final line, write Answer: followed by the answer."
 FINAL = re.compile(r"(?im)^\s*(?:final\s+)?answer:\s*([^\n]+)")
@@ -101,16 +101,59 @@ def encode_sft(tokenizer, row, *, template_date=None):
     return ids, labels
 
 
+def json_array_rows(path):
+    """Decode one JSON object at a time from an array of dataset rows."""
+    decoder = json.JSONDecoder()
+    with path.open() as stream:
+        buffer = ""
+
+        def read_next():
+            nonlocal buffer
+            buffer = buffer.lstrip()
+            while not buffer:
+                buffer = stream.read(65536)
+                if not buffer:
+                    return ""
+                buffer = buffer.lstrip()
+            return buffer[0]
+
+        if read_next() != "[":
+            raise ValueError(f"Expected a JSON array in {path}")
+        buffer = buffer[1:]
+        if read_next() != "]":
+            while True:
+                if read_next() != "{":
+                    raise ValueError(f"Expected a JSON object in {path}")
+                while True:
+                    try:
+                        row, end = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            raise
+                        buffer += chunk
+                    else:
+                        break
+                yield row
+                buffer = buffer[end:]
+                separator = read_next()
+                if separator == "]":
+                    break
+                if separator != ",":
+                    raise ValueError(f"Invalid JSON array separator in {path}")
+                buffer = buffer[1:]
+        buffer = buffer[1:]
+        if read_next():
+            raise ValueError(f"Unexpected content after JSON array in {path}")
+
+
 def raw_rows(path):
     path = Path(path)
     if path.suffix == ".parquet":
         for batch in pq.ParquetFile(path).iter_batches():
             yield from batch.to_pylist()
     elif path.suffix == ".json":
-        rows = json.loads(path.read_text())
-        if not isinstance(rows, list):
-            raise ValueError(f"Expected a JSON array in {path}")
-        yield from rows
+        yield from json_array_rows(path)
     elif path.suffix == ".jsonl":
         with path.open() as handle:
             for line in handle:
@@ -124,7 +167,7 @@ def source_count(source):
     if source["kind"] == "reasoning_gym":
         return source["size"]
     path = Path(source["path"])
-    if source["kind"] == "frozen":
+    if source["kind"] in {"frozen", "frozen_text"}:
         report = read_json(path / "dataset.json")
         return sum(
             pq.ParquetFile(shard).metadata.num_rows
@@ -153,17 +196,116 @@ def validate_source_counts(datasets):
             check_source_count(name, source, source_count(source))
 
 
-def frozen_examples(source, model_path):
+def frozen_manifest(source, *, evaluation=False):
     path = Path(source["path"])
     report = checked_dataset(path)
     require_approval(report["recipe_sha256"], source["approved_recipe_sha256"])
-    if report["split"] == "evaluation":
+    if report["split"] == "evaluation" and not evaluation:
         raise ValueError("Frozen evaluation data cannot be used for SFT")
-    for name, digest in report["tokenizer"].items():
-        candidate = Path(model_path) / name
-        if not candidate.is_file() or checksum(candidate) != digest:
-            raise ValueError(f"Frozen SFT tokenizer differs at {name}")
-    return frozen_rows(path, report, ["request_id", "input_ids", "labels"])
+    return report
+
+
+def frozen_examples(source, tokenizer_path, *, evaluation=False):
+    path = Path(source["path"])
+    report = frozen_manifest(source, evaluation=evaluation)
+    columns = ["request_id", "prompt_id", "family_id", "prompt"]
+    if source["kind"] == "frozen_text":
+        columns.extend(("final_answer", "visible_reasoning"))
+    else:
+        for name, digest in report["tokenizer"].items():
+            candidate = Path(tokenizer_path) / name
+            if (
+                Path(name).name != name
+                or not candidate.is_file()
+                or checksum(candidate) != digest
+            ):
+                raise ValueError(f"Frozen SFT tokenizer differs at {name}")
+        columns.extend(("input_ids", "labels"))
+    return frozen_rows(path, report, columns)
+
+
+def sft_membership(row):
+    for name in ("request_id", "family_id", "prompt_id"):
+        if row.get(name) is not None:
+            yield identity([name, row[name]])
+    if row.get("messages") is not None:
+        messages = []
+        for message in row["messages"]:
+            if message["role"] == "assistant":
+                yield identity(["prompt", messages])
+            messages.append([message["role"], message.get("content")])
+    elif "prompt" in row:
+        yield identity(["prompt", [["user", row["prompt"]]]])
+
+
+def iter_sft(
+    source,
+    tokenizer,
+    tokenizer_path,
+    *,
+    template_date=None,
+    evaluation=False,
+    vocab=None,
+    check_membership=None,
+):
+    kind = source["kind"]
+    rows = (
+        frozen_examples(source, tokenizer_path, evaluation=evaluation)
+        if kind in {"frozen", "frozen_text"}
+        else raw_rows(source["path"])
+    )
+    template = tokenizer.get_chat_template() if kind == "frozen_text" else ""
+    tokenizer_size = len(tokenizer)
+    input_width = min(tokenizer_size, vocab["input"]) if vocab else tokenizer_size
+    output_width = vocab["output"] if vocab else tokenizer_size
+    for index, row in enumerate(rows):
+        key = str(row.get("request_id", row.get("id", index)))
+        if check_membership:
+            check_membership(key, sft_membership(row))
+        if kind == "frozen":
+            ids, labels = row["input_ids"], row["labels"]
+        else:
+            if kind == "frozen_text":
+                reasoning = (
+                    row["visible_reasoning"]
+                    if source.get("visible_reasoning")
+                    else None
+                )
+                messages = conversation(row["prompt"], row["final_answer"], None)
+                if reasoning:
+                    if "<|channel|>" in template:
+                        messages[-1]["thinking"] = reasoning
+                    elif "thoughts" in template:
+                        messages = conversation(
+                            row["prompt"], row["final_answer"], reasoning
+                        )
+                    else:
+                        raise ValueError(
+                            "Visible reasoning requires a Harmony or Apertus template"
+                        )
+                row = {"id": key, "messages": messages}
+            ids, labels = encode_sft(tokenizer, row, template_date=template_date)
+        if (
+            len(ids) != len(labels)
+            or not ids
+            or labels[0] != IGNORE
+            or all(y == IGNORE for y in labels)
+        ):
+            raise ValueError(f"Invalid SFT labels in {source['path']}, row {key!r}")
+        for token, label in zip(ids, labels, strict=True):
+            if type(token) is not int or not 0 <= token < input_width:
+                raise ValueError(
+                    f"SFT input token {token!r} outside the input vocabulary "
+                    f"in {source['path']}, row {key!r}"
+                )
+            if type(label) is not int or (label != IGNORE and label != token):
+                raise ValueError(f"Invalid SFT label in {source['path']}, row {key!r}")
+            if label >= output_width:
+                raise ValueError(
+                    f"SFT label {label} outside the output vocabulary "
+                    f"in {source['path']}, row {key!r}"
+                )
+        yield Example(key, array("i", ids), array("i", labels))
 
 
 def final_answer(text):
@@ -330,7 +472,7 @@ class ReasoningTasks:
 
 
 def source_identity(source):
-    if source["kind"] == "frozen":
+    if source["kind"] in {"frozen", "frozen_text"}:
         path = Path(source["path"]) / "dataset.json"
     elif "path" in source:
         path = Path(source["path"])
@@ -339,33 +481,37 @@ def source_identity(source):
     return checksum(path)
 
 
-def load_source(source, tokenizer, model_path, *, template_date=None):
+def load_source(
+    source,
+    tokenizer,
+    model_path,
+    *,
+    template_date=None,
+    evaluation=False,
+    vocab=None,
+    check_membership=None,
+):
     kind = source["kind"]
     if kind == "reasoning_gym":
         return ReasoningTasks(source)
-    rows = (
-        frozen_examples(source, model_path)
-        if kind == "frozen"
-        else raw_rows(source["path"])
-    )
+    if kind in SFT_KINDS:
+        result = list(
+            iter_sft(
+                source,
+                tokenizer,
+                model_path,
+                template_date=template_date,
+                evaluation=evaluation,
+                vocab=vocab,
+                check_membership=check_membership,
+            )
+        )
+        if not result or len({row.key for row in result}) != len(result):
+            raise ValueError(f"Empty dataset or duplicate IDs in {source['path']}")
+        return result
+    rows = raw_rows(source["path"])
 
     def convert(row, key):
-        if kind in SFT_KINDS:
-            ids, labels = (
-                (row["input_ids"], row["labels"])
-                if kind == "frozen"
-                else encode_sft(tokenizer, row, template_date=template_date)
-            )
-            if (
-                len(ids) != len(labels)
-                or not ids
-                or labels[0] != IGNORE
-                or any(type(i) is not int or i < 0 or i >= len(tokenizer) for i in ids)
-                or any(y != IGNORE and y != x for x, y in zip(ids, labels, strict=True))
-                or all(y == IGNORE for y in labels)
-            ):
-                raise ValueError(f"Invalid SFT labels in {key}")
-            return Example(key, array("i", ids), array("i", labels))
         if kind == "dapo_math":
             return math_task(row, key)
         if kind in {"nemotron_if", "ifbench"}:
