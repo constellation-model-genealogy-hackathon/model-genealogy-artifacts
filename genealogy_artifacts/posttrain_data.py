@@ -7,8 +7,9 @@ import re
 from array import array
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable
 
@@ -50,29 +51,45 @@ class Task:
     agent: dict | None = None
 
 
-def chat_ids(tokenizer, messages, *, generate=False):
+def chat_ids(tokenizer, messages, *, generate=False, template_date=None):
+    options = (
+        {"strftime_now": date.fromisoformat(template_date).strftime}
+        if template_date is not None
+        else {}
+    )
     return tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=generate, return_dict=False
+        messages,
+        tokenize=True,
+        add_generation_prompt=generate,
+        return_dict=False,
+        **options,
     )
 
 
-def encode_sft(tokenizer, row):
+def encode_sft(tokenizer, row, *, template_date=None):
     messages = row.get("messages")
     if messages is None:
         messages = [
             {"role": "user", "content": row["prompt"]},
             {"role": "assistant", "content": row["completion"]},
         ]
-    ids = chat_ids(tokenizer, messages)
+    render = partial(chat_ids, tokenizer, template_date=template_date)
+    ids = render(messages)
     labels = [IGNORE] * len(ids)
     for i, message in enumerate(messages):
         if message["role"] != "assistant":
             continue
-        prefix = chat_ids(tokenizer, messages[:i], generate=True)
-        through = chat_ids(tokenizer, messages[: i + 1])
+        prefix = render(messages[:i], generate=True)
+        through = render(messages[: i + 1])
+        if i < len(messages) - 1 and ids[: len(through)] != through:
+            # GPT-OSS renders historical assistant turns in generation mode.
+            suffix = tokenizer.encode("<|start|>assistant", add_special_tokens=False)
+            historical = render(messages[: i + 1], generate=True)
+            if suffix and historical[-len(suffix) :] == suffix:
+                through = historical[: -len(suffix)]
         if (
             not prefix
-            or not ids[: len(through)] == through
+            or ids[: len(through)] != through
             or through[: len(prefix)] != prefix
         ):
             raise ValueError(
@@ -322,7 +339,7 @@ def source_identity(source):
     return checksum(path)
 
 
-def load_source(source, tokenizer, model_path):
+def load_source(source, tokenizer, model_path, *, template_date=None):
     kind = source["kind"]
     if kind == "reasoning_gym":
         return ReasoningTasks(source)
@@ -337,7 +354,7 @@ def load_source(source, tokenizer, model_path):
             ids, labels = (
                 (row["input_ids"], row["labels"])
                 if kind == "frozen"
-                else encode_sft(tokenizer, row)
+                else encode_sft(tokenizer, row, template_date=template_date)
             )
             if (
                 len(ids) != len(labels)

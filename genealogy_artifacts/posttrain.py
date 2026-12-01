@@ -27,7 +27,7 @@ from .posttrain_data import (
     stage_batches,
     validate_source_counts,
 )
-from .posttrain_recipe import read_posttrain_recipe, source_schedule
+from .posttrain_recipe import read_posttrain_recipe, source_schedule, validate_backend
 from .posttrain_rollouts import request_worker, rollout
 from .posttrain_updates import schedule_lr, update_rl, update_sft
 from .recipe import checksum, new_directory, read_json, write_json
@@ -123,7 +123,7 @@ def evaluate(model, tokenizer, recipe, datasets, *, phase):
         random.setstate(python_rng)
 
 
-def evaluate_cases(model, tokenizer, recipe, datasets, phase):
+def evaluate_cases(model, tokenizer, recipe, datasets, phase, *, rollout_fn=rollout):
     metrics = {}
     for name, spec in recipe.evaluations.items():
         count = min(spec["limit"], len(datasets[name]))
@@ -139,7 +139,7 @@ def evaluate_cases(model, tokenizer, recipe, datasets, phase):
             ),
             flush=True,
         )
-        trajectories = rollout(
+        trajectories = rollout_fn(
             model,
             tokenizer,
             tasks,
@@ -432,7 +432,12 @@ def run_locked(recipe, path, *, resume, device):
     return report
 
 
-def run(recipe, output, *, resume=False, device="cuda"):
+def run(recipe, output, *, resume=False, device="cuda", backend="single"):
+    validate_backend(recipe, backend)
+    if backend == "zero3":
+        from .posttrain_zero3 import run_zero3
+
+        return run_zero3(recipe, output, resume=resume, device=str(device))
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("a") as lock:
@@ -445,15 +450,23 @@ def main():
     parser.add_argument("recipe", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--backend", choices=("single", "zero3"), default="single")
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     recipe = read_posttrain_recipe(args.recipe)
     if args.validate:
+        validate_backend(recipe, args.backend)
         validate_source_counts(recipe.datasets)
         print(recipe.digest)
     elif args.out:
-        run(recipe, args.out, resume=args.resume, device=args.device)
+        run(
+            recipe,
+            args.out,
+            resume=args.resume,
+            device=args.device,
+            backend=args.backend,
+        )
     else:
         parser.error("--out is required unless using --validate")
 

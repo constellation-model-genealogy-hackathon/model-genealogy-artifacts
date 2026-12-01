@@ -345,3 +345,19 @@ def source_schedule(mix, count, seed):
     result = [source for source, n in quota.items() for _ in range(n)]
     random.Random(seed).shuffle(result)
     return result
+
+
+def validate_backend(recipe, backend):
+    if backend == "single":
+        return
+    if backend != "zero3":
+        raise ValueError(f"Unknown post-training backend: {backend}")
+    if recipe.model["lora"] is not None:
+        raise ValueError(
+            "ZeRO-3 requires full fine-tuning with model.lora omitted or null"
+        )
+    for stage in recipe.stages:
+        if stage.get("rollout_backend", "transformers") != "transformers":
+            raise ValueError("ZeRO-3 requires rollout_backend: transformers")
+        if stage["name"] == "zero-shards":
+            raise ValueError("zero-shards is reserved for DeepSpeed checkpoints")

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -16,11 +17,35 @@ from pathlib import Path
 from time import monotonic
 
 
+def verifier_reward(checklist, initial, final, run_check):
+    rewards = []
+    for item in checklist:
+        success, reward, error = run_check(
+            func_code=item["check_func"], init_state=initial, final_state=final
+        )
+        if not success or type(reward) is not bool:
+            raise RuntimeError(f"EnvScaler verifier failed: {error}")
+        rewards.append(reward)
+    return round(sum(rewards) / len(rewards), 4)
+
+
 class EnvScalerSessions:
     def __init__(self, env_file, task_file):
         from envscaler_env.rl_non_conv_env import EnvScalerNonConvRLEnv
+        from envscaler_env.utils.env_util import run_check_function
 
-        self.env = EnvScalerNonConvRLEnv(
+        class StrictVerifierEnv(EnvScalerNonConvRLEnv):
+            def calculate_reward(
+                self, checklist_with_func, init_state, pred_final_state
+            ):
+                return verifier_reward(
+                    checklist_with_func,
+                    init_state,
+                    pred_final_state,
+                    run_check_function,
+                )
+
+        self.env = StrictVerifierEnv(
             "train", env_items_path=env_file, task_items_path=task_file
         )
         for row in self.env.task_items:
@@ -65,12 +90,27 @@ class EnvScalerSessions:
                 }
         elif name not in tools or name.startswith("_"):
             return {"observation": "Use a tool from the supplied list.", "done": False}
+        if name != "chat_with_user":
+            signature = inspect.signature(getattr(env.env_instance, name))
+            try:
+                signature.bind(**action["arguments"])
+            except TypeError:
+                return {
+                    "invalid_action": True,
+                    "done": False,
+                    "observation": "Arguments do not match the environment function.",
+                }
         response = {"tool_calls": [{"function": action}]}
         random.setstate(rng)
         observation, reward, done, truncated, _ = env.step(response)
         self.sessions[session] = (env, random.getstate())
+        content = (observation or {}).get("content", "")
+        if (observation or {}).get("type") == "user" and content.startswith(
+            "Error: <Exception>\n"
+        ):
+            raise RuntimeError(f"EnvScaler execution failed: {content}")
         return {
-            "observation": (observation or {}).get("content", ""),
+            "observation": content,
             "done": done or truncated,
             "reward": float(reward),
         }

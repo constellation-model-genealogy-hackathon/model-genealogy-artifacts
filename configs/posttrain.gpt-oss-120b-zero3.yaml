@@ -1,0 +1,40 @@
+version: 2
+seed: 8102
+model:
+  checkpoint: ../data/gpt-oss-120b-bf16
+  activation_checkpointing: true
+  lora: null
+
+datasets:
+  countdown:
+    kind: reasoning_gym
+    task: countdown
+    size: 2048
+    num_samples: 2048
+    seed: 500
+    arguments: {min_numbers: 3, max_numbers: 5}
+  agentic:
+    kind: envscaler
+    path: ../data/envscaler-train.jsonl
+    url: http://127.0.0.1:8769
+    max_turns: 8
+    max_observation_tokens: 512
+
+stages:
+  - name: grpo
+    kind: rl
+    mix: {countdown: 0.75, agentic: 0.25}
+    steps: 64
+    batch_size: 32
+    samples_per_prompt: 8
+    update_epochs: 1
+    context: 2048
+    max_new_tokens: 512
+    micro_batch_size: 1
+    agent_micro_batch_size: 1
+    rollout_batch_size: 32
+    agent_rollout_batch_size: 8
+    rollout_backend: transformers
+    logprob_backend: selected
+    lr: 0.000002
+    checkpoint_every: 8

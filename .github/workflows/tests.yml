@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv sync --locked --python 3.11 --extra posttrain
+      - run: uv sync --locked --python 3.11 --extra posttrain --extra zero3
       - run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest -q
         env:
