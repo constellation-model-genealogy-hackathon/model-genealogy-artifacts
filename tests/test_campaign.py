@@ -19,7 +19,7 @@ import yaml
 from genealogy_artifacts import campaign, campaign_workers, synth
 from genealogy_artifacts.campaign_plan import validate_spec
 from genealogy_artifacts.campaign_store import connect, finalize, get, stage_reply
-from genealogy_artifacts.campaign_transport import BATCHES
+from genealogy_artifacts.campaign_transport import BATCHES, validate_metadata
 from genealogy_artifacts.frozen import checked_dataset, frozen_rows
 from genealogy_artifacts.prompts import family_split, request_row
 from genealogy_artifacts.recipe import (
@@ -266,6 +266,47 @@ def install(monkeypatch, provider):
     monkeypatch.setattr(
         requests.Session, "get", lambda _, url, **kw: provider.get(url, **kw)
     )
+
+
+def test_pinned_batch_metadata_alias_preserves_completion_provenance(
+    tmp_path, monkeypatch
+):
+    config, recipe, spec, path, state = setup_campaign(
+        tmp_path, monkeypatch, quota=3, collection=4
+    )
+    route_model = config["teachers"]["mistral"]["model"]
+    dated_model = "mistralai/mistral-medium-3.5-20260430"
+
+    class DatedMetadataProvider(Provider):
+        def metadata(self):
+            return {**super().metadata(), "model": dated_model}
+
+        def completion(self, model, answer="5"):
+            if model == dated_model:
+                model = route_model
+            return super().completion(model, answer)
+
+    provider = DatedMetadataProvider(config)
+    settings = spec["routes"]["mistral"]["batch"]
+    with pytest.raises(ValueError, match="Batch metadata does not match"):
+        validate_metadata(
+            provider.metadata(),
+            config["teachers"]["mistral"],
+            settings,
+            "batch-fixture",
+            0,
+        )
+    settings["metadata_model"] = dated_model
+    write_json(path, spec)
+    install(monkeypatch, provider)
+    campaign.plan(state, path, recipe, checksum(path), "unused")
+    report = campaign.run(state, "unused", 0, None)
+    assert report["within_deadline"]
+    assert not report["batch_attention"]
+    output = state / "datasets" / "mistral"
+    rows = list(frozen_rows(output, checked_dataset(output)))
+    assert rows
+    assert {row["actual_teacher"] for row in rows} == {route_model}
 
 
 def test_batch_live_and_snapshot_replay(tmp_path, monkeypatch, capsys):

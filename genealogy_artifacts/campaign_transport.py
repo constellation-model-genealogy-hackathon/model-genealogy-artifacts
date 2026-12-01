@@ -197,10 +197,16 @@ def poll(session, route, job, timeout, *, response_limit=None):
 
 
 def validate_metadata(meta, route, settings, provider_id, count):
+    metadata_model = settings.get("metadata_model")
+    allowed_models = (
+        {metadata_model}
+        if metadata_model is not None
+        else {route["model"], route["model"] + ":batch"}
+    )
     if (
         batch_id(meta["id"]) != provider_id
         or meta["endpoint"] != CHAT
-        or meta["model"] not in {route["model"], route["model"] + ":batch"}
+        or meta["model"] not in allowed_models
         or meta["request_counts"]["total"] != count
         or meta["provider"] not in (None, settings["provider_name"])
     ):

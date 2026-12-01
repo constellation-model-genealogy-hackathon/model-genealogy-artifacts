@@ -176,6 +176,12 @@ def validate_spec(spec, config, digest):
                 raise ValueError("Maverick is live-only in this campaign")
             if not batch["provider"] or not batch["provider_name"]:
                 raise ValueError(f"{teacher}: Batch requires a pinned provider")
+            if "metadata_model" in batch:
+                model = batch["metadata_model"]
+                if not isinstance(model, str) or not model or model != model.strip():
+                    raise ValueError(
+                        f"{teacher}: Batch metadata_model must be a model ID"
+                    )
             number(batch["chunk_rows"], "chunk_rows", minimum=1, integer=True)
             number(batch["max_pending"], "max_pending", minimum=1, integer=True)
             for field in ("submit_concurrency", "poll_concurrency"):
