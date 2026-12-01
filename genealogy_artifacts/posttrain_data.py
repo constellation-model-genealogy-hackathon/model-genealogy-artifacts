@@ -15,7 +15,7 @@ from typing import Callable
 
 import pyarrow.parquet as pq
 
-from .frozen import checked_dataset, frozen_rows, frozen_shards
+from .frozen import AGENTIC_APPROVAL_PREFIX, checked_dataset, frozen_rows, frozen_shards
 from .math_scoring import final_box, grade_math, integer_grade
 from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
 from .recipe import checksum, identity, read_json, require_approval
@@ -208,7 +208,23 @@ def validate_source_counts(datasets):
 def frozen_manifest(source, *, evaluation=False):
     path = Path(source["path"])
     report = checked_dataset(path)
-    require_approval(report["recipe_sha256"], source["approved_recipe_sha256"])
+    approval = source["approved_recipe_sha256"]
+    require_approval(report["recipe_sha256"], approval)
+    if approval.startswith(AGENTIC_APPROVAL_PREFIX):
+        if source["kind"] != "frozen":
+            raise ValueError("Agentic projection requires kind: frozen")
+        view = report.get("view_contract")
+        if (
+            not isinstance(view, dict)
+            or AGENTIC_APPROVAL_PREFIX
+            + identity({"view": view, "shards": report["shards"]})
+            != approval
+            or view["tokenizer"]["files"] != report["tokenizer"]
+            or view["split"] != report["split"]
+        ):
+            raise ValueError("Frozen agentic view differs from its approved projection")
+    elif "view_contract" in report:
+        raise ValueError("Agentic dataset requires an agentic projection approval")
     if report["split"] == "evaluation" and not evaluation:
         raise ValueError("Frozen evaluation data cannot be used for SFT")
     return report

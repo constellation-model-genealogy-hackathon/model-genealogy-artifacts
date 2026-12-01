@@ -14,6 +14,8 @@ from .recipe import allocate, canonical, checksum, new_directory, read_json, wri
 from .responses import lookup, training_reasoning, verify
 from .tokenization import IGNORE, encode, encode_many
 
+AGENTIC_APPROVAL_PREFIX = "agentic:"
+
 SCHEMA = pa.schema(
     [
         ("request_id", pa.string()),

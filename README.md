@@ -2280,3 +2280,65 @@ check when the candidate and baseline answer files are available.
 [Omni-MATH](https://github.com/KbsdJames/Omni-MATH) ·
 [τ-bench text-v1](https://github.com/sierra-research/tau2-bench/blob/c06b07dd7c4d4ec61ba6ff9bcdf0b15dd7ef36d4/docs/running-the-benchmark.md) ·
 [Arena-Hard-Auto](https://github.com/lmarena/arena-hard-auto/tree/196f6b826783b3da7310e361a805fa36f0be83f3)
+
+## Agentic distillation
+
+The offline qualification starts with one logged Dolci call and one native
+ScienceWorld episode. Each fixture also has a failing rollout. The verified
+targets can be loaded as `kind: frozen` with the same post-training cache
+command used for text datasets. The first local run is under
+`outputs/agentic-offline-slice`.
+
+```sh
+synth agentic plan --ledger run.sqlite --spec spec.json --manifest tasks.json \
+  --held-out held-out.json --references references.json
+synth agentic plan --ledger run.sqlite --spec spec.json --manifest tasks.json \
+  --held-out held-out.json --references references.json --approved-spec-sha256 "$approval"
+synth agentic run --ledger run.sqlite --approved-spec-sha256 "$approval" \
+  --offline-replies replies.json
+synth agentic status --ledger run.sqlite
+synth agentic freeze --ledger run.sqlite --out frozen-agentic --context 8192 \
+  --view "apertus-8b=$tokenizer"
+posttrain student-recipe.yaml --prepare-sft-cache prepared-cache
+```
+
+The first `plan` command previews the spec digest in read-only mode.
+Version 1 specs bind the canonical task, exclusion and reference digests. The
+logged reference sidecar stays private to the worker. An offline run also binds
+the fixture reply digest. Replies are keyed by teacher, task ID and turn ordinal
+as `large/task-id/0`. ScienceWorld requires `scienceworld==1.2.3`, its pinned JAR,
+and Java. The fixture used OpenJDK 11.
+
+In canary mode the exact approval binds the implementation hash, manifest,
+source revisions, each task's normalized prompt and schema hashes, provider
+endpoint names, rates, duration bounds, cost ceilings, and the absolute
+`ledger_path`. Canary creation
+checks the current endpoints and starts each admitted native task before paid
+dispatch. The initial limit is two cases per teacher–source pair with at most
+8,192 completion tokens per call. Scaling requires live qualification for each
+pair. The ledger holds an ambiguous request until explicit reconciliation.
+`run --reconcile-receipts` takes a JSON object keyed by the local
+request ID with a `generation_id` for each entry. The command verifies provider
+billing metadata for both ambiguous requests and costless receipts. When only
+billing metadata is available, the episode is recorded as receipt unavailable.
+Initial runs admit primary rows and leave approved reserves inactive.
+
+Pass one `--view STUDENT=TOKENIZER` for each student. Supported student names are
+`apertus-8b`, `gemma-4-12b`, `gemma-4-31b`, `gpt-oss-20b`, and
+`gpt-oss-120b`. The frozen report records the row count, label count and
+checksums. Each student has independent `-large` and `-inkling` views. Set
+`num_samples` from the selected view and use its `recipe_sha256` as
+`approved_recipe_sha256`. `--curricula` selects GPT-OSS curriculum views from
+the same projected trajectories and reports any remaining shortfall by source.
+
+Dolci and ScienceWorld have passed the full offline cache path. ALFWorld,
+single-user-turn ToolSandbox and AppWorld have passed native success and failure
+fixtures. Canary admission currently covers Dolci and ScienceWorld. A Dolci
+manifest entry includes a `source_record` with the local pinned Parquet shard `path`,
+zero-based `shard`, row number `row`, and message `ordinal`. The canonical
+upstream ID is `dolci:SHARD:ROW`, and the family is the canonical digest of the
+source messages prefixed with `dolci:`. ScienceWorld uses
+`scienceworld:TASK:VARIATION` as both its upstream and family ID.
+The xLAM, AReaL SFT and Knowledge Agent parsers have contract fixtures.
+The shared τ² worker, LeanDojo, repo-repair runners, production image locks,
+and combined text and agentic launch qualification remain open.

@@ -1123,7 +1123,9 @@ source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
     { name = "datasets" },
+    { name = "httpx" },
     { name = "huggingface-hub" },
+    { name = "jsonschema" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyarrow" },
@@ -1150,7 +1152,6 @@ serving = [
 ]
 zero3 = [
     { name = "deepspeed" },
-    { name = "jsonschema" },
     { name = "openai-harmony" },
 ]
 
@@ -1165,9 +1166,10 @@ requires-dist = [
     { name = "accelerate", specifier = "==1.16.0" },
     { name = "datasets", specifier = ">=4.7,<5" },
     { name = "deepspeed", marker = "extra == 'zero3'", specifier = "==0.20.0" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "huggingface-hub", specifier = ">=1.0,<2" },
     { name = "ifbench", marker = "extra == 'posttrain'", url = "https://github.com/allenai/IFBench/archive/488918665d53f867fa908a293769ec6e71e74aec.tar.gz" },
-    { name = "jsonschema", marker = "extra == 'zero3'", specifier = ">=4,<5" },
+    { name = "jsonschema", specifier = ">=4,<5" },
     { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'fused-loss'", specifier = "==0.8.5" },
     { name = "math-verify", marker = "extra == 'posttrain'", specifier = "==0.8.0" },
     { name = "numpy", specifier = ">=1.26,<3" },

@@ -10,6 +10,7 @@ from queue import SimpleQueue
 import requests
 
 from . import campaign
+from .agentic import cli as agentic
 from .cli_args import positive
 from .frozen import account, freeze, matched_family_quotas
 from .prompts import manifest_metadata, read_manifest, write_manifest
@@ -118,6 +119,7 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("review")
     campaign.add_commands(commands.add_parser("campaign"))
+    agentic.add_commands(commands.add_parser("agentic"))
     manifest = commands.add_parser("manifest")
     manifest.add_argument("--recipe", required=True)
     manifest.add_argument("--out", required=True)
@@ -147,6 +149,9 @@ def main():
     root = parser()
     args = root.parse_args()
     try:
+        if args.command == "agentic":
+            print(json.dumps(agentic.dispatch(args), indent=2))
+            return
         if args.command == "campaign":
             print(json.dumps(campaign.dispatch(args), indent=2))
             return

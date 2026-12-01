@@ -377,11 +377,22 @@ def test_campaign_reasoning_settings(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="reasoning.max_tokens exceeds"):
         validate_spec(spec, config, spec["recipe_sha256"])
 
-    for parameters in ({"reasoning": {"exclude": True}}, {"include_reasoning": False}):
+    for parameters in (
+        {"reasoning": {"exclude": True}},
+        {"include_reasoning": False},
+        {"reasoning": {"enabled": False}},
+        {"reasoning": {"effort": "none"}},
+        {"reasoning_effort": "none"},
+    ):
         route["parameters"] = {**settings, **parameters}
         with pytest.raises(ValueError, match="returned reasoning"):
             chat_request(route, {"message": "question"})
-        with pytest.raises(ValueError, match="returned reasoning"):
+        rejection = (
+            "budgeted text chat"
+            if "reasoning_effort" in parameters
+            else ("returned reasoning")
+        )
+        with pytest.raises(ValueError, match=rejection):
             validate_spec(spec, config, spec["recipe_sha256"])
         with closing(response_store(":memory:")) as store:
             row = {"request_id": "request", "teacher": "mistral", "message": "question"}

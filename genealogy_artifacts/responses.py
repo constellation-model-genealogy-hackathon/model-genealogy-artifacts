@@ -95,6 +95,9 @@ def validate_reasoning_parameters(parameters):
         raise ValueError("Teacher reasoning settings must be an object")
     if (
         reasoning.get("exclude", False) is not False
+        or reasoning.get("enabled", True) is not True
+        or reasoning.get("effort") == "none"
+        or parameters.get("reasoning_effort") == "none"
         or parameters.get("include_reasoning", True) is not True
     ):
         raise ValueError("Teacher collection requires returned reasoning to be enabled")
