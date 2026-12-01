@@ -396,6 +396,34 @@ qualifying collection and aggregate finalization. Set
 `CAMPAIGN_LOAD_OFFERED_TPS` above the required rate to leave room for
 response-length variation and Batch release intervals.
 
+## Distillation cost pilot
+
+The cost pilot samples six prompt families from each of four length strata per
+source. Teachers for the same source see the same 24 families. Two canaries
+gate each pool. Live collection and Mistral Medium Batch run concurrently.
+Keep manifests, verifier references, raw replies, and ledgers on organizer
+storage.
+
+```sh
+uv run python -m genealogy_artifacts.text_pilot_sources --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot select --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot build --help
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot run \
+  --repo "$repo" --manifest "$manifest" --env-file "$env_file" \
+  --approved-sha256 "$manifest_digest"
+uv run --extra posttrain python -m genealogy_artifacts.text_cost_pilot report \
+  --repo "$repo" --manifest "$manifest" --workbook "$workbook" --out "$report"
+```
+
+Keep the same manifest and ledger when resuming. A confirmed 429 permits one
+retry. Ambiguous requests retain their claims. The report includes paid
+rejections in the cost numerator and counts supervised Apertus tokens at
+contexts from 4K to 64K. Import semantic verdicts with `report --audit` and
+reviewed math false negatives with `report --math-audit`.
+Use `agentic-cost --ledger ... --frozen ... --out ...` with a settled live
+agentic ledger and its Apertus views. Pass the resulting JSONL to
+`report --agentic` to update the workbook estimate for those pairs.
+
 ## Prepare and qualify Apertus
 
 Use an authorized snapshot of the final `swiss-ai/Apertus-v1.5-8B` checkpoint at the recipe revision. The Hub currently gates the snapshot files. Extraction checks all source hashes and writes the text backbone, exact LM head and pinned tokenizer. The tokenizer pin uses Swiss AI's tool-call template fixes for agentic evaluations. [Official checkpoint](https://huggingface.co/swiss-ai/Apertus-v1.5-8B) · [Pinned Swiss AI implementation](https://github.com/swiss-ai/transformers/tree/0c5e12f18a5ff5c93cb1ef755aebbd557e26e884)
