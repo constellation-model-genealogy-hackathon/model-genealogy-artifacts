@@ -117,8 +117,12 @@ def test_serve_configures_loopback_and_cuda_batching(tmp_path):
 @pytest.mark.parametrize(
     "model_type",
     [
-        "gemma4", "gemma4_unified", "gemma4_text", "gemma4_unified_text",
-        "gpt_oss", "llama",
+        "gemma4",
+        "gemma4_unified",
+        "gemma4_text",
+        "gemma4_unified_text",
+        "gpt_oss",
+        "llama",
     ],
 )
 def test_local_eval_serves_other_model_families(tmp_path, model_type):

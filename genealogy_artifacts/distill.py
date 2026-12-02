@@ -63,7 +63,9 @@ def parser():
     serve.add_argument("--model-alias")
     serve.add_argument("--port", type=positive, default=8000)
     serve.add_argument(
-        "--device", choices=["cuda", "cpu", "auto"], default="cuda",
+        "--device",
+        choices=["cuda", "cpu", "auto"],
+        default="cuda",
         help="Use auto to let Transformers place model layers across available devices",
     )
     serve.add_argument("--attention")
