@@ -12,8 +12,9 @@ from pathlib import Path
 
 import requests
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 
+from .attention import fa4_runtime
 from .lora import (
     adapter_parameters,
     attach_lora,
@@ -42,7 +43,16 @@ from .posttrain_recipe import (
     validate_backend,
 )
 from .posttrain_rollouts import request_worker, rollout
-from .posttrain_updates import schedule_lr, sft_nll, slices, update_rl, update_sft
+from .posttrain_updates import (
+    packed_sft_window,
+    schedule_lr,
+    sft_attention,
+    sft_minibatches,
+    sft_nll,
+    slices,
+    update_rl,
+    update_sft,
+)
 from .recipe import checksum, new_directory, read_json, write_json
 
 
@@ -136,9 +146,17 @@ def evaluate(model, tokenizer, recipe, datasets, *, phase):
 def evaluate_sft(model, tokenizer, tasks, spec):
     model.eval()
     totals = torch.zeros(2, dtype=torch.float64, device=model.device)
-    for rows in slices(tasks, spec["batch_size"]):
-        nll = sft_nll(model, tokenizer, rows)
-        totals += torch.stack((nll.double().sum(), totals.new_tensor(nll.numel())))
+    with sft_attention(model):
+        batches = (
+            sft_minibatches(
+                tasks, spec["batch_size"], spec["context"], example=lambda x: x
+            )
+            if model.device.type == "cuda"
+            else slices(tasks, spec["batch_size"])
+        )
+        for rows in batches:
+            nll = sft_nll(model, tokenizer, rows)
+            totals += torch.stack((nll.double().sum(), totals.new_tensor(nll.numel())))
     return sft_metrics(tasks, *totals.tolist())
 
 
@@ -322,6 +340,18 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
             "Use --resume with an existing run checkpoint or choose a new output"
         )
     validate_source_counts(recipe.datasets)
+    if device.type == "cuda" and (
+        any(stage["kind"] == "sft" for stage in recipe.stages)
+        or any(
+            recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations
+        )
+    ):
+        packed_sft_window(
+            AutoConfig.from_pretrained(
+                recipe.model["checkpoint"], local_files_only=True
+            )
+        )
+        fa4_runtime(device)
     worker_contract = {}
     with requests.Session() as client:
         client.trust_env = False
@@ -334,6 +364,8 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
     for package in (
         "torch",
         "transformers",
+        "flash-attn-4",
+        "liger-kernel",
         "reasoning-gym",
         "math-verify",
         "ifbench",
@@ -350,7 +382,18 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
         "implementation": {
             file.name: checksum(file)
             for file in sorted(
-                [*package_path.glob("posttrain*.py"), package_path / "lora.py"]
+                [
+                    *package_path.glob("posttrain*.py"),
+                    *(
+                        package_path / name
+                        for name in (
+                            "lora.py",
+                            "attention.py",
+                            "packing.py",
+                            "fused_loss.py",
+                        )
+                    ),
+                ]
             )
         },
         "base": base_identity(recipe.model["checkpoint"]),

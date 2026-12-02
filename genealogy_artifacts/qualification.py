@@ -6,7 +6,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from hashlib import sha256
-from itertools import product
+from itertools import islice, product
 from pathlib import Path
 from statistics import median
 from unittest.mock import patch
@@ -14,13 +14,13 @@ from unittest.mock import patch
 import torch
 from safetensors import safe_open
 
-from .attention import TORCH_VARLEN
+from .attention import FLEX_FA4, fa4_runtime
 from .cli_args import HYBRID_CHECKPOINT_SCOPE, SELECTIVE_CHECKPOINT_SCOPES
 from .frozen import frozen_rows, verify_frozen_shards
 from .lora import attach_lora, resolve_lora
 from .models import load_text, text_weight_key
 from .normalization import compiled_rmsnorm_forwards
-from .packing import STAT_FIELDS, collate, prepare_packs
+from .packing import STAT_FIELDS, collate, prepare_packs, synthetic_packs
 from .recipe import checksum, identity, read_json
 from .training import (
     LOCAL_BACKENDS,
@@ -266,7 +266,11 @@ def compare_packed_gradients(
             diff = 0.0
             for key, gradient in gradients.take().items():
                 torch.testing.assert_close(
-                    gradient, grads_ref[key], atol=atol, rtol=rtol, msg=key
+                    gradient,
+                    grads_ref[key],
+                    atol=atol,
+                    rtol=rtol,
+                    msg=lambda detail: f"{name}/{mode}, {key}\n{detail}",
                 )
                 diff = max(diff, (gradient - grads_ref[key]).abs().max().item())
             key = name if mode == "reference" else f"{name}_{mode}_xielu"
@@ -286,6 +290,7 @@ def compare_packed_gradients(
         "reference_attention": "eager",
         "unpacked_loss": loss_ref,
         "supervised_tokens": count,
+        "tolerances": {"atol": atol, "rtol": rtol},
         "paths": results,
     }
 
@@ -297,16 +302,23 @@ def qualify(args, report, initial_weights, dataset_sha256):
     if requested_multiplier is not None and not args.test_fused_loss:
         raise ValueError("--fused-loss-chunk-multiplier requires --test-fused-loss")
     fused_chunk_multiplier = 1 if requested_multiplier is None else requested_multiplier
-    rows = []
-    for row in frozen_rows(
-        args.data, report, ["input_ids", "labels", "supervised_tokens"]
-    ):
-        rows.append(row)
-        if len(rows) == args.examples:
-            break
-    if len(rows) < 2:
+    synthetic = getattr(args, "synthetic_parity", False)
+    if args.examples < 2:
         raise ValueError("Packed parity requires at least two examples")
+    rows = []
+    if not synthetic:
+        rows = list(
+            islice(
+                frozen_rows(
+                    args.data, report, ["input_ids", "labels", "supervised_tokens"]
+                ),
+                args.examples,
+            )
+        )
+        if len(rows) < 2:
+            raise ValueError("Packed parity requires at least two examples")
     device = torch.device(args.device)
+    attention_runtime = fa4_runtime(device) if args.attention == FLEX_FA4 else None
     if args.test_fused_loss and device.type != "cuda":
         raise ValueError("Fused loss qualification requires CUDA")
     if test_compiled_xielu and device.type != "cuda":
@@ -315,6 +327,12 @@ def qualify(args, report, initial_weights, dataset_sha256):
     model = load_text(
         args.text_checkpoint, dtype=dtype, attn_implementation=args.attention
     ).to(device)
+    if synthetic:
+        data = synthetic_packs(
+            args.examples, 42, model.lm_head.out_features, "mixed", context=768
+        )
+        rows = data.rows[: args.examples]
+        dataset_sha256 = data.digest
     lora = resolve_lora(args)
     if lora:
         attach_lora(model, lora)
@@ -334,6 +352,10 @@ def qualify(args, report, initial_weights, dataset_sha256):
         compiled_rmsnorm=compiled_rmsnorm,
     )
     checks["work_model"] = model_work(model)
+    if attention_runtime:
+        checks["attention_runtime"] = attention_runtime
+    if synthetic:
+        checks["synthetic_parity"] = True
     if lora:
         checks["lora"] = lora
     scope = args.gradient_checkpointing_scope
@@ -505,7 +527,7 @@ def require_numerical_parity(run, numerical):
         )
         or numerical["attention"] != contract["attention"]
         or (
-            contract["attention"] == TORCH_VARLEN
+            contract["attention"] == FLEX_FA4
             and numerical.get("reference_attention") != "eager"
         )
         or numerical["chunk_size"] != contract["chunk_size"]

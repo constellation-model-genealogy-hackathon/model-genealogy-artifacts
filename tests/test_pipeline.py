@@ -245,66 +245,6 @@ def tiny_text():
     )
 
 
-def test_torch_varlen_adapter_matches_eager_apertus(tmp_path, monkeypatch):
-    from torch.nn.attention import varlen
-
-    from genealogy_artifacts.packing import collate
-    from genealogy_artifacts.qualification import qualification_recomputation
-
-    def packed_sdpa(query, key, value, cu_q, cu_k, max_q, max_k, **options):
-        assert options["window_size"] == (-1, 0) and options["enable_gqa"]
-        assert cu_q.tolist() == cu_k.tolist() == [0, 3, 7]
-        assert max_q == max_k == 4
-        return torch.cat(
-            [
-                torch.nn.functional.scaled_dot_product_attention(
-                    query[start:end].transpose(0, 1),
-                    key[start:end].transpose(0, 1),
-                    value[start:end].transpose(0, 1),
-                    is_causal=True,
-                    scale=options["scale"],
-                    enable_gqa=True,
-                ).transpose(0, 1)
-                for start, end in ((0, 3), (3, 7))
-            ]
-        )
-
-    monkeypatch.setattr(varlen, "varlen_attn", packed_sdpa)
-    Apertus1p5TextForCausalLM(tiny_text()).save_pretrained(tmp_path)
-    rows = [
-        {"input_ids": [1, 2, 3], "labels": [-100, 2, 3], "supervised_tokens": 2},
-        {"input_ids": [2, 4, 5, 6], "labels": [-100, 4, 5, 6], "supervised_tokens": 3},
-    ]
-    output = []
-    for backend in ("eager", "torch_varlen"):
-        model = load_text(tmp_path, attn_implementation=backend)
-        with qualification_recomputation(model.eval(), True, scope="layer", interval=2):
-            assert model.is_gradient_checkpointing
-            flags = [layer.gradient_checkpointing for layer in model.base_model.layers]
-            assert flags == [True, False]
-            result = model(**collate(rows, "cpu", backend), use_cache=False)
-            result.loss.backward()
-        assert not model.is_gradient_checkpointing
-        assert not any(layer.training for layer in model.base_model.layers)
-        output.append((result.logits, [p.grad for p in model.parameters()]))
-    torch.testing.assert_close(*[result[0] for result in output])
-    for first, second in zip(output[0][1], output[1][1], strict=True):
-        torch.testing.assert_close(first, second, atol=1e-6, rtol=1e-4)
-    parity = packed_parity(
-        model,
-        rows,
-        "torch_varlen",
-        torch.device("cpu"),
-        3,
-        False,
-        True,
-        checkpoint_scope="layer",
-        checkpoint_interval=2,
-    )
-    assert parity["reference_attention"] == "eager"
-    assert model.config._attn_implementation == "torch_varlen"
-
-
 def test_extract_exact_source_logits_and_blind_exports(tmp_path, config, tokenizer):
     cfg, digest = config
     tok, _ = tokenizer
@@ -983,7 +923,8 @@ def test_full_synthetic_restart_exports_verifiable_weights(
     ]
     profile = "mixed" if intermediate_only else "short"
 
-    def fixture_packs(count, seed, vocab, length_profile):
+    def fixture_packs(count, seed, vocab, length_profile, context):
+        assert context == 4096
         assert length_profile == profile
         return PackedData(rows, [[0], [1]], "synthetic-test")
 
@@ -1234,7 +1175,7 @@ def test_five_percent_end_to_end_backend_threshold():
     contract = {
         "world_size": 8,
         "initial_weights": "weights",
-        "attention": "flash_attention_2",
+        "attention": "flex_fa4",
         "chunk_size": 256,
         "loss": "chunked",
         "xielu": "reference",
@@ -1262,7 +1203,8 @@ def test_five_percent_end_to_end_backend_threshold():
         "device": "cuda",
         "initial_weights": "weights",
         "dataset_sha256": "dataset",
-        "attention": "flash_attention_2",
+        "attention": "flex_fa4",
+        "reference_attention": "eager",
         "chunk_size": 256,
         "paths": {"trl_chunked": {}},
     }
@@ -1315,7 +1257,7 @@ def test_local_mfu_requires_matching_work_and_qualification():
         "steps": 1,
         "initial_weights": "weights",
         "evaluation_schedule": "eval",
-        "attention": "flash_attention_2",
+        "attention": "flex_fa4",
         "chunk_size": 256,
         "loss": "fused",
         "xielu": "reference",
@@ -1355,7 +1297,8 @@ def test_local_mfu_requires_matching_work_and_qualification():
         "device": "cuda",
         "initial_weights": "weights",
         "dataset_sha256": "dataset",
-        "attention": "flash_attention_2",
+        "attention": "flex_fa4",
+        "reference_attention": "eager",
         "chunk_size": 256,
         "paths": {"liger_fused": {}},
         "work_model": work_model,

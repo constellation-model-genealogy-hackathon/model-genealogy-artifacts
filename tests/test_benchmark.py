@@ -71,7 +71,7 @@ def test_serve_configures_loopback_and_cuda_batching(tmp_path):
         "--dtype",
         "bfloat16",
         "--attn-implementation",
-        "flash_attention_2",
+        "paged|sdpa",
         "--continuous-batching",
         "--cb-max-batch-tokens",
         "2048",
@@ -87,10 +87,6 @@ def test_serve_configures_loopback_and_cuda_batching(tmp_path):
     small = ["--cache-page-size", "64"]
     with pytest.raises(ValueError, match="requires --continuous-batching"):
         benchmark.serve_command(cli.parse_args([*options, *small]))
-    with pytest.raises(ValueError, match="multiple of 256"):
-        benchmark.serve_command(
-            cli.parse_args([*options, "--continuous-batching", *small])
-        )
     paged_small = benchmark.serve_command(
         cli.parse_args(
             [*options, "--attention", "sdpa", "--continuous-batching", *small]
@@ -116,6 +112,66 @@ def test_serve_configures_loopback_and_cuda_batching(tmp_path):
         benchmark.serve_command(
             cli.parse_args([*options, "--device", "cpu", "--continuous-batching"])
         )
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        "gemma4",
+        "gemma4_unified",
+        "gemma4_text",
+        "gemma4_unified_text",
+        "gpt_oss",
+        "llama",
+    ],
+)
+def test_local_eval_serves_other_model_families(tmp_path, model_type):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    options = ["serve", "--checkpoint", str(tmp_path), "--device", "auto"]
+    cli = parser()
+    command = benchmark.serve_command(cli.parse_args(options))
+    assert command[command.index("--device") + 1] == "auto"
+    expected = "eager" if model_type == "gpt_oss" else "sdpa"
+    assert command[-4:] == ["--dtype", "bfloat16", "--attn-implementation", expected]
+    with pytest.raises(ValueError, match="--compiled-xielu requires an Apertus"):
+        benchmark.serve_command(cli.parse_args([*options, "--compiled-xielu"]))
+    if model_type == "gpt_oss":
+        with pytest.raises(ValueError, match="learned attention sinks"):
+            benchmark.serve_command(cli.parse_args([*options, "--attention", "sdpa"]))
+
+
+@pytest.mark.parametrize(
+    "tool_header",
+    [
+        " to=functions.lookup-order<|channel|>commentary json",
+        "<|channel|>commentary to=functions.lookup-order<|constrain|>json",
+    ],
+)
+def test_harmony_stream_separates_reasoning_tools_and_final_text(tool_header):
+    from transformers.utils.chat_parsing import ResponseParser
+
+    parser = ResponseParser(
+        serving.HARMONY_RESPONSE_TEMPLATE, prefix="prompt<|start|>assistant"
+    )
+    reply = (
+        "<|channel|>analysis<|message|>Check the order.<|end|>"
+        f'<|start|>assistant{tool_header}<|message|>{{"id": 42}}<|call|>'
+        "<|start|>assistant<|channel|>final<|message|>Order found.<|return|>"
+    )
+    for char in reply:
+        parser.feed(char)
+    result, _ = parser.finalize()
+    assert result == {
+        "role": "assistant",
+        "thinking": "Check the order.",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {"name": "lookup-order", "arguments": {"id": 42}},
+            }
+        ],
+        "content": "Order found.",
+    }
 
 
 def test_apertus_keeps_inspect_tool_turns_and_merges_instruction_messages():
@@ -802,23 +858,17 @@ def test_single_gpu_zero_keeps_resident_weights_in_stage_two(monkeypatch):
         )
 
 
-def test_local_attention_default_keeps_saved_backend_on_restart():
+def test_cuda_training_requires_packed_fa4():
     from genealogy_artifacts.training import training_attention
 
-    for backend in ("zero2-local", "zero3-local"):
-        assert training_attention(backend) == "torch_varlen"
-        assert (
-            training_attention(backend, saved="flash_attention_2")
-            == "flash_attention_2"
-        )
-        assert (
-            training_attention(backend, requested="flash_attention_2")
-            == "flash_attention_2"
-        )
-    assert training_attention("fsdp2") == "flash_attention_2"
+    for backend in ("zero2-local", "zero3-local", "zero3", "fsdp2"):
+        assert training_attention(backend) == "flex_fa4"
+        assert training_attention(backend, saved="flex_fa4") == "flex_fa4"
     assert training_attention("cpu") == "eager"
-    with pytest.raises(ValueError, match="varlen FlashAttention"):
+    with pytest.raises(ValueError, match="requires --attention flex_fa4"):
         training_attention("zero2-local", requested="sdpa")
+    with pytest.raises(ValueError, match="cannot resume attention backend"):
+        training_attention("fsdp2", saved="sdpa")
 
 
 def test_benchmark_retry_preserves_recorded_model_configuration(tmp_path, capsys):

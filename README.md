@@ -102,7 +102,7 @@ provides standard safetensors. NVIDIA verified bitwise equality across all
 [Verification record](https://docs.nvidia.com/nemo/megatron-bridge/latest/models/gpt_oss/gpt-oss-120b.html)
 
 ```bash
-uv sync --locked --python 3.11 --extra zero3 --extra posttrain
+uv sync --locked --python 3.11 --extra zero3 --extra posttrain --extra fa4 --extra fused-loss
 uv run hf download unsloth/gpt-oss-120b-BF16 \
   --revision e7523373bc44b42296b43202e265a1eebf2ee16f \
   --local-dir /scratch/gpt-oss-120b-bf16
@@ -506,7 +506,11 @@ Source parity runs text prompts through the upstream conditional-generation
 model. It loads the original text tensors and head under their published keys
 and leaves the unused image and audio modules on the meta device.
 
-For GPU qualification, use the locked environment with `uv sync --locked --extra zero3 --python 3.11`. Install FlashAttention 2.8.3.post2 for that exact Torch/CUDA build. Test the optional CUDA xIELU extension at commit `2a55f6b9efa64954bf173e63297a2b2f99741b69` and record both installed kernel versions. The Swiss AI recipe supplies the BF16 ZeRO-3 reference. This harness uses Accelerate directly for shared batch scheduling and TRL's pinned chunked NLL implementation for the loss. [Swiss AI fine-tuning recipes](https://github.com/swiss-ai/apertus-finetuning-recipes/tree/fe94ada7eb220bb8831728237a65d550901683bd) · [FlashAttention](https://github.com/Dao-AILab/flash-attention) · [xIELU build instructions](https://github.com/nickjbrowning/XIELU/tree/2a55f6b9efa64954bf173e63297a2b2f99741b69)
+For GPU qualification, install the locked `zero3` and `fa4` extras.
+The harness uses Accelerate for shared batch scheduling and supports
+TRL's chunked NLL and Liger fused loss. The optional fused xIELU
+extension is pinned at commit `2a55f6b9efa64954bf173e63297a2b2f99741b69`.
+[Swiss AI fine-tuning recipes](https://github.com/swiss-ai/apertus-finetuning-recipes/tree/fe94ada7eb220bb8831728237a65d550901683bd) · [xIELU build instructions](https://github.com/nickjbrowning/XIELU/tree/2a55f6b9efa64954bf173e63297a2b2f99741b69)
 
 ```sh
 uv run --no-sync distill qualify --recipe held-balanced \
@@ -725,13 +729,9 @@ requires a numerical report for the selected scope and interval.
 During CUDA qualification, the backward hooks retain only sampled gradient
 values and copy them to the host together after each comparison pass.
 
-Local ZeRO defaults to `torch_varlen`, which uses the FlashAttention kernel
-bundled with PyTorch and requires zero attention dropout. Pass
-`--attention torch_varlen` to `distill qualify` for that local run. A resume
-uses the attention backend recorded in its checkpoint if no override is given.
-The distributed benchmark defaults to `flash_attention_2` with the separate
-extension. Qualify and measure the chosen backend on the target GPU.
-[PyTorch variable-length attention](https://docs.pytorch.org/docs/stable/nn.attention.varlen.html)
+CUDA SFT uses packed FlexAttention with the FlashAttention-4 backend.
+Resume requires the same recorded attention backend. See the [packed SFT
+guide](docs/fa4-sft.md) for hardware and model compatibility.
 
 To compare the fused loss, install the locked `fused-loss` extra alongside
 `zero3`, then run `distill qualify --test-fused-loss` with the same checkpoint
@@ -747,8 +747,7 @@ inherit the saved multiplier.
 On the local RTX 4090, a randomly initialized 1.24B-parameter Apertus
 fixture had four decoder layers, width 4,096, intermediate width 16,384,
 32 query heads, eight key/value heads, and a 65,536-token vocabulary.
-It passed BF16 loss and sampled-gradient checks for packed
-`torch_varlen`, TRL chunked loss, and Liger fused loss. With 3,904 input
+It passed BF16 loss and sampled-gradient checks for the historical packed-loss probe with TRL chunked loss and Liger fused loss. With 3,904 input
 tokens and 1,312 supervised tokens, the following medians cover forward and
 backward. The fixture omits optimizer steps, evaluation, and checkpoint I/O.
 
@@ -996,6 +995,9 @@ fourth microbatch in between. The last report includes the optimizer
 boundary. The option adds no CUDA synchronization.
 
 ## Local synthetic training qualification
+
+See [Apertus 1.5 SFT with FlashAttention-4](docs/fa4-sft.md) for the
+`flex_fa4` backend, long-context workloads, and profiler commands.
 
 Use `distill train --synthetic-packs N --text-checkpoint data/apertus-final-text-1519de0`
 with the pinned final checkpoint. Each pack contains 4,032 synthetic input
@@ -2119,12 +2121,16 @@ uv tool install inspect-ai==0.3.291 \
 ```
 
 Point the runner at an OpenAI-compatible inference server hosting the checkpoint.
-To serve an Apertus text export locally, install the serving extra and start the
-loopback server in a separate terminal:
+To evaluate a local checkpoint, install the serving extra and start the loopback
+server in a separate terminal. The local server supports text evaluation for
+Apertus 1.5, Gemma 4 12B and 31B, GPT-OSS 20B and 120B, and Llama 3.1 70B. The
+checkpoint needs its tokenizer and the chat template used for evaluation.
 
 ```sh
 uv sync --locked --inexact --extra serving
-uv run --no-sync distill serve --checkpoint outputs/4090/weights --continuous-batching
+uv run --no-sync distill serve --checkpoint /scratch/model/weights --model-alias student
+OPENAI_API_KEY=local uv run --no-sync distill benchmark math-500 --model openai/student \
+  --model-base-url http://127.0.0.1:8000/v1 --log-dir outputs/eval/student
 ```
 
 The local server accepts the resolved absolute checkpoint path as its model ID.
@@ -2132,10 +2138,16 @@ Use `--model-alias` when a benchmark requests a fixed model name. The alias
 routes to that checkpoint on both Chat Completions and Responses endpoints.
 `GET /v1/models` reports the pinned model or its alias and can check readiness
 before starting a benchmark.
-CUDA serving uses BF16 and requires the FlashAttention 2 build described above
-when using the default attention backend. With `--continuous-batching`, pass
-`--attention sdpa` to use PyTorch's paged SDPA backend. Adjust the continuous
-batching token cap with `--max-batch-tokens`, and control evaluator concurrency
+CUDA serving defaults to BF16 with PyTorch SDPA. GPT-OSS uses eager attention
+to preserve its learned attention sinks, and its responses use Harmony parsing.
+Use `--device auto` to let Transformers place larger checkpoints across
+devices. This option uses standard generation.
+For tool-use benchmarks, the endpoint must return structured tool calls.
+Use a tool-capable endpoint for Llama 3.1 unless the local tokenizer ships a
+compatible response template.
+
+On supported single-GPU checkpoints, `--continuous-batching` uses paged SDPA.
+Adjust the batching token cap with `--max-batch-tokens`, and control evaluator concurrency
 with `--max-connections` and `--max-samples`.
 Use `--inspect-max-tasks N` with `benchmark` to overlap small Inspect tasks
 that leave model connections idle. Inspect caps each task's active samples
@@ -2146,8 +2158,7 @@ to 2.0 s with the same 18 requests and per-sample scores. The loopback server
 added 0.9 s per response to measure scheduling overlap.
 [Inspect parallelism](https://inspect.aisi.org.uk/parallelism.html)
 Use `--cache-page-size` to tune the KV cache. Smaller pages let paged SDPA
-reuse shorter shared prompt prefixes. FlashAttention 2 requires page sizes
-that are multiples of 256.
+reuse shorter shared prompt prefixes.
 Set `--cache-memory-fraction` to limit the share of remaining GPU memory
 the continuous batcher budgets for its cache and associated buffers.
 Use `--compiled-xielu` to apply the same compiled activation during serving.

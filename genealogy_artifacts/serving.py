@@ -1,13 +1,16 @@
-"""Apertus response formatting for the pinned Transformers server."""
+"""Checkpoint and response handling for the pinned Transformers server."""
 
 import json
 import time
 from contextlib import aclosing
 from copy import copy
+from pathlib import Path
 
 ASSISTANT_END = "<|assistant_end|>"
 TOOLS_END = "<|tools_suffix|>"
 PAGED_SDPA = "paged|sdpa"
+APERTUS_TEXT = "apertus1p5_text"
+GEMMA_MODEL_TYPES = ("gemma4", "gemma4_unified", "gemma4_text", "gemma4_unified_text")
 
 # The Apertus chat template uses one JSON array for parallel calls and can
 # open that array before emitting the closing delimiter for a thought.
@@ -31,6 +34,43 @@ RESPONSE_TEMPLATE = {
         },
         "content": {
             "close": [ASSISTANT_END, "<|inner_suffix|>", "</s>"],
+            "repeats": True,
+            "join": "",
+        },
+    },
+}
+
+# Harmony prompts leave the assistant header open before the channel marker.
+HARMONY_RESPONSE_TEMPLATE = {
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|start|>assistant",
+    "fields": {
+        "thinking": {
+            "open": "<|channel|>analysis<|message|>",
+            "close": ["<|end|>", "<|return|>"],
+            "repeats": True,
+            "join": "",
+        },
+        "tool_calls": {
+            "open_pattern": (
+                r"(?:<\|channel\|>(?:commentary|analysis))? to=functions\."
+                r"(?P<name>[\w-]+)(?:<\|channel\|>(?:commentary|analysis))?[^<]*"
+                r"(?:<\|constrain\|>[^<]*)?<\|message\|>"
+            ),
+            "close": "<|call|>",
+            "repeats": True,
+            "content": "json",
+            "transform": {
+                "type": "function",
+                "function": {"name": "{name}", "arguments": "{content}"},
+            },
+        },
+        "content": {
+            "open": [
+                "<|channel|>final<|message|>",
+                "<|channel|>commentary<|message|>",
+            ],
+            "close": ["<|return|>", "<|end|>", "<|endoftext|>"],
             "repeats": True,
             "join": "",
         },
@@ -106,7 +146,10 @@ def configure_server(
     from transformers.utils.chat_parsing.content_parsers import CONTENT_PARSERS
 
     CONTENT_PARSERS["apertus-tool-calls"] = parse_tool_calls
-    utils._RESPONSE_TEMPLATE_FALLBACKS[("apertus1p5_text",)] = RESPONSE_TEMPLATE
+    templates = utils._RESPONSE_TEMPLATE_FALLBACKS
+    templates[(APERTUS_TEXT,)] = RESPONSE_TEMPLATE
+    templates[("gpt_oss",)] = HARMONY_RESPONSE_TEMPLATE
+    templates[GEMMA_MODEL_TYPES[1:]] = templates[("gemma4",)]
     stream_chunks = utils.response_events_to_chunks
 
     def response_events_to_chunks(events):
@@ -126,7 +169,7 @@ def configure_server(
     utils.response_events_to_chunks = response_events_to_chunks
     started_at = int(time.time())
 
-    class ApertusModelManager(model_manager.ModelManager):
+    class CheckpointModelManager(model_manager.ModelManager):
         def get_gen_models(self, cache_dir=None):
             if self.force_model is None:
                 return super().get_gen_models(cache_dir)
@@ -152,6 +195,12 @@ def configure_server(
             return model
 
         def _validate_args(self):
+            if self.attn_implementation is None:
+                self.attn_implementation = "sdpa"
+            if self.attn_implementation not in {"sdpa", "eager", PAGED_SDPA}:
+                raise ValueError(
+                    f"Unsupported serving attention {self.attn_implementation!r}"
+                )
             if self.attn_implementation != PAGED_SDPA:
                 return super()._validate_args()
             # The pinned server's argument validator omits this backend, but
@@ -163,19 +212,22 @@ def configure_server(
                 self.attn_implementation = PAGED_SDPA
 
         def _load_processor(self, model_id_and_revision, gguf_file=None):
-            # The pinned tokenizer advertises the multimodal processor, while
-            # these exports contain only the text backbone and tokenizer files.
-            if self.force_model and model_id_and_revision == self.process_model_name(
-                self.force_model
+            # These evaluation endpoints use text prompts. The tokenizer can
+            # render them without loading the audio and vision processors.
+            checkpoint = Path(self.force_model) if self.force_model else None
+            if (
+                checkpoint is not None
+                and model_id_and_revision == self.process_model_name(self.force_model)
+                and (config_path := checkpoint / "config.json").is_file()
+                and json.loads(config_path.read_text()).get("model_type")
+                in {APERTUS_TEXT, *GEMMA_MODEL_TYPES}
             ):
-                return AutoTokenizer.from_pretrained(
-                    self.force_model, local_files_only=True
-                )
+                return AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
             return super()._load_processor(model_id_and_revision, gguf_file=gguf_file)
 
-    model_manager.ModelManager = ApertusModelManager
+    model_manager.ModelManager = CheckpointModelManager
 
-    class ApertusBatchManager(utils.CBGenerateManager):
+    class PagedBatchManager(utils.CBGenerateManager):
         def __init__(self, cb_config=None):
             if no_prefix_cache:
                 from transformers import ContinuousBatchingConfig
@@ -207,24 +259,28 @@ def configure_server(
             super().init_cb(model, gen_config)
             self.shared_settings = settings
 
-    utils.CBGenerateManager = ApertusBatchManager
+    utils.CBGenerateManager = PagedBatchManager
 
-    class ApertusGenerationHandler:
+    class CheckpointGenerationHandler:
         def get_processor_inputs_from_messages(self, messages, modality):
             parsed = super().get_processor_inputs_from_messages(messages, modality)
-            return merge_apertus_instructions(parsed)
+            if self.model_type == APERTUS_TEXT:
+                return merge_apertus_instructions(parsed)
+            return parsed
 
         def _resolve_model(self, body):
             if model_alias and body.get("model") == model_alias:
                 body = {**body, "model": self.model_manager.force_model}
             model_id, model, processor = super()._resolve_model(body)
-            tokenizer = getattr(processor, "tokenizer", processor)
-            self.turn_ends = {
-                marker: token_id
-                for marker in (ASSISTANT_END, TOOLS_END)
-                if (token_id := tokenizer.convert_tokens_to_ids(marker)) is not None
-                and token_id != tokenizer.unk_token_id
-            }
+            self.model_type = model.config.model_type
+            if self.model_type == APERTUS_TEXT:
+                tokenizer = getattr(processor, "tokenizer", processor)
+                self.turn_ends = {
+                    marker: token_id
+                    for marker in (ASSISTANT_END, TOOLS_END)
+                    if (token_id := tokenizer.convert_tokens_to_ids(marker)) is not None
+                    and token_id != tokenizer.unk_token_id
+                }
             return model_id, model, processor
 
         def _build_generation_config(self, body, model_generation_config, use_cb=False):
@@ -238,6 +294,8 @@ def configure_server(
             )
             if body.get("temperature") is not None:
                 config.do_sample = config.temperature > 0
+            if self.model_type != APERTUS_TEXT:
+                return config
             stops = config.eos_token_id
             stops = list(stops) if isinstance(stops, (list, tuple)) else [stops]
             markers = [ASSISTANT_END]
@@ -252,8 +310,8 @@ def configure_server(
                 )
             return config
 
-    class ApertusChatCompletionHandler(
-        ApertusGenerationHandler, chat_completion.ChatCompletionHandler
+    class CheckpointChatCompletionHandler(
+        CheckpointGenerationHandler, chat_completion.ChatCompletionHandler
     ):
         async def handle_request(self, body, request_id):
             if not body.get("stream"):
@@ -293,15 +351,17 @@ def configure_server(
                 )
             )
 
-    chat_completion.ChatCompletionHandler = ApertusChatCompletionHandler
+    chat_completion.ChatCompletionHandler = CheckpointChatCompletionHandler
 
-    class ApertusResponseHandler(ApertusGenerationHandler, response.ResponseHandler):
+    class CheckpointResponseHandler(
+        CheckpointGenerationHandler, response.ResponseHandler
+    ):
         async def handle_request(self, body, request_id):
             if "stream" not in body:
                 body = {**body, "stream": False}
             return await super().handle_request(body, request_id)
 
-    response.ResponseHandler = ApertusResponseHandler
+    response.ResponseHandler = CheckpointResponseHandler
 
 
 if __name__ == "__main__":

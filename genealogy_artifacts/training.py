@@ -37,7 +37,7 @@ from transformers import AutoTokenizer, get_scheduler
 from trl.trainer.sft_trainer import _patch_chunked_ce_lm_head
 
 from .adam_moments import FileBackedAdamMoments
-from .attention import TORCH_VARLEN, is_varlen_attention
+from .attention import FLEX_FA4, fa4_runtime
 from .cli_args import HYBRID_CHECKPOINT_SCOPE, SELECTIVE_CHECKPOINT_SCOPES
 from .frozen import frozen_shards, verify_frozen_shards
 from .fused_loss import patch_fused_loss
@@ -157,21 +157,12 @@ def local_reduce_bucket(args, resume_contract=None):
 
 
 def training_attention(backend, requested=None, saved=None):
-    attention = requested if requested is not None else saved
-    if attention is None:
-        if backend == "cpu":
-            attention = "eager"
-        else:
-            attention = (
-                TORCH_VARLEN
-                if backend in (*LOCAL_BACKENDS, "cuda-local")
-                else "flash_attention_2"
-            )
-    if backend == "cpu" and attention != "eager":
-        raise ValueError("CPU checks require --attention eager")
-    if backend != "cpu" and not is_varlen_attention(attention):
-        raise ValueError("Production batching requires a varlen FlashAttention backend")
-    return attention
+    expected = "eager" if backend == "cpu" else FLEX_FA4
+    if saved is not None and saved != expected:
+        raise ValueError(f"This trainer cannot resume attention backend {saved!r}")
+    if requested is not None and requested != expected:
+        raise ValueError(f"{backend} requires --attention {expected}")
+    return expected
 
 
 def local_zero3_subgroup(args, resume_contract):
@@ -1129,12 +1120,17 @@ def setup_accelerator(
                 "Launch local ZeRO with torchrun --standalone --nproc-per-node=1"
             )
         return accelerator
-    if args.backend != "cpu" and accelerator.num_processes != 8:
-        raise ValueError("A production comparison requires an eight-process launch")
-    if args.backend != "cpu" and (
-        not torch.cuda.is_available() or "H100" not in torch.cuda.get_device_name()
-    ):
-        raise ValueError("The production comparison requires H100 GPUs")
+    if args.backend in {"zero3", "fsdp2"}:
+        expected = (
+            DistributedType.DEEPSPEED
+            if args.backend == "zero3"
+            else DistributedType.FSDP
+        )
+        if (
+            accelerator.device.type != "cuda"
+            or accelerator.distributed_type != expected
+        ):
+            raise ValueError(f"Launch {args.backend} with torchrun on a CUDA node")
     return accelerator
 
 
@@ -1734,15 +1730,20 @@ def run_training(args, config, digest):
     weight_digest_requested = getattr(args, "qualification_weight_digest", False)
     if weight_digest_requested and (not synthetic or args.backend != "zero3-local"):
         raise ValueError("A live weight digest requires synthetic local ZeRO-3")
+    position = read_json(Path(args.resume) / "position.json") if args.resume else None
+    saved_contract = position["contract"] if position is not None else None
+    synthetic_context = getattr(args, "synthetic_context", None)
+    if synthetic_context is None:
+        synthetic_context = (saved_contract or {}).get("context", 4096)
+    if synthetic and saved_contract and synthetic_context != saved_contract["context"]:
+        raise ValueError("Cannot change the synthetic context on resume")
     settings = (
-        {"split": "synthetic", "mix": True, "context": 4096}
+        {"split": "synthetic", "mix": True, "context": synthetic_context}
         if synthetic
         else config["recipes"][args.recipe]
     )
     if settings["split"] == "evaluation" or not settings["mix"]:
         raise ValueError("Choose a trained cohort recipe")
-    position = read_json(Path(args.resume) / "position.json") if args.resume else None
-    saved_contract = position["contract"] if position is not None else None
     length_profile = getattr(args, "synthetic_length_profile", None)
     if length_profile is not None and not synthetic:
         raise ValueError("--synthetic-length-profile requires --synthetic-packs")
@@ -2275,6 +2276,11 @@ def run_training(args, config, digest):
     accelerator = setup_accelerator(
         args, local_bucket=bucket, local_subgroup=subgroup, zero3_cache=zero3_cache
     )
+    attention_runtime = (
+        fa4_runtime(accelerator.device) if args.attention == FLEX_FA4 else None
+    )
+    if attention_runtime and accelerator.is_main_process:
+        print("distill.attention " + json.dumps(attention_runtime), flush=True)
     if weight_digest_requested and accelerator.num_processes != 1:
         raise ValueError("A live weight digest requires one local training rank")
     host_grad_add = None
@@ -2377,7 +2383,9 @@ def run_training(args, config, digest):
     packing = getattr(args, "packing", "next-fit")
     pack_start = time.perf_counter()
     if synthetic:
-        data = synthetic_packs(synthetic, args.seed, vocab[1], length_profile)
+        data = synthetic_packs(
+            synthetic, args.seed, vocab[1], length_profile, settings["context"]
+        )
         dataset_sha256 = data.digest
     else:
         data = prepare_packs(
@@ -2795,6 +2803,18 @@ def run_training(args, config, digest):
         else []
     )
     training_step_seconds = []
+    compiler_steps = []
+    if attention_runtime:
+        from torch._dynamo.utils import compilation_time_metrics
+
+        compiler_phases = {
+            "dynamo": "_compile.compile_inner",
+            "backward_inductor": "compile_fx.<locals>.bw_compiler",
+        }
+        compiler_offsets = {
+            stage: len(compilation_time_metrics.get(key, ()))
+            for stage, key in compiler_phases.items()
+        }
     training_phase_seconds = []
     evaluation_seconds = checkpoint_seconds = 0.0
     tokens = Counter()
@@ -2873,6 +2893,14 @@ def run_training(args, config, digest):
             raise RuntimeError(f"Nonfinite loss at optimizer step {step + 1}")
         step_seconds = time.perf_counter() - begin
         training_step_seconds.append(step_seconds)
+        if attention_runtime:
+            compiler_step = []
+            for stage, key in compiler_phases.items():
+                times = compilation_time_metrics.get(key, ())
+                new_times = times[compiler_offsets[stage] :]
+                compiler_step.extend((len(new_times), math.fsum(new_times)))
+                compiler_offsets[stage] = len(times)
+            compiler_steps.append(compiler_step)
         if phase_times:
             if adam_start:
                 # These counters are nested inside the CPU Adam wall time.
@@ -2892,6 +2920,7 @@ def run_training(args, config, digest):
             step_report = {
                 **event,
                 "training_seconds": step_seconds,
+                "input_tokens_per_second": stats["input_tokens"] / step_seconds,
                 "supervised_tokens_per_second": stats["supervised_tokens"]
                 / step_seconds,
                 "useful_mfu": useful_training_flops(work, stats)
@@ -3050,6 +3079,7 @@ def run_training(args, config, digest):
     run_end = time.perf_counter()
     elapsed = run_end - start_time
     peak_allocated = peak_reserved = 0
+    rank_peaks = None
     if accelerator.device.type == "cuda":
         peaks = torch.tensor(
             [
@@ -3060,9 +3090,12 @@ def run_training(args, config, digest):
             ],
             device=accelerator.device,
         )
-        peak_allocated, peak_reserved = (
-            accelerator.gather(peaks).max(dim=0).values.tolist()
-        )
+        gathered_peaks = accelerator.gather(peaks)
+        peak_allocated, peak_reserved = gathered_peaks.max(dim=0).values.tolist()
+        rank_peaks = [
+            {"allocated_bytes": allocated, "reserved_bytes": reserved}
+            for allocated, reserved in gathered_peaks.tolist()
+        ]
     useful = useful_training_flops(work, tokens)
     peak = world * peak_tflops * 1e12
     result = {
@@ -3085,6 +3118,10 @@ def run_training(args, config, digest):
         if training_seconds
         else 0.0,
         "useful_mfu_end_to_end": useful / (peak * elapsed),
+        "input_tokens_per_second_training": (
+            tokens["input_tokens"] / training_seconds if training_seconds else 0
+        ),
+        "input_tokens_per_second_end_to_end": tokens["input_tokens"] / elapsed,
         "supervised_tokens_per_second_end_to_end": tokens["supervised_tokens"]
         / elapsed,
         "supervised_tokens_per_second_training": (
@@ -3140,6 +3177,31 @@ def run_training(args, config, digest):
         result["profiled_step"] = profile_step
         if profile_microbatch is not None:
             result["profiled_microbatch"] = profile_microbatch
+    if attention_runtime:
+        result["attention_runtime"] = attention_runtime
+        gathered = (
+            accelerator.gather(
+                torch.tensor(
+                    compiler_steps, dtype=torch.float64, device=accelerator.device
+                ).unsqueeze(0)
+            ).tolist()
+            if compiler_steps
+            else [[] for _ in range(world)]
+        )
+        result["compiler_by_rank"] = [
+            [
+                {
+                    stage: {"calls": int(count), "seconds": seconds}
+                    for stage, count, seconds in zip(
+                        compiler_phases, values[::2], values[1::2], strict=True
+                    )
+                }
+                for values in steps
+            ]
+            for steps in gathered
+        ]
+    if rank_peaks is not None:
+        result["gpu_memory_by_rank"] = rank_peaks
     if final_weight_digest is not None:
         result["final_weight_sha256"] = final_weight_digest
         result["wall_seconds"]["weight_digest_within_finalization"] = (

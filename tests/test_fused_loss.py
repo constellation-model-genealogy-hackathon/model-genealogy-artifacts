@@ -187,10 +187,8 @@ def test_flash_collation_preserves_sequence_positions_and_sparse_targets(
             {"input_ids": [5, 6], "labels": [-100, 6]},
         ]
     )
-    batch = collate(
-        rows, "cpu", "flash_attention_2", preselect_labels=True, pin_memory=pin_memory
-    )
-    assert calls == [(160, {"device": "cpu", "non_blocking": True})]
+    batch = collate(rows, "cpu", "eager", preselect_labels=True, pin_memory=pin_memory)
+    assert calls == [(144, {"device": "cpu", "non_blocking": True})]
     assert len(allocations) == int(pin_memory)
     expected = {
         "input_ids": [[1, 2, 3, 4, 5, 6]],
@@ -201,11 +199,6 @@ def test_flash_collation_preserves_sequence_positions_and_sparse_targets(
     for key, values in expected.items():
         assert batch[key].is_contiguous()
         torch.testing.assert_close(batch[key], torch.tensor(values, dtype=torch.long))
-    assert batch["cu_seq_lens_q"] is batch["cu_seq_lens_k"]
-    torch.testing.assert_close(
-        batch["cu_seq_lens_q"], torch.tensor([0, 4, 6], dtype=torch.int32)
-    )
-    assert batch["max_length_q"] == batch["max_length_k"] == 4
 
 
 def test_packed_validation_checks_row_boundaries_in_sliced_arrow_batches(monkeypatch):

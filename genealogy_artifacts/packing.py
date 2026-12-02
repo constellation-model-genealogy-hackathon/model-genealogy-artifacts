@@ -8,7 +8,7 @@ from functools import cached_property
 import numpy as np
 import torch
 
-from .attention import is_varlen_attention
+from .attention import FLEX_FA4, fa4_runtime, packed_block_mask
 from .frozen import frozen_batches
 from .recipe import identity
 from .tokenization import IGNORE
@@ -236,24 +236,39 @@ def prepare_packs(
     return PackedData(rows, packs, fingerprint)
 
 
-def synthetic_packs(count, seed, vocab_size, length_profile="short"):
-    """Generate deterministic 4,032-token packs with assistant-only labels."""
-    if length_profile not in {"short", "mixed"}:
+def synthetic_packs(count, seed, vocab_size, length_profile="short", context=4096):
+    """Generate deterministic packed workloads with assistant-only labels."""
+    if length_profile not in {"short", "mixed", "single", "long-target"}:
         raise ValueError(f"Unknown synthetic length profile {length_profile!r}")
+    if context < 128 or (length_profile == "long-target" and context < 33280):
+        raise ValueError("Synthetic context is too short for the requested profile")
     rng = random.Random(seed)
     token_rng = np.random.default_rng(seed)
     rows, packs, lengths = [], [], []
     # Reserve space for a long and a medium sequence in each mixed pack.
-    prefix = ((1280, 2176), (448, 1024)) if length_profile == "mixed" else ()
+    prefix = (
+        ((context * 5 // 16, context * 17 // 32), (context * 7 // 64, context // 4))
+        if length_profile == "mixed"
+        else ()
+    )
     for _ in range(count):
         pack = []
-        remaining = 4032
+        remaining = (
+            4032
+            if context == 4096 and length_profile in {"short", "mixed"}
+            else context
+        )
         while remaining:
             low, high = prefix[len(pack)] if len(pack) < len(prefix) else (128, 318)
             length = min(remaining, rng.randint(low, high))
+            long_target = not pack and length_profile == "long-target"
+            if long_target:
+                length = 33280
+            elif length_profile == "single":
+                length = remaining
             if remaining - length < 128:
                 length = remaining
-            targets = length * 43 // 100
+            targets = 32768 if long_target else length * 43 // 100
             ids = token_rng.integers(
                 256, min(28000, vocab_size), length, dtype=np.int32
             )
@@ -278,21 +293,26 @@ def synthetic_packs(count, seed, vocab_size, length_profile="short"):
 
 
 def collate(
-    rows, device, attention, dummy_token=0, *, preselect_labels=False, pin_memory=False
+    rows,
+    device,
+    attention,
+    dummy_token=0,
+    *,
+    preselect_labels=False,
+    pin_memory=False,
+    sliding_window=None,
 ):
-    """Flatten whole examples and give FlashAttention explicit varlen boundaries."""
-    rows = list(rows or ()) or [{"input_ids": [dummy_token], "labels": [IGNORE]}]
+    """Flatten whole examples and preserve their attention boundaries."""
+    rows = list(rows or ())
+    empty_pack = not rows
+    if empty_pack:
+        rows = [{"input_ids": [dummy_token], "labels": [IGNORE]}]
     lengths = [len(row["input_ids"]) for row in rows]
     total, maximum = sum(lengths), max(lengths)
-    varlen = is_varlen_attention(attention)
     token_planes = 2 if preselect_labels else 3
     token_end = token_planes * total
-    boundary_count = len(rows) + 1
-    # Each int64 slot holds two int32 offsets. Keep the rest int64 for
-    # embedding and loss indexing and transfer the whole batch together.
-    boundary_end = token_end + ((boundary_count + 1) // 2 if varlen else 0)
     loss_capacity = 2 * total if preselect_labels else 0
-    capacity = boundary_end + loss_capacity
+    capacity = token_end + loss_capacity
     pinned = None
     if pin_memory:
         pinned = torch.empty(capacity, device="cpu", dtype=torch.int64, pin_memory=True)
@@ -300,9 +320,7 @@ def collate(
     else:
         staging = np.empty(capacity, dtype=np.int64)
     tokens = staging[:token_end].reshape(token_planes, total)
-    labels = (
-        staging[boundary_end : boundary_end + total] if preselect_labels else tokens[2]
-    )
+    labels = staging[token_end : token_end + total] if preselect_labels else tokens[2]
     positions = np.arange(maximum, dtype=np.int64)
     boundaries = [0]
     for row, length in zip(rows, lengths, strict=True):
@@ -314,16 +332,12 @@ def collate(
         tokens[1, start:end] = positions[:length]
         labels[start:end] = row["labels"]
         boundaries.append(end)
-    if varlen:
-        offsets = staging[token_end:boundary_end].view(np.int32)
-        offsets[-1] = 0  # Initialize the unused slot when the count is odd.
-        offsets[:boundary_count] = boundaries
-    target_end = end = boundary_end
+    target_end = end = token_end
     hidden_span = None
     if preselect_labels:
         selected = np.flatnonzero(labels != IGNORE)
         target_end += len(selected)
-        staging[boundary_end:target_end] = labels[selected]
+        staging[token_end:target_end] = labels[selected]
         # Targets at contiguous positions can use a view of the preceding
         # hidden states. Other targets use explicit predictor positions.
         if len(selected) and selected[-1] - selected[0] + 1 == len(selected):
@@ -340,18 +354,31 @@ def collate(
         batch["loss_hidden_positions"] = (
             hidden_span if hidden_span is not None else packed[target_end:]
         )
-        batch["loss_targets"] = packed[boundary_end:target_end]
+        batch["loss_targets"] = packed[token_end:target_end]
     else:
         batch["labels"] = tokens[2:3]
-    if varlen:
-        cumulative = packed[token_end:boundary_end].view(torch.int32)[:boundary_count]
-        batch.update(
-            cu_seq_lens_q=cumulative,
-            cu_seq_lens_k=cumulative,
-            max_length_q=maximum,
-            max_length_k=maximum,
-        )
-    else:
+    if attention == FLEX_FA4:
+        if empty_pack:
+            batch["empty_pack"] = True
+        else:
+            with torch.autograd.profiler.record_function("distill.fa4_block_mask"):
+                block_size = tuple(fa4_runtime(torch.device(device))["block_size"])
+                full = packed_block_mask(
+                    boundaries, device, block_size, pin_memory=pin_memory
+                )
+                batch["attention_mask"] = full
+                if sliding_window is not None:
+                    batch["attention_mask"] = {
+                        "full_attention": full,
+                        "sliding_attention": packed_block_mask(
+                            boundaries,
+                            device,
+                            block_size,
+                            pin_memory=pin_memory,
+                            window=sliding_window,
+                        ),
+                    }
+    elif attention == "eager":
         # Offline reference for the exact same pack, with an additive block mask.
         mask = torch.full((total, total), float("-inf"), device=device)
         for start, end in zip(boundaries, boundaries[1:]):
@@ -359,4 +386,6 @@ def collate(
                 (end - start, end - start), float("-inf"), device=device
             ).triu(diagonal=1)
         batch["attention_mask"] = mask[None, None]
+    else:
+        raise ValueError(f"Unknown packed attention {attention!r}")
     return batch

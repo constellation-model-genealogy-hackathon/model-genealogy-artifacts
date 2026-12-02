@@ -14,10 +14,11 @@ from uuid import uuid4
 
 import yaml
 
-from .serving import PAGED_SDPA
+from .serving import APERTUS_TEXT, GEMMA_MODEL_TYPES, PAGED_SDPA
 
 TASK_FILE = Path(__file__).with_name("benchmark_tasks.py")
 ARENA_RUNTIME = Path(__file__).with_name("arena_runtime.py")
+SERVING_MODEL_TYPES = {APERTUS_TEXT, "llama", "gpt_oss", *GEMMA_MODEL_TYPES}
 INSPECT_TASKS = {
     "math-500": f"{TASK_FILE}@math_500",
     "omni-math": f"{TASK_FILE}@omni_math",
@@ -61,13 +62,19 @@ def arena_model_name(args):
 def serve_command(args):
     checkpoint = Path(args.checkpoint).resolve(strict=True)
     config = json.loads((checkpoint / "config.json").read_text())
-    if config.get("model_type") != "apertus1p5_text":
-        raise ValueError("Serve requires an Apertus 1.5 text checkpoint")
-    attention = args.attention or (
-        "flash_attention_2" if args.device == "cuda" else "sdpa"
-    )
+    model_type = config.get("model_type")
+    if model_type not in SERVING_MODEL_TYPES:
+        raise ValueError(f"Unsupported model type for local serving: {model_type!r}")
+    attention = args.attention or ("eager" if model_type == "gpt_oss" else "sdpa")
+    if attention not in {"sdpa", "eager", PAGED_SDPA}:
+        raise ValueError(f"Unsupported serving attention {attention!r}")
     if args.continuous_batching and attention == "sdpa":
         attention = PAGED_SDPA
+    if model_type == "gpt_oss" and attention != "eager":
+        raise ValueError(
+            "GPT-OSS requires eager serving attention to preserve "
+            "its learned attention sinks"
+        )
     if attention == PAGED_SDPA and not args.continuous_batching:
         raise ValueError("Paged SDPA requires --continuous-batching")
     command = [
@@ -85,15 +92,19 @@ def serve_command(args):
         "--log-level",
         "info",
         "--dtype",
-        "bfloat16" if args.device == "cuda" else "float32",
+        "float32" if args.device == "cpu" else "bfloat16",
         "--attn-implementation",
         attention,
     ]
     if args.model_alias:
         command[3:3] = ["--model-alias", args.model_alias]
     if adapter := getattr(args, "adapter", None):
+        if model_type != APERTUS_TEXT:
+            raise ValueError("--adapter requires an Apertus 1.5 text checkpoint")
         command[3:3] = ["--adapter", str(Path(adapter).resolve(strict=True))]
     if args.compiled_xielu:
+        if model_type != APERTUS_TEXT:
+            raise ValueError("--compiled-xielu requires an Apertus 1.5 text checkpoint")
         command.insert(3, "--compiled-xielu")
     if args.no_prefix_cache:
         if not args.continuous_batching:
@@ -108,6 +119,10 @@ def serve_command(args):
     if args.continuous_batching:
         if args.device != "cuda":
             raise ValueError("Continuous batching requires the CUDA serving path")
+        if model_type in {"gpt_oss", "gemma4", "gemma4_unified"}:
+            raise ValueError(
+                f"Continuous batching is unavailable for local {model_type} serving"
+            )
         command.append("--continuous-batching")
         if args.max_batch_tokens is not None:
             command.extend(["--cb-max-batch-tokens", str(args.max_batch_tokens)])
@@ -117,8 +132,6 @@ def serve_command(args):
             size = args.cache_page_size
             if size < 4:
                 raise ValueError("--cache-page-size must be at least 4 tokens")
-            if attention.removeprefix("paged|") == "flash_attention_2" and size % 256:
-                raise ValueError("FlashAttention 2 requires a multiple of 256 per page")
             command.extend(["--cb-block-size", str(size)])
     elif args.max_batch_tokens is not None:
         raise ValueError("--max-batch-tokens requires --continuous-batching")
