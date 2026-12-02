@@ -2,6 +2,7 @@
 
 from types import MethodType
 
+from torch.autograd.profiler import record_function
 from torch.distributed.tensor import DTensor
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -71,7 +72,8 @@ def patch_fused_loss(model, kernel=None, *, chunk_multiplier=1):
             # The gather owns its compact tensor, so the decoder output
             # storage can be reclaimed before allocating logits.
             del features
-            total = kernel(weight, hidden, loss_targets, bias=bias).float()
+            with record_function("distill.fused_linear_cross_entropy"):
+                total = kernel(weight, hidden, loss_targets, bias=bias).float()
         else:
             # Preserve gradients on a rank padding the final global batch.
             total = features[0, 0, 0].float() * 0 + weight[0, 0].float() * 0

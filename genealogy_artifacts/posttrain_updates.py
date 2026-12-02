@@ -2,11 +2,15 @@
 
 import math
 from collections import defaultdict
+from contextlib import contextmanager
 from time import perf_counter
 
 import torch
 import torch.nn.functional as F
 
+from .attention import FLEX_FA4, fa4_runtime, register_packed_attention
+from .fused_loss import patch_fused_loss
+from .packing import collate
 from .posttrain_rollouts import padded, rollout
 from .tokenization import IGNORE
 
@@ -87,15 +91,113 @@ def token_logps(
     )
 
 
-def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None):
-    return -token_logps(
-        model,
-        [row.tokens for row in rows],
-        [[label != IGNORE for label in row.labels] for row in rows],
-        tokenizer.pad_token_id,
-        backend=backend,
-        forward=forward,
+def packed_sft_window(config):
+    text = config.get_text_config()
+    if text.model_type in {"gemma4_text", "gemma4_unified_text"} and any(
+        text.per_layer_config[index].head_dim == 512
+        for index, layer in enumerate(text.layer_types)
+        if layer == "full_attention"
+    ):
+        raise ValueError(
+            f"{text.model_type} uses 512-wide global Q/K/V heads. "
+            "The pinned packed FA4 backend cannot train this attention shape."
+        )
+    if text.model_type not in {"apertus1p5_text", "gpt_oss", *SELECTED_HEAD_TYPES}:
+        raise ValueError(f"Packed FA4 SFT does not support {text.model_type}")
+    return (
+        getattr(text, "sliding_window", None)
+        if "sliding_attention" in (getattr(text, "layer_types", None) or ())
+        else None
     )
+
+
+@contextmanager
+def sft_attention(model, *, fused_loss=False):
+    if model.device.type != "cuda":
+        yield
+        return
+    packed_sft_window(model.config)
+    fa4_runtime(model.device)
+    register_packed_attention(FLEX_FA4)
+    previous = model.config._attn_implementation
+    original_forward = model.forward
+    model.set_attn_implementation(FLEX_FA4)
+    try:
+        if model.config._attn_implementation != FLEX_FA4:
+            raise RuntimeError("The model did not select packed FA4")
+        if fused_loss:
+            patch_fused_loss(model)
+        yield
+    finally:
+        if fused_loss:
+            model.forward = original_forward
+        model.set_attn_implementation(previous)
+
+
+def sft_minibatches(rows, width, context, *, example):
+    """Limit each flattened microbatch by examples and total input tokens."""
+    chunk, tokens = [], 0
+    for row in rows:
+        length = len(example(row).tokens)
+        if length > context:
+            raise ValueError(
+                f"SFT example {example(row).key} exceeds configured context"
+            )
+        if chunk and (len(chunk) == width or tokens + length > context):
+            yield chunk
+            chunk, tokens = [], 0
+        chunk.append(row)
+        tokens += length
+    if chunk:
+        yield chunk
+
+
+def packed_sft_batch(model, rows, dummy_token):
+    if model.config._attn_implementation != FLEX_FA4:
+        raise RuntimeError("CUDA SFT requires packed FA4 for forward and backward")
+    return collate(
+        [{"input_ids": row.tokens, "labels": row.labels} for row in rows],
+        model.device,
+        FLEX_FA4,
+        dummy_token,
+        preselect_labels=True,
+        sliding_window=packed_sft_window(model.config),
+    )
+
+
+def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None, dummy_token=0):
+    if model.device.type != "cuda":
+        return -token_logps(
+            model,
+            [row.tokens for row in rows],
+            [[label != IGNORE for label in row.labels] for row in rows],
+            tokenizer.pad_token_id,
+            backend=backend,
+            forward=forward,
+        )
+    batch = packed_sft_batch(model, rows, dummy_token)
+    positions = batch.pop("loss_hidden_positions")
+    targets = batch.pop("loss_targets")
+    forward = model if forward is None else forward
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        if not targets.numel():
+            # Traverse the LM head on exhausted data-parallel ranks as well.
+            return forward(**batch, use_cache=False).logits.reshape(-1)[:0].float()
+        if isinstance(positions, slice):
+            positions = torch.arange(
+                positions.start, positions.stop, device=model.device
+            )
+        logits = forward(**batch, use_cache=False, logits_to_keep=positions).logits
+    return F.cross_entropy(logits[0].float(), targets, reduction="none")
+
+
+def sft_loss_sum(model, tokenizer, rows, *, forward=None, dummy_token=0):
+    if model.device.type != "cuda":
+        return sft_nll(model, tokenizer, rows, forward=forward).sum()
+    forward = model if forward is None else forward
+    batch = packed_sft_batch(model, rows, dummy_token)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        return forward(**batch, use_cache=False, num_items_in_batch=1).loss
 
 
 def update_sft(model, tokenizer, spec, batch, optimizer, params):
@@ -115,11 +217,18 @@ def update_sft(model, tokenizer, spec, batch, optimizer, params):
             label != IGNORE for label in example.labels
         )
     loss = torch.zeros((), device=model.device)
-    for minibatch in slices(batch, spec["micro_batch_size"]):
-        rows = [row for _, row in minibatch]
-        objective = sft_nll(model, tokenizer, rows).sum() / count
-        objective.backward()
-        loss += objective.detach()
+    with sft_attention(model, fused_loss=True):
+        minibatches = sft_minibatches(
+            batch,
+            spec["micro_batch_size"],
+            spec["context"],
+            example=lambda pair: pair[1],
+        )
+        for minibatch in minibatches:
+            rows = [row for _, row in minibatch]
+            objective = sft_loss_sum(model, tokenizer, rows) / count
+            objective.backward()
+            loss += objective.detach()
     norm = torch.nn.utils.clip_grad_norm_(
         params, spec["max_grad_norm"], error_if_nonfinite=True
     )

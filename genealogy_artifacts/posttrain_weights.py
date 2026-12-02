@@ -15,6 +15,7 @@ from transformers import (
     AutoTokenizer,
     GenerationConfig,
     GptOssForCausalLM,
+    LlamaForCausalLM,
 )
 
 from .lora import base_identity, checkpoint_file
@@ -51,7 +52,7 @@ class TensorFiles:
 def read_config(path, *, quantized=False):
     config = AutoConfig.from_pretrained(path, local_files_only=True)
     quantization = getattr(config, "quantization_config", None)
-    supported = {"gpt_oss"} if quantized else {"gpt_oss", "apertus1p5_text"}
+    supported = {"gpt_oss"} if quantized else {"gpt_oss", "apertus1p5_text", "llama"}
     if config.model_type not in supported or (
         (quantization or {}).get("quant_method") != "mxfp4"
         if quantized
@@ -59,7 +60,9 @@ def read_config(path, *, quantized=False):
     ):
         if quantized:
             raise ValueError("Expected a local MXFP4 GPT-OSS checkpoint")
-        raise ValueError("Expected a local BF16 GPT-OSS or Apertus text checkpoint")
+        raise ValueError(
+            "Expected a local BF16 GPT-OSS, Apertus text, or Llama checkpoint"
+        )
     return config
 
 
@@ -193,11 +196,10 @@ def construct_sharded_model(config):
             experts_implementation="grouped_mm",
             attn_implementation="eager",
         )
-    return Apertus1p5TextForCausalLM._from_config(
-        config,
-        dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+    family = (
+        LlamaForCausalLM if config.model_type == "llama" else Apertus1p5TextForCausalLM
     )
+    return family._from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
 
 
 def load_sharded(path, config_dict, *, mesh, activation_checkpointing):

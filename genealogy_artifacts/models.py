@@ -24,7 +24,7 @@ from transformers.models.apertus1p5.modeling_apertus1p5 import (
     Apertus1p5ForConditionalGeneration,
 )
 
-from .attention import TORCH_VARLEN, register_torch_varlen
+from .attention import register_packed_attention
 from .recipe import checksum, identity, new_directory, read_json, write_json
 from .tokenization import load_recipe_tokenizer
 
@@ -109,8 +109,7 @@ def extract_text(source, out, tokenizer, provenance=None):
 
 
 def load_text(path, **kwargs):
-    if kwargs.get("attn_implementation") == TORCH_VARLEN:
-        register_torch_varlen()
+    register_packed_attention(kwargs.get("attn_implementation"))
     model, info = Apertus1p5TextForCausalLM.from_pretrained(
         path, local_files_only=True, output_loading_info=True, **kwargs
     )
@@ -145,8 +144,7 @@ def initialize_zero3_text(path, attention, *, defer_partitions=False):
         or config.tie_word_embeddings
     ):
         raise ValueError("Config-only construction requires untied BF16 ZeRO-3")
-    if attention == TORCH_VARLEN:
-        register_torch_varlen()
+    register_packed_attention(attention)
 
     class DeferredPartitionInit(deepspeed.zero.Init):
         def _partition_param(
@@ -455,15 +453,17 @@ def save_streamed_delivery_weights(
     )
 
 
-def public_files(checkpoint):
-    filenames = {
-        "config.json",
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "chat_template.jinja",
-    }
+def public_files(checkpoint, *, include_tokenizer=True):
+    filenames = {"config.json", "generation_config.json"}
+    if include_tokenizer:
+        filenames.update(
+            {
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "chat_template.jinja",
+            }
+        )
     index = checkpoint / "model.safetensors.index.json"
     if index.is_file():
         filenames.add(index.name)
@@ -643,9 +643,11 @@ def prepare_verified_partition_load(checkpoint, config):
     return identity(receipt), shards
 
 
-def checkpoint_fingerprint(checkpoint, config, official, *, workers=1):
+def checkpoint_fingerprint(
+    checkpoint, config, official, *, workers=1, include_tokenizer=True
+):
     checkpoint = Path(checkpoint)
-    files = list(public_files(checkpoint))
+    files = list(public_files(checkpoint, include_tokenizer=include_tokenizer))
     receipt = checkpoint_receipt(checkpoint, config, files) if official else None
     if workers > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(files))) as pool:

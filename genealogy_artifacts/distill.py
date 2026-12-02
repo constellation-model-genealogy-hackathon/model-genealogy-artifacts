@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .attention import FLEX_FA4
 from .benchmark import (
     TASKS,
     retry_benchmarks,
@@ -26,7 +27,11 @@ def common_training(command, *, synthetic=False):
     command.add_argument("--data", required=not synthetic)
     command.add_argument("--text-checkpoint", required=True)
     command.add_argument("--approved-recipe-sha256", required=not synthetic)
-    command.add_argument("--attention")
+    command.add_argument(
+        "--attention",
+        choices=(FLEX_FA4, "eager"),
+        help="Use packed FlexAttention on CUDA or the eager reference on CPU",
+    )
     command.add_argument("--chunk-size", type=positive, default=256)
     command.add_argument(
         "--compiled-rmsnorm",
@@ -57,7 +62,10 @@ def parser():
     serve.add_argument("--adapter", help="Load a LoRA adapter on its pinned base")
     serve.add_argument("--model-alias")
     serve.add_argument("--port", type=positive, default=8000)
-    serve.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    serve.add_argument(
+        "--device", choices=["cuda", "cpu", "auto"], default="cuda",
+        help="Use auto to let Transformers place model layers across available devices",
+    )
     serve.add_argument("--attention")
     serve.add_argument("--continuous-batching", action="store_true")
     serve.add_argument("--max-batch-tokens", type=positive)
@@ -164,11 +172,16 @@ def parser():
     )
     train.add_argument(
         "--synthetic-length-profile",
-        choices=["short", "mixed"],
+        choices=["short", "mixed", "single", "long-target"],
         help=(
             "Use short sequences or include medium and long sequences "
             "in each qualification pack"
         ),
+    )
+    train.add_argument(
+        "--synthetic-context",
+        type=positive,
+        help="Maximum input tokens per synthetic pack (default 4096)",
     )
     train.add_argument("--save-qualification-state", action="store_true")
     train.add_argument(
@@ -478,10 +491,14 @@ def parser():
         help="Log cumulative timing during long synthetic updates",
     )
     numerical = commands.add_parser("qualify")
-    common_training(numerical)
+    common_training(numerical, synthetic=True)
     lora_options(numerical)
-    numerical.set_defaults(attention="flash_attention_2")
     numerical.add_argument("--examples", type=positive, default=2)
+    numerical.add_argument(
+        "--synthetic-parity",
+        action="store_true",
+        help="Compare deterministic mixed-length token IDs against eager attention",
+    )
     numerical.add_argument("--test-fused-xielu", action="store_true")
     numerical.add_argument("--test-compiled-xielu", action="store_true")
     numerical.add_argument("--test-fused-loss", action="store_true")
@@ -726,7 +743,13 @@ def main():
                 raise ValueError(
                     "Synthetic qualification uses only generated token IDs"
                 )
-            if args.backend not in {"zero2-local", "zero3-local", "cuda-local"}:
+            if args.backend not in {
+                "zero2-local",
+                "zero3-local",
+                "cuda-local",
+                "zero3",
+                "fsdp2",
+            }:
                 raise ValueError(
                     "Synthetic qualification requires a local CUDA backend"
                 )
@@ -737,12 +760,18 @@ def main():
                 raise ValueError(
                     "Use the pinned final Apertus for synthetic qualification"
                 )
+        elif args.command == "qualify" and args.synthetic_parity:
+            if args.recipe or args.data or args.approved_recipe_sha256:
+                raise ValueError("Synthetic parity uses only generated token IDs")
         else:
             require_approval(digest, args.approved_recipe_sha256)
-            if args.command == "train" and args.synthetic_length_profile is not None:
-                raise ValueError(
-                    "--synthetic-length-profile requires --synthetic-packs"
-                )
+            if args.command == "qualify" and not (args.recipe and args.data):
+                raise ValueError("Qualification requires --recipe and --data")
+            if args.command == "train" and (
+                args.synthetic_length_profile is not None
+                or args.synthetic_context is not None
+            ):
+                raise ValueError("Synthetic length options require --synthetic-packs")
             if args.command == "train" and not (args.recipe and args.data):
                 raise ValueError("Cohort training requires --recipe and --data")
         if args.command == "train":
@@ -776,14 +805,22 @@ def main():
             from .models import checkpoint_fingerprint
             from .qualification import qualify
             from .tokenization import load_recipe_tokenizer
-            from .training import read_training_data
+            from .training import read_training_data, training_attention
 
-            _, hashes = load_recipe_tokenizer(config, args.tokenizer_cache)
-            report, dataset_sha256 = read_training_data(
-                args.data, config, digest, args.recipe, hashes
-            )
+            backend = "cpu" if args.device.split(":")[0] == "cpu" else "cuda-local"
+            args.attention = training_attention(backend, args.attention)
+
+            report = dataset_sha256 = None
+            if not args.synthetic_parity:
+                _, hashes = load_recipe_tokenizer(config, args.tokenizer_cache)
+                report, dataset_sha256 = read_training_data(
+                    args.data, config, digest, args.recipe, hashes
+                )
             fingerprint = checkpoint_fingerprint(
-                args.text_checkpoint, config, official=True
+                args.text_checkpoint,
+                config,
+                official=not args.synthetic_parity,
+                include_tokenizer=not args.synthetic_parity,
             )
             write_json(args.report, qualify(args, report, fingerprint, dataset_sha256))
         else:

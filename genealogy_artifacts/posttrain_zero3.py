@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import uuid
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -24,6 +24,7 @@ import requests
 import torch
 import torch.distributed as dist
 
+from .attention import fa4_runtime
 from .lora import base_identity
 from .posttrain import (
     aggregate,
@@ -40,6 +41,7 @@ from .posttrain_cache import (
     tokenizer_path,
 )
 from .posttrain_data import (
+    SFT_KINDS,
     Task,
     source_identity,
     stage_batches,
@@ -59,11 +61,15 @@ from .posttrain_recipe import source_schedule
 from .posttrain_rollouts import eos_ids, request_worker, rollout, sample
 from .posttrain_updates import (
     group_advantages,
+    packed_sft_window,
     rl_minibatches,
     rl_objective,
     rollout_statistics,
     schedule_lr,
     set_policy_scoring_mode,
+    sft_attention,
+    sft_loss_sum,
+    sft_minibatches,
     sft_nll,
     slices,
     token_logps,
@@ -236,17 +242,11 @@ class CollectiveRollouts:
         local, info = distribute_plan(self.mesh, plan, lambda: 0)
         tokens, _, _, _, iterations, dummy = info
         loss = torch.zeros((), dtype=torch.float64, device=self.model.device)
-        for i in range(iterations):
-            if i < len(local):
-                nll = sft_nll(
-                    self.model,
-                    self.tokenizer,
-                    [row for _, row in local[i]],
-                    backend="selected",
-                )
+        with sft_attention(self.model):
+            for i in range(iterations):
+                rows = [row for _, row in local[i]] if i < len(local) else []
+                nll = sft_nll(self.model, self.tokenizer, rows, dummy_token=dummy)
                 loss += nll.double().sum()
-            else:
-                dummy_logps(self.model, self.tokenizer, dummy, self.model)
         dist.all_reduce(loss)
         if self.mesh.rank == 0:
             return sft_metrics(tasks, loss.item(), tokens)
@@ -287,7 +287,14 @@ def sft_plan(batch, spec, world):
         targets += count
     width = spec["micro_batch_size"]
     ordered = sorted(batch, key=lambda pair: len(pair[1].tokens), reverse=True)
-    local = [list(slices(ordered[i::world], width)) for i in range(world)]
+    local = [
+        list(
+            sft_minibatches(
+                ordered[i::world], width, spec["context"], example=lambda pair: pair[1]
+            )
+        )
+        for i in range(world)
+    ]
     if not targets:
         raise ValueError("Supervised batch has no next-token labels")
     return (
@@ -363,53 +370,60 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
     model = engine.module
     losses, norms = [], []
     backward_seconds = optimizer_seconds = 0.0
-    if iterations:
-        if rl:
-            set_policy_scoring_mode(model)
-        else:
-            model.train()
-        old = [None] * len(minibatches)
-        for _ in range(stage.get("update_epochs", 1)):
-            loss = torch.zeros((), device=model.device)
-            start = perf_counter()
-            for index in range(iterations):
-                engine.set_gradient_accumulation_boundary(index == iterations - 1)
-                if index >= len(minibatches):
-                    objective = (
-                        dummy_logps(model, tokenizer, dummy_token, engine).sum() * 0
+    with (
+        nullcontext() if rl or not iterations else sft_attention(model, fused_loss=True)
+    ):
+        if iterations:
+            if rl:
+                set_policy_scoring_mode(model)
+            else:
+                model.train()
+            old = [None] * len(minibatches)
+            for _ in range(stage.get("update_epochs", 1)):
+                loss = torch.zeros((), device=model.device)
+                start = perf_counter()
+                for index in range(iterations):
+                    engine.set_gradient_accumulation_boundary(index == iterations - 1)
+                    if index >= len(minibatches):
+                        objective = (
+                            dummy_logps(model, tokenizer, dummy_token, engine).sum() * 0
+                            if rl
+                            else sft_loss_sum(
+                                model,
+                                tokenizer,
+                                [],
+                                forward=engine,
+                                dummy_token=dummy_token,
+                            )
+                        )
+                    elif rl:
+                        objective, old[index] = rl_objective(
+                            model,
+                            tokenizer,
+                            stage,
+                            minibatches[index],
+                            old[index],
+                            forward=engine,
+                        )
+                    else:
+                        rows = [row for _, row in minibatches[index]]
+                        objective = sft_loss_sum(model, tokenizer, rows, forward=engine)
+                    engine.backward(
+                        objective * (mesh.world / tokens), scale_wrt_gas=False
                     )
-                elif rl:
-                    objective, old[index] = rl_objective(
-                        model,
-                        tokenizer,
-                        stage,
-                        minibatches[index],
-                        old[index],
-                        forward=engine,
-                    )
-                else:
-                    rows = [row for _, row in minibatches[index]]
-                    objective = sft_nll(
-                        model,
-                        tokenizer,
-                        rows,
-                        backend="selected",
-                        forward=engine,
-                    ).sum()
-                engine.backward(objective * (mesh.world / tokens), scale_wrt_gas=False)
-                loss += objective.detach() / tokens
-            torch.cuda.synchronize()
-            backward_seconds += perf_counter() - start
-            start = perf_counter()
-            engine.step()
-            torch.cuda.synchronize()
-            optimizer_seconds += perf_counter() - start
-            norm = float(engine.get_global_grad_norm())
-            if not torch.isfinite(torch.tensor(norm)):
-                raise FloatingPointError("ZeRO-3 gradient norm is nonfinite")
-            dist.all_reduce(loss)
-            losses.append(loss.item())
-            norms.append(norm)
+                    loss += objective.detach() / tokens
+                torch.cuda.synchronize()
+                backward_seconds += perf_counter() - start
+                start = perf_counter()
+                engine.step()
+                torch.cuda.synchronize()
+                optimizer_seconds += perf_counter() - start
+                norm = float(engine.get_global_grad_norm())
+                if not torch.isfinite(torch.tensor(norm)):
+                    raise FloatingPointError("ZeRO-3 gradient norm is nonfinite")
+                dist.all_reduce(loss)
+                losses.append(loss.item())
+                norms.append(norm)
     if not rl and (not losses or not np.isfinite(losses[0])):
         raise FloatingPointError(
             "ZeRO-3 SFT has zero supervised tokens or nonfinite NLL"
@@ -621,7 +635,15 @@ def run_contract(recipe, world, recorded_workers=None):
         "environment_workers": workers,
         "runtime": packages,
         "implementation": {
-            file.name: checksum(file) for file in sorted(files.glob("posttrain*.py"))
+            file.name: checksum(file)
+            for file in sorted(
+                [
+                    *files.glob("posttrain*.py"),
+                    files / "attention.py",
+                    files / "packing.py",
+                    files / "fused_loss.py",
+                ]
+            )
         },
     }
 
@@ -888,6 +910,17 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     import deepspeed
 
     started = perf_counter()
+    if any(stage["kind"] == "sft" for stage in recipe.stages) or any(
+        recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations
+    ):
+        from transformers import AutoConfig
+
+        packed_sft_window(
+            AutoConfig.from_pretrained(
+                recipe.model["checkpoint"], local_files_only=True
+            )
+        )
+        fa4_runtime(torch.device("cuda", torch.cuda.current_device()))
     deepspeed.init_distributed(dist_backend="nccl")
     pointer = path / "resume-zero3.json"
     owner = path / ".zero3-run.json"
