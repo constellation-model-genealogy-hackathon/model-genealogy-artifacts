@@ -1,5 +1,6 @@
 """Agentic verifier, receipt ordering, and recovery regressions."""
 
+import argparse
 import ast
 import json
 import os
@@ -9,9 +10,13 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from genealogy_artifacts import judge_queue
+from genealogy_artifacts.agentic import cli
+from genealogy_artifacts.agentic.export import trajectories
 from genealogy_artifacts.agentic.ledger import (
     TEACHERS,
     create_ledger,
+    event,
     inventory,
     open_ledger,
     read_events,
@@ -30,6 +35,7 @@ from genealogy_artifacts.agentic.sources import (
     xlam_target,
 )
 from genealogy_artifacts.agentic.workers import LoggedTurn, Worker, WorkerError
+from genealogy_artifacts.judge_policy import MODEL
 from genealogy_artifacts.recipe import canonical, identity
 
 TOOL = {
@@ -106,6 +112,115 @@ def response(n=3):
             }
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        ({"type": "choice", "choice": "pass", "confidence": 0.15}, "accepted"),
+        ({"type": "choice", "choice": "fail"}, "judge_rejected"),
+        ({"type": "refusal"}, "judge_refusal"),
+    ],
+)
+def test_knowledge_decisions_gate(tmp_path, monkeypatch, answer, outcome):
+    target = {"role": "assistant", "tool_calls": [CALL], "content": ""}
+    [(ordinal, start, reference)] = knowledge_targets(
+        {"messages": [USER, target], "tools": [TOOL]}
+    )
+    assert ordinal == 1
+    task = {
+        "source": "knowledge-agent",
+        "partition": "primary",
+        "upstream_id": "synthetic-upstream",
+        "family": "synthetic-family",
+        "id": "synthetic-task",
+        "prompt_sha256": normalized_prompt(start["messages"]),
+        "start": start,
+    }
+    manifest = {"version": 1, "tasks": [task]}
+    held_out = {"version": 1, "families": [], "upstream_ids": [], "prompt_sha256": []}
+    references = {task["id"]: reference}
+    spec = SOURCE_SPEC | {
+        "manifest_sha256": identity(manifest),
+        "held_out_sha256": identity(held_out),
+        "references_sha256": identity(references),
+    }
+    path = tmp_path / "ledger.sqlite"
+    create_ledger(
+        path,
+        spec,
+        identity(spec),
+        [task],
+        references,
+        material=(manifest, held_out, references),
+    )
+    raw = response()
+    msg = raw["choices"][0]["message"]
+    msg["tool_calls"].append(tool_call("sum_values", {"n": 4}, "call-2"))
+    msg["content"] = "I will compute that."
+
+    def unexpected_teacher_request(*_):
+        pytest.fail("Judging a committed reply must not resend the teacher request")
+
+    with closing(open_ledger(path)) as db:
+        ep = db.execute("SELECT * FROM episodes WHERE teacher='large'").fetchone()
+        assert run_episode(db, spec, ep, lambda *_: raw) == "judge_pending"
+        assert run_episode(db, spec, ep, unexpected_teacher_request) == "judge_pending"
+        assert list(trajectories(db, spec)) == []
+        if outcome == "judge_refusal":
+            # Model a previously rejected trace which is explicitly regraded.
+            db.execute(
+                "DELETE FROM events WHERE episode=? AND kind='judge_pending'",
+                (ep["id"],),
+            )
+            event(db, ep["id"], "verdict", {"success": False})
+
+    parser = argparse.ArgumentParser()
+    cli.add_commands(parser)
+    args = [
+        "judge-knowledge",
+        "--ledger",
+        str(path),
+        "--approved-spec-sha256",
+        identity(spec),
+        "--max-calls",
+        "1",
+        "--max-usd",
+        "1",
+    ]
+    if outcome == "judge_refusal":
+        args.append("--regrade-existing")
+    preview = cli.dispatch(parser.parse_args(args))
+    assert preview["eligible"] == 1
+    assert list(tmp_path.glob("*.knowledge-decisions.sqlite")) == []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    sent = []
+
+    def send(row):
+        body = json.loads(row["body"])
+        sent.append(body)
+        data = body["input"][0]["content"][0]["data"]
+        assert len(data["candidate_turns"][0]["tool_calls"]) == 2
+        assert len(data["recorded_turn"]["calls"]) == 1
+        assert "reasoning_details" not in data["candidate_turns"][0]
+        assert [c["value"] for c in body["questions"][0]["choices"]] == ["pass", "fail"]
+        receipt = {"model": MODEL, "answers": [{"name": "verdict", **answer}]}
+        return "done", {"http": 200, "body": receipt}, 0, 0.1
+
+    monkeypatch.setattr(judge_queue, "request", send)
+    argv = [*args, "--approved-judge-policy-sha256", preview["judge_policy_sha256"]]
+    assert cli.dispatch(parser.parse_args(argv))["judge_outcomes"] == {outcome: 1}
+    cli.dispatch(parser.parse_args(argv))
+    assert len(sent) == 1
+    [queue] = tmp_path.glob("*.knowledge-decisions.sqlite")
+    assert queue.stat().st_mode & 0o777 == 0o600
+    with closing(open_ledger(path)) as db:
+        history = read_events(db, ep["id"])
+        if outcome == "judge_refusal":
+            assert history[-1][0] == "judge_pending"
+        else:
+            assert history[-1][1]["judge_outcome"]["verdict"] == answer["choice"]
+        assert len(list(trajectories(db, spec))) == int(outcome == "accepted")
 
 
 def test_logged_sources_keep_reference_outside_prefix(dolci):

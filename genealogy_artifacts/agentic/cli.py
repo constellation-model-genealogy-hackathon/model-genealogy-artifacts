@@ -12,6 +12,7 @@ import requests
 
 from ..recipe import identity, read_json, require_approval
 from .export import freeze
+from .knowledge_judge import judge_knowledge
 from .ledger import (
     TEACHERS,
     approved_roster,
@@ -32,7 +33,7 @@ from .ledger import (
 
 def add_commands(parser):
     commands = parser.add_subparsers(dest="agentic_command", required=True)
-    for name in ("plan", "run", "status", "freeze"):
+    for name in ("plan", "run", "status", "freeze", "judge-knowledge"):
         command = commands.add_parser(name)
         command.add_argument("--ledger", type=Path, required=True)
         if name == "plan":
@@ -44,6 +45,14 @@ def add_commands(parser):
             inputs = command.add_mutually_exclusive_group()
             inputs.add_argument("--offline-replies", type=Path)
             inputs.add_argument("--reconcile-receipts", type=Path)
+        elif name == "judge-knowledge":
+            command.add_argument("--approved-spec-sha256", required=True)
+            command.add_argument("--approved-judge-policy-sha256")
+            command.add_argument("--max-calls", type=int, required=True)
+            command.add_argument("--max-usd", type=float, required=True)
+            command.add_argument("--workers", type=int, default=1)
+            command.add_argument("--seconds", type=int, default=120)
+            command.add_argument("--regrade-existing", action="store_true")
         elif name == "freeze":
             command.add_argument("--out", type=Path, required=True)
             command.add_argument(
@@ -85,6 +94,7 @@ def status(db):
         SELECT source, COUNT(DISTINCT family) FROM (
             SELECT p.source, p.family FROM episodes p JOIN events e ON e.episode=p.id
             WHERE e.kind='verdict' AND json_extract(e.body,'$.success')=1
+            AND e.seq=(SELECT MAX(z.seq) FROM events z WHERE z.episode=p.id)
             GROUP BY p.source,p.family,json_extract(p.task,'$.id')
             HAVING COUNT(DISTINCT p.teacher)=?
         ) GROUP BY source
@@ -143,6 +153,22 @@ def dispatch(args):
             (raw,) = db.execute("SELECT spec FROM config").fetchone()
             spec = strict_json(raw)
             require_approval(identity(spec), args.approved_spec_sha256)
+            if args.agentic_command == "judge-knowledge":
+                if not 0 < args.seconds <= 3600:
+                    raise ValueError("Judge runtime must be between 1 and 3600 seconds")
+                result = judge_knowledge(
+                    path,
+                    db,
+                    spec,
+                    approved_roster(db, spec),
+                    workers=concurrency(args.workers),
+                    max_calls=args.max_calls,
+                    max_usd=args.max_usd,
+                    seconds=args.seconds,
+                    approved_policy=args.approved_judge_policy_sha256,
+                    regrade_existing=args.regrade_existing,
+                )
+                return {**status(db), **result}
             episodes = approved_roster(
                 db, spec, verify_sources=not args.reconcile_receipts
             )

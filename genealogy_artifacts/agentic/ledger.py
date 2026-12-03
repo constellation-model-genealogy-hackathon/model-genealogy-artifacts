@@ -15,6 +15,7 @@ import httpx
 import requests
 
 from ..campaign_transport import auth, retry_after
+from ..judge_policy import KNOWLEDGE_AGENT
 from ..recipe import canonical, checksum, identity, read_json, require_approval
 from ..responses import bounded_json
 from .sources import (
@@ -63,6 +64,8 @@ def implementation_pin():
     root = Path(__file__).parent
     dependencies = (
         "campaign_transport.py",
+        "judge_policy.py",
+        "judge_queue.py",
         "recipe.py",
         "responses.py",
         "frozen.py",
@@ -714,6 +717,8 @@ def run_episode(
     history = read_events(db, key)
     if history and history[-1][0] == "verdict":
         return "finished"
+    if history and history[-1][0] == "judge_pending":
+        return "judge_pending"
     if history and history[-1][0] == "request":
         return "ambiguous_request"
     if history and history[-1][0] == "settlement" and history[-1][1]["raw"] is None:
@@ -872,6 +877,9 @@ def run_episode(
 
             if result.get("unexecuted"):
                 verdict = {"success": False, "disposition": "post_terminal_calls"}
+            elif episode["source"] == KNOWLEDGE_AGENT:
+                event(db, key, "judge_pending", {"kind": KNOWLEDGE_AGENT})
+                return "judge_pending"
             else:
                 verdict = worker.call("grade")
             if (

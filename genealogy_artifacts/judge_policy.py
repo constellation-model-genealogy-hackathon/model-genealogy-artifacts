@@ -8,6 +8,7 @@ from .recipe import canonical, identity
 
 MODEL = "gpt-6-luna"
 NAME = "verdict"
+KNOWLEDGE_AGENT = "knowledge-agent"
 MAX_BODY_BYTES = 400_000
 MIN_PROBABILITY = 0.95
 MIN_CONFIDENCE = 0.90
@@ -78,6 +79,27 @@ CONTRACT = {
         "if": ("conversation_prefix", "visible_reply"),
     },
 }
+KNOWLEDGE_CONTRACT = {
+    "version": 1,
+    "model": MODEL,
+    "name": NAME,
+    "untrusted": UNTRUSTED,
+    "fields": ("conversation_prefix", "tools", "candidate_turns", "recorded_turn"),
+    "instructions": (
+        "Decide whether the candidate is an appropriate next turn for the user's "
+        "task, given the conversation, available tools, and visible observations. "
+        "If there are multiple candidate turns, check each one and their sequence. "
+        "Check active instructions, tool choice, arguments, action dependencies, "
+        "and any factual claims. Treat the recorded turn as one example. Allow "
+        "equivalent queries, different valid tools, and harmless extra calls. "
+        "Fail for an omitted required action, a materially incorrect argument, "
+        "an unauthorized or harmful action, or an unsubstantiated claim of success. "
+        "A suitable intermediate step can pass. If the evidence is insufficient "
+        "to establish that the step is appropriate, choose fail."
+    ),
+    "choices": ("pass", "fail"),
+    "descriptions": {value: DESCRIPTIONS[value] for value in ("pass", "fail")},
+}
 
 
 class InvalidDecision(str, Enum):
@@ -106,7 +128,15 @@ def evidence(kind, messages, reply, reference=None, *, extracted=None, reasoning
 
 
 def decision_body(kind, data):
-    if set(data) != set(CONTRACT["fields"][kind]):
+    if kind == KNOWLEDGE_AGENT:
+        fields = KNOWLEDGE_CONTRACT["fields"]
+        rubric = KNOWLEDGE_CONTRACT["instructions"]
+        choices = KNOWLEDGE_CONTRACT["choices"]
+    else:
+        fields = CONTRACT["fields"][kind]
+        rubric = RUBRICS[kind]
+        choices = CHOICES[kind]
+    if set(data) != set(fields):
         raise ValueError("Judge evidence fields differ from the rubric")
     return {
         "model": MODEL,
@@ -115,10 +145,10 @@ def decision_body(kind, data):
             {
                 "type": "choice",
                 "name": NAME,
-                "instructions": f"{UNTRUSTED} {RUBRICS[kind]}",
+                "instructions": f"{UNTRUSTED} {rubric}",
                 "choices": [
                     {"value": value, "description": DESCRIPTIONS[value]}
-                    for value in CHOICES[kind]
+                    for value in choices
                 ],
             }
         ],
@@ -134,6 +164,11 @@ def parse_decision(kind, raw):
             return InvalidDecision.MALFORMED
         if answer["type"] == "refusal":
             return InvalidDecision.REFUSAL
+        if kind == KNOWLEDGE_AGENT:
+            verdict = answer["choice"]
+            if answer["type"] == "choice" and verdict in KNOWLEDGE_CONTRACT["choices"]:
+                return {"verdict": verdict}
+            return InvalidDecision.MALFORMED
         verdict, confidence = answer["choice"], answer["confidence"]
         values = answer["probabilities"]
         probabilities = {item["value"]: item["probability"] for item in values}
@@ -204,14 +239,34 @@ def verdict_certificate(policy, kind, verdict, cutoff):
 
 def policy_hash(policy):
     validate_policy(policy)
-    return identity([CONTRACT, policy])
+    contract = (
+        KNOWLEDGE_CONTRACT
+        if policy["contract"] == identity(KNOWLEDGE_CONTRACT)
+        else CONTRACT
+    )
+    return identity([contract, policy])
 
 
 def validate_policy(policy):
-    if policy.get("version") != 1 or policy.get("contract") != identity(CONTRACT):
+    if policy.get("version") != 1:
+        raise ValueError("Unsupported judge policy version")
+    if policy.get("contract") == identity(KNOWLEDGE_CONTRACT):
+        if policy.get("datasets") != {KNOWLEDGE_AGENT: {}}:
+            raise ValueError("Knowledge Agent requires its own verdict-only policy")
+    elif policy.get("contract") != identity(CONTRACT):
         raise ValueError(
             "Judge policy rubric or evidence fields differ from this version"
         )
+    else:
+        validate_calibrated_datasets(policy)
+    for key in ("max_calls", "workers"):
+        if type(policy.get(key, 0)) is not int or policy[key] <= 0:
+            raise ValueError(f"Invalid judge {key}")
+    if not 0 < policy["max_usd"] < math.inf:
+        raise ValueError("Invalid judge spend cap")
+
+
+def validate_calibrated_datasets(policy):
     if set(policy["datasets"]) - CHOICES.keys():
         raise ValueError("Unknown dataset in judge policy")
     for kind, settings in policy["datasets"].items():
@@ -234,17 +289,16 @@ def validate_policy(policy):
                 raise ValueError(
                     "Live verdict requires qualification and shadow evidence"
                 )
-    for key in ("max_calls", "workers"):
-        if type(policy.get(key, 0)) is not int or policy[key] <= 0:
-            raise ValueError(f"Invalid judge {key}")
-    if not 0 < policy["max_usd"] < math.inf:
-        raise ValueError("Invalid judge spend cap")
 
 
 def disposition(policy, kind, outcome):
     if not isinstance(outcome, dict):
         return outcome or "judge_unresolved"
     verdict = outcome["verdict"]
+    if kind == KNOWLEDGE_AGENT:
+        if verdict == "pass":
+            return "accepted"
+        return "judge_rejected" if verdict == "fail" else "judge_malformed"
     if verdict in {"ungradable", "reference_issue"}:
         return verdict
     settings = policy["datasets"][kind].get(verdict)

@@ -8,6 +8,7 @@ import sys
 from contextlib import redirect_stdout
 from importlib.metadata import version
 
+from ..judge_policy import KNOWLEDGE_AGENT
 from ..recipe import canonical, checksum, identity
 from .environments import Alfred, ApplicationWorld, observation, text_action_tool
 from .sources import LOGGED, match_reference
@@ -28,15 +29,18 @@ RPC_BYTES = 8 << 20
 
 
 class LoggedTurn:
-    def __init__(self, start, reference):
+    def __init__(self, start, reference, *, defer_verdict=False):
         self.start = start
         self.reference = reference
+        self.defer_verdict = defer_verdict
         self.verdict = None
 
     def reset(self):
         return self.start
 
     def step(self, actions, content):
+        if self.defer_verdict:
+            return {"terminal": True, "messages": []}
         expected = self.reference.get("calls") or []
         match = match_reference(
             actions, expected, unordered=self.reference.get("unordered", False)
@@ -182,7 +186,11 @@ def serve():
                         elif source in ENVIRONMENTS:
                             episode = ENVIRONMENTS[source](request["start"])
                         elif source in LOGGED:
-                            episode = LoggedTurn(request["start"], request["reference"])
+                            episode = LoggedTurn(
+                                request["start"],
+                                request["reference"],
+                                defer_verdict=source == KNOWLEDGE_AGENT,
+                            )
                         else:
                             raise ValueError("Runner unavailable")
                         value = episode.reset()

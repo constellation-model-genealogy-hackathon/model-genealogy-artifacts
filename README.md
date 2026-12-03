@@ -2411,10 +2411,27 @@ posttrain student-recipe.yaml --prepare-sft-cache prepared-cache
 
 The first `plan` command previews the spec digest in read-only mode.
 Version 1 specs bind the canonical task, exclusion and reference digests. The
-logged reference sidecar stays private to the worker. An offline run also binds
-the fixture reply digest. Replies are keyed by teacher, task ID and turn ordinal
-as `large/task-id/0`. ScienceWorld requires `scienceworld==1.2.3`, its pinned JAR,
-and Java. The fixture used OpenJDK 11.
+teacher receives the conversation prefix and available tool schemas. An offline
+run also binds the fixture reply digest. Replies are keyed by teacher, task ID
+and turn ordinal as `large/task-id/0`. ScienceWorld requires
+`scienceworld==1.2.3`, its pinned JAR, and Java. The fixture used OpenJDK 11.
+
+Knowledge Agent records complete teacher replies as `judge_pending`. Its
+Decisions rubric checks whether the candidate is an appropriate next step.
+Equivalent tool calls and harmless extras can pass. Only a valid binary
+`pass` enters the trainer export, regardless of confidence.
+
+```sh
+synth agentic judge-knowledge --ledger run.sqlite --approved-spec-sha256 "$approval" \
+  --max-calls 32 --max-usd 1
+```
+
+This previews the Decisions policy digest and eligible reply count. Pass that
+digest as `--approved-judge-policy-sha256` to run the bounded queue. Rerunning
+with the same policy reuses its stored decisions. To reassess a previously
+graded cohort, use `--regrade-existing` on a private working ledger copy. The
+command leaves the original verdict in the event history and never sends a
+teacher request.
 
 In canary mode the exact approval binds the implementation hash, manifest,
 source revisions, each task's normalized prompt and schema hashes, provider
