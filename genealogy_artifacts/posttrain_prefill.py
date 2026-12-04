@@ -42,7 +42,7 @@ def prefix_parents(snapshots, prompts):
                 lengths.append(size)
                 break
         else:
-            return {}, []
+            lengths.append(0)
     return groups, lengths
 
 
@@ -79,7 +79,7 @@ def selected_prefix_cache(config, groups, lengths, prefix, device):
                     .index_select(0, rows.to(buffer.device))
                     .to(device)
                 )
-                if len(sources) == 1:
+                if len(sources) == 1 and rows.numel() == len(lengths):
                     combined = selected
                 else:
                     if combined is None:
@@ -117,6 +117,15 @@ class PromptPrefill:
         self.past = None
         del snapshots
         self.reused_tokens = 0
+        if groups and 0 in lengths:
+            # A fresh row attends only its suffix. Reusing other rows helps only
+            # if the longest padded suffix takes less work than a fresh prefill.
+            tail_width = max(len(p) - n for p, n in zip(prompts, lengths, strict=True))
+            if (
+                tail_width >= max(map(len, prompts))
+                or max(lengths) + tail_width > model.config.max_position_embeddings
+            ):
+                groups.clear()
         if not groups:
             ids, mask = padded(prompts, pad_id, model.device, left=True)
             positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)

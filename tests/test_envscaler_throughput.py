@@ -1236,3 +1236,30 @@ def test_interleaved_prefix_cache_combines_parents_from_two_waves(family):
     _, reference = PromptPrefill()(model, [a[0] + (29,)], 0)
     assert history.reused_tokens == 0
     torch.testing.assert_close(logits, reference)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_prefill_reuses_a_cached_row_next_to_a_fresh_episode(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    history = PromptPrefill(batches=2)
+    parent = tuple(range(3, 18))
+    history(model, [parent, (33, 31, 29)], 0)
+    prompts = [(4, 3, 2), parent + (8, 9), parent + (11,)]
+    actual, logits = history(model, prompts, 0)
+    expected, reference = PromptPrefill()(model, prompts, 0)
+    assert history.reused_tokens == 2 * len(parent)
+    torch.testing.assert_close(logits, reference, atol=3e-5, rtol=1e-4)
+    for row, prompt in enumerate(prompts):
+        for cached, fresh in zip(actual.layers, expected.layers, strict=True):
+            if cached.is_initialized:
+                n = min(len(prompt), cached.keys.size(2))
+                for field in ("keys", "values"):
+                    torch.testing.assert_close(
+                        getattr(cached, field)[row, :, -n:],
+                        getattr(fresh, field)[row, :, -n:],
+                        atol=3e-5,
+                        rtol=1e-4,
+                    )
