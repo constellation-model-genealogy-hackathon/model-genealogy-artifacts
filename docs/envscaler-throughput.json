@@ -5642,8 +5642,8 @@
           }
         ],
         "mirror_sha256": [
-          "cc7bf057b4dfb8e85e67cb6ca3c880f12a31b6bd4e2fca0d653bc8b76fa8d552",
-          "6fbc2ca3e617c09e68a7f2519add4b86f40019c11abfba3af8c47a66107ebaac"
+          "0dd05cc33970654767b190958d03e0e62d712acbb2e5ab7564d48da5471f04de",
+          "ae13b1c0b15d5bc490694d9b2543f7ad260fbf7ba03f9a62c105c52394fd22fe"
         ],
         "rollout_parameter_flops_estimate": 242452917630660096,
         "parameter_mfu_through_last_generation_estimate": 0.07033156217278085
@@ -5681,8 +5681,8 @@
           }
         ],
         "mirror_sha256": [
-          "d2e33f5ef2ac92f6abd0259c77030df4963a560e596154f6c8dc00c6c1fa91b9",
-          "82f13f5efd8124795b7e1ae117df237a5eee0837fe2f67ceae2791ecadaefb21"
+          "e1944a115ec1140826f8b6ef55840b7e0de5b1cf4903c686e70024f85cd60d68",
+          "10e32c638f9e00d60475f2ed747218bcc0bd06f9a50ec818dc90530d576e02a0"
         ],
         "rollout_parameter_flops_estimate": 30680288193230848,
         "parameter_mfu_through_last_generation_estimate": 0.018545580304479174
