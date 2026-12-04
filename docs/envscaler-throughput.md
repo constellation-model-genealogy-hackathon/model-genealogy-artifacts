@@ -183,7 +183,7 @@ python -m pytest -q tests/test_envscaler_throughput.py
 python scripts/benchmark_envscaler.py kernels --compare-fp8
 ```
 
-For the Gemma four-worker qualification, launch the identical repaired worker in four processes and tunnel their loopback ports to 18869–18872 on the GPU node. The following commands reproduce the fixed-work decoder comparison and a full native timing fixture. The primary endpoint defaults to port 18869. Set `SLIDING` to the backend recorded for the trial and `ROLLOUT_BATCH` and `SCORE_BATCH` to its recorded widths.
+For the Gemma four-worker qualification, launch the identical repaired worker in four processes and tunnel their loopback ports to 18869–18872 on the GPU node. The following commands reproduce the fixed-work decoder comparison and a full native timing fixture. The primary endpoint defaults to port 18869. The Gemma 12B H200 trial uses `SLIDING=grouped`, `ROLLOUT_BATCH=32`, and `SCORE_BATCH=8`. Set `STUDENT=gemma-12b` for offline receipt verification. The 31B fixture uses widths 16 and 4 and `STUDENT=gemma-31b`.
 
 ```bash
 python scripts/benchmark_rl_decode.py "$MODEL" --batch 32 --prompt 1024 \
@@ -191,13 +191,15 @@ python scripts/benchmark_rl_decode.py "$MODEL" --batch 32 --prompt 1024 \
 python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" \
   outputs/qualification/gemma.yaml --template "$qual/qualification.yaml" \
   --steps 3 --decode cuda_graph_pipelined --scoring packed \
+  --action-format gemma_native_or_json --lookup-tokens 8 \
   --gemma-sliding "$SLIDING" --rollout-batch "$ROLLOUT_BATCH" --score-batch "$SCORE_BATCH" \
   --worker-replica http://127.0.0.1:18870 --worker-replica http://127.0.0.1:18871 \
   --worker-replica http://127.0.0.1:18872
 torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
   outputs/qualification/gemma.yaml outputs/qualification/gemma
 python scripts/benchmark_envscaler.py verify outputs/qualification/gemma \
-  --template "$qual/qualification.yaml" --hourly 22.130372807 --bf16-tflops-per-gpu 989
+  --template "$qual/qualification.yaml" --hourly 22.130372807 --bf16-tflops-per-gpu 989 \
+  --action-format gemma_native_or_json
 ```
 
 On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
