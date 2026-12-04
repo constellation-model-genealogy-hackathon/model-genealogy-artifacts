@@ -1514,3 +1514,61 @@ def test_live_receipts_require_consecutive_published_updates(tmp_path):
     write_receipt(tmp_path / "qualification-stopped.json", {"step": 2})
     with pytest.raises(ValueError, match="early-stop"):
         observed_steps(tmp_path, 3)
+
+
+def test_long_padded_append_retains_exact_final_sliding_windows():
+    from genealogy_artifacts.posttrain_prefill import AppendCache
+
+    cache = AppendCache(
+        Gemma4TextConfig(
+            num_hidden_layers=2,
+            sliding_window=7,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+    )
+    prefix, lengths = 9, [19, 1, 8]
+    complete = torch.arange(3 * 2 * 25 * 4).reshape(3, 2, 25, 4)
+    seed = complete[:, :, :6]
+    cache.sliding[0] = ([seed], [-seed])
+    cache.retain_final_windows(prefix, lengths, prefix + max(lengths))
+    assert 0 not in cache.sliding
+    windows = cache.final_windows[0]
+    for start in range(6, 25, 4):
+        part = complete[:, :, start : start + 4]
+        cache.store_chunk(windows, part, -part, prefix - 6 + start)
+    k, v, offset = windows
+    assert offset == prefix - 6 and k.size(2) == v.size(2) == 6
+    for i, length in enumerate(lengths):
+        expected = complete[i, :, length : length + 6]
+        torch.testing.assert_close(k[i], expected, rtol=0, atol=0)
+        torch.testing.assert_close(v[i], -expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 Gemma suffix prefill")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_gemma_long_suffix_windows_match_previous_batched_kv(family, monkeypatch):
+    from genealogy_artifacts.posttrain_prefill import AppendCache, PromptPrefill
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    base = [tuple(3 + i % 51 for i in range(n)) for n in (55, 96, 71)]
+    prompts = [
+        row + tuple(4 + i % 48 for i in range(n))
+        for row, n in zip(base, (591, 3, 132), strict=True)
+    ]
+
+    def prefill():
+        history = PromptPrefill()
+        history(model, base, 0)
+        return history(model, prompts, 0)
+
+    actual, actual_logits = prefill()
+    with monkeypatch.context() as patch:
+        patch.setattr(AppendCache, "retain_final_windows", lambda *args: None)
+        reference, reference_logits = prefill()
+    torch.testing.assert_close(actual_logits, reference_logits, rtol=0, atol=0)
+    for layer, expected in zip(actual.layers, reference.layers, strict=True):
+        torch.testing.assert_close(layer.keys, expected.keys, rtol=0, atol=0)
+        torch.testing.assert_close(layer.values, expected.values, rtol=0, atol=0)
+        assert layer.get_seq_length() == expected.get_seq_length()
+    assert not actual.final_windows and not actual.window_slices

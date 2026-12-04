@@ -13,9 +13,56 @@ class AppendCache(DynamicCache):
     def __init__(self, config):
         super().__init__(config=config)
         self.sliding = {}
+        self.final_windows = {}
+        self.window_slices = {}
+
+    def retain_final_windows(self, prefix, tail_lengths, width):
+        # A long right-padded append needs different final KV slots per row.
+        # Save just those slots as each chunk arrives. Keeping every append's
+        # K/V until the end costs sequence-length storage on sliding layers.
+        self.ends = [prefix + n for n in tail_lengths]
+        self.chunk_start = prefix
+        for idx in list(self.sliding):
+            keep = min(width, self.layers[idx].sliding_window - 1)
+            if max(tail_lengths) <= keep:
+                continue
+            keys, values = self.sliding.pop(idx)
+            seed_k, seed_v = keys[0], values[0]
+            offset = prefix - seed_k.size(2)
+            shape = (*seed_k.shape[:2], keep, seed_k.size(3))
+            windows = (seed_k.new_empty(shape), seed_v.new_empty(shape), offset)
+            self.final_windows[idx] = windows
+            self.store_chunk(windows, seed_k, seed_v, offset)
+
+    def store_chunk(self, windows, keys, values, start):
+        out_k, out_v, offset = windows
+        keep = out_k.size(2)
+        key = (keep, offset, start, keys.size(2))
+        if key not in self.window_slices:
+            spans = []
+            for row, end in enumerate(self.ends):
+                first = end - keep
+                if start == offset and first < offset:
+                    # Match the reference gather's clamp on left padding.
+                    spans.append((row, 0, 0, offset - first, True))
+                lo, hi = max(first, start), min(end, start + keys.size(2))
+                if lo < hi:
+                    spans.append((row, lo - first, lo - start, hi - lo, False))
+            self.window_slices[key] = spans
+        for row, dest, src, count, repeat in self.window_slices[key]:
+            stop = src + (1 if repeat else count)
+            out_k[row, :, dest : dest + count].copy_(keys[row, :, src:stop])
+            out_v[row, :, dest : dest + count].copy_(values[row, :, src:stop])
 
     def update(self, key_states, value_states, layer_idx, *args, **kwargs):
-        if layer_idx in self.sliding:
+        if layer_idx in self.final_windows:
+            self.store_chunk(
+                self.final_windows[layer_idx],
+                key_states,
+                value_states,
+                self.chunk_start,
+            )
+        elif layer_idx in self.sliding:
             keys, values = self.sliding[layer_idx]
             keys.append(key_states)
             values.append(value_states)
@@ -210,6 +257,8 @@ class PromptPrefill:
         past = selected_prefix_cache(model.config, groups, lengths, prefix, device)
         groups.clear()
         tails = [p[length:] for p, length in zip(prompts, lengths, strict=True)]
+        width = max(map(len, prompts))
+        past.retain_final_windows(prefix, list(map(len, tails)), width)
         ids, tail_mask = padded(tails, pad_id, device)
         self.padded_tokens += ids.numel()
         mask = torch.cat((prefix_mask, tail_mask), dim=-1)
@@ -220,6 +269,7 @@ class PromptPrefill:
         for begin in range(0, ids.size(1), 512):
             end = min(begin + 512, ids.size(1))
             rows = [i for i, at in enumerate(last) if begin <= at < end]
+            past.chunk_start = prefix + begin
             inputs = dict(
                 input_ids=ids[:, begin:end],
                 position_ids=positions[:, begin:end],
@@ -251,10 +301,14 @@ class PromptPrefill:
             softcap = model.config.final_logit_softcapping
             if softcap is not None:
                 logits = (logits / softcap).tanh() * softcap
-        width = max(map(len, prompts))
+        past.window_slices.clear()
         ends = prefix + torch.tensor([len(t) for t in tails], device=device)
         for i, layer in enumerate(past.layers):
             if not layer.is_initialized:
+                continue
+            if i in past.final_windows:
+                layer.keys, layer.values, _ = past.final_windows.pop(i)
+                layer.cumulative_length = width
                 continue
             keep = width
             offset = 0
