@@ -319,3 +319,43 @@ def test_two_logical_hosts_rollout_checkpoint_and_rigid_restore(tmp_path):
         nprocs=4,
         start_method="fork",
     )
+
+
+def test_scoring_weight_cache_respects_byte_budget_and_releases_on_failure():
+    model = torch.nn.Module()
+    model.weights = torch.nn.ParameterList(
+        torch.nn.Parameter(torch.zeros(n, dtype=dtype))
+        for n, dtype in [
+            (4, torch.bfloat16),
+            (24, torch.bfloat16),
+            (2, torch.float32),
+            (2, torch.bfloat16),
+        ]
+    )
+    for weight in model.weights:
+        weight.ds_numel = weight.numel()
+        weight.ds_active_sub_modules = set()
+    releases = []
+    offload = SimpleNamespace(partition_all_parameters=lambda: releases.append(True))
+    engine = SimpleNamespace(
+        module=model, optimizer=SimpleNamespace(parameter_offload=offload)
+    )
+
+    with pytest.raises(LookupError, match="injected"):
+        with zero.cached_scoring_weights(engine, 12):
+            assert [bool(w.ds_active_sub_modules) for w in model.weights] == [
+                True,
+                False,
+                False,
+                True,
+            ]
+            with pytest.raises(RuntimeError, match="already active"):
+                with zero.cached_scoring_weights(engine, 12):
+                    pass
+            raise LookupError("injected scoring error")
+    assert releases == [True]
+    assert all(not w.ds_active_sub_modules for w in model.weights)
+
+    with zero.cached_scoring_weights(engine, 1):
+        assert all(not w.ds_active_sub_modules for w in model.weights)
+    assert releases == [True]

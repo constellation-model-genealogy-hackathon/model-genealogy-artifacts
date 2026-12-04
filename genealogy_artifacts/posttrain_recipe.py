@@ -146,6 +146,7 @@ def validate_stage(step, datasets):
                 "rollout_response_quantum",
                 "score_pack_tokens",
                 "score_best_fit",
+                "score_weight_cache_bytes",
                 "compile_policy_loss",
                 "fused_global_backward",
                 "rollout_prompt_lookup_tokens",
@@ -476,6 +477,10 @@ def validate_stage(step, datasets):
             del step["rollout_decode"]
         if step["logprob_backend"] not in ("dense", "selected", "packed"):
             raise ValueError("logprob_backend must be dense, selected or packed")
+        if "score_weight_cache_bytes" in step:
+            integer(step["score_weight_cache_bytes"], "score_weight_cache_bytes")
+            if step["logprob_backend"] != "packed":
+                raise ValueError("Caching scoring weights requires packed GRPO scoring")
         if "score_best_fit" in step and (
             type(step["score_best_fit"]) is not bool
             or step["logprob_backend"] != "packed"

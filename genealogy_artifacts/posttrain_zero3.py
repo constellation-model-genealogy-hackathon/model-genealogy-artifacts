@@ -845,6 +845,35 @@ def tool_seconds(sampler):
     return sampler.adapter.tool_seconds if sampler.adapter else 0.0
 
 
+@contextmanager
+def cached_scoring_weights(engine, limit):
+    """Hold unchanged ZeRO views across backward rounds up to a per-GPU byte limit."""
+    if not limit:
+        yield
+        return
+
+    # ZeRO releases a fetched BF16 view after its last active consumer. Module
+    # IDs are nonnegative. This extra consumer lasts for one scoring epoch.
+    consumer = -1
+    retained = []
+    for param in engine.module.parameters():
+        size = param.ds_numel * param.element_size()
+        if param.dtype == torch.bfloat16 and size <= limit:
+            if consumer in param.ds_active_sub_modules:
+                raise RuntimeError("Scoring weight cache is already active")
+            retained.append(param)
+            limit -= size
+    try:
+        for param in retained:
+            param.ds_active_sub_modules.add(consumer)
+        yield
+    finally:
+        for param in retained:
+            param.ds_active_sub_modules.discard(consumer)
+        if retained:
+            engine.optimizer.parameter_offload.partition_all_parameters()
+
+
 def update(engine, mesh, tokenizer, stage, minibatches, info):
     tokens, counts, reasons, update_tokens, iterations, dummy_token = info
     rl = stage["kind"] == "rl"
@@ -870,46 +899,55 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
             for _ in range(stage.get("update_epochs", 1)):
                 loss = torch.zeros((), device=model.device)
                 start = perf_counter()
-                for index in range(iterations):
-                    engine.set_gradient_accumulation_boundary(index == iterations - 1)
-                    if index >= len(minibatches):
-                        if packed_rl:
-                            objective = sft_nll(
+                with cached_scoring_weights(
+                    engine, stage.get("score_weight_cache_bytes", 0)
+                ):
+                    for index in range(iterations):
+                        engine.set_gradient_accumulation_boundary(
+                            index == iterations - 1
+                        )
+                        if index >= len(minibatches):
+                            if packed_rl:
+                                objective = sft_nll(
+                                    model,
+                                    tokenizer,
+                                    [],
+                                    forward=engine,
+                                    dummy_token=dummy_token,
+                                ).sum()
+                            elif rl:
+                                objective = (
+                                    dummy_logps(
+                                        model, tokenizer, dummy_token, engine
+                                    ).sum()
+                                    * 0
+                                )
+                            else:
+                                objective = sft_loss_sum(
+                                    model,
+                                    tokenizer,
+                                    [],
+                                    forward=engine,
+                                    dummy_token=dummy_token,
+                                )
+                        elif rl:
+                            objective, old[index] = rl_objective(
                                 model,
                                 tokenizer,
-                                [],
+                                stage,
+                                minibatches[index],
+                                old[index],
                                 forward=engine,
-                                dummy_token=dummy_token,
-                            ).sum()
-                        elif rl:
-                            objective = (
-                                dummy_logps(model, tokenizer, dummy_token, engine).sum()
-                                * 0
                             )
                         else:
+                            rows = [row for _, row in minibatches[index]]
                             objective = sft_loss_sum(
-                                model,
-                                tokenizer,
-                                [],
-                                forward=engine,
-                                dummy_token=dummy_token,
+                                model, tokenizer, rows, forward=engine
                             )
-                    elif rl:
-                        objective, old[index] = rl_objective(
-                            model,
-                            tokenizer,
-                            stage,
-                            minibatches[index],
-                            old[index],
-                            forward=engine,
+                        engine.backward(
+                            objective * (mesh.world / tokens), scale_wrt_gas=False
                         )
-                    else:
-                        rows = [row for _, row in minibatches[index]]
-                        objective = sft_loss_sum(model, tokenizer, rows, forward=engine)
-                    engine.backward(
-                        objective * (mesh.world / tokens), scale_wrt_gas=False
-                    )
-                    loss += objective.detach() / tokens
+                        loss += objective.detach() / tokens
                 torch.cuda.synchronize()
                 backward_seconds += perf_counter() - start
                 start = perf_counter()
@@ -1539,6 +1577,7 @@ def preflight(
     async_rl=False,
     writes_checkpoints=True,
     share_cpu_grad=False,
+    score_weight_cache_bytes=0,
 ):
     if not writes_checkpoints and (needs_restore or committed_bytes or extra_exports):
         raise ValueError("A resume or export requires checkpoint workspace")
@@ -1594,7 +1633,8 @@ def preflight(
             host_peak += 12 * total * mesh.local_world + (
                 2 * total * mesh.local_world if extra_exports else 0
             )
-        gpu_floor = gpu_bytes + gpu_transient
+        scoring_cache = min(score_weight_cache_bytes, 2 * total * mesh.world)
+        gpu_floor = gpu_bytes + gpu_transient + scoring_cache
         large = total * mesh.world >= 100_000_000_000
         topology = gpu_topology(devices)
         if len(topology) != mesh.local_world:
@@ -1615,6 +1655,7 @@ def preflight(
             "bf16_parameter_shard_device": "cpu" if cpu_shards else "cuda",
             "gpu_state_bytes_per_rank": gpu_bytes,
             "gpu_collective_bytes_per_rank": gpu_transient,
+            "scoring_weight_cache_bytes_per_rank": scoring_cache,
             "zero3_overlap_comm": zero.get("overlap_comm", False),
             "zero3_prefetch_elements": zero.get("stage3_prefetch_bucket_size", 0),
             "host_bytes_required": host_peak,
@@ -1947,6 +1988,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             needs_restore=bool(start or state.get("initial_save")),
             async_rl=async_rl,
             share_cpu_grad=optimizer_placement == "cpu_shared_grad",
+            score_weight_cache_bytes=stage.get("score_weight_cache_bytes", 0),
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()

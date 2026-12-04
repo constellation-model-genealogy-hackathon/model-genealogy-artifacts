@@ -128,6 +128,8 @@ def fixture(args):
         )
     if args.session_batch is not None:
         stage["rollout_session_batch_size"] = args.session_batch
+    if getattr(args, "score_weight_cache_bytes", None) is not None:
+        stage["score_weight_cache_bytes"] = args.score_weight_cache_bytes
     if getattr(args, "score_best_fit", False):
         stage["score_best_fit"] = True
     if args.score_pack_tokens is not None:
@@ -605,6 +607,7 @@ def verify(args):
         "rollout_session_batch_size",
         "score_pack_tokens",
         "score_best_fit",
+        "score_weight_cache_bytes",
         "rollout_prompt_lookup_tokens",
         "rollout_lookup_backend",
         "rollout_lookup_rows",
@@ -967,6 +970,10 @@ def main():
         choices=("transformers", "cuda_graph", "cuda_graph_pipelined", "vllm"),
         default="transformers",
     )
+    f.add_argument(
+        "--score-weight-cache-bytes", type=int, help="BF16 scoring weight cache per GPU"
+    )
+
     f.add_argument(
         "--score-best-fit",
         action="store_true",
