@@ -202,6 +202,9 @@ def benchmark(args):
         if midpoint_published():
             raise Finished("qualification midpoint published")
         input_tokens = sum(map(len, prompts))
+        sampler = getattr(kwargs.get("custom_generate"), "__self__", None)
+        decode_metrics = getattr(sampler, "metrics", {})
+        before = decode_metrics.copy()
         started = perf_counter()
         result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
         with lock:
@@ -209,6 +212,9 @@ def benchmark(args):
             native_terminals = calls["terminal"]
         emit(
             "generation",
+            decode_metrics={
+                key: value - before.get(key, 0) for key, value in decode_metrics.items()
+            },
             native_steps_so_far=native_steps,
             native_terminals_so_far=native_terminals,
             episodes=len(prompts),
