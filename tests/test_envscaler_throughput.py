@@ -2294,6 +2294,22 @@ def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_orde
     )
 
 
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+def test_live_reference_uses_one_forward_for_unequal_prefixes(family):
+    from scripts.qualify_gemma_served_policy import batched_reference, reference
+
+    model = student(family).train()
+    prompts = [[4, 9], [3, 8, 10, 7, 11, 5], [19]]
+    expected = reference(model, prompts)
+    calls = []
+    with model.register_forward_hook(lambda *_: calls.append(1)):
+        actual = batched_reference(model, prompts)
+    assert calls == [1] and model.training
+    for (before_ids, before), (after_ids, after) in zip(expected, actual, strict=True):
+        assert before_ids == after_ids
+        torch.testing.assert_close(before, after, rtol=1e-5, atol=1e-5)
+
+
 def test_served_policy_check_rejects_stale_scores_with_identical_argmax(monkeypatch):
     from scripts.qualify_gemma_served_policy import compare, rollout
 

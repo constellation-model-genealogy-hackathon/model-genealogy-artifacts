@@ -49,6 +49,36 @@ def reference(model, prefixes=None):
     return rows
 
 
+@torch.no_grad()
+def batched_reference(model, prefixes):
+    """Score one final position per prefix with one ZeRO parameter traversal."""
+    from genealogy_artifacts.posttrain_rollouts import padded
+
+    training = model.training
+    try:
+        model.eval()
+        inputs, mask = padded(
+            prefixes, model.config.pad_token_id or 0, model.device, left=True
+        )
+        positions = (mask.cumsum(-1) - 1).clamp_min(0)
+        scores = (
+            model(
+                input_ids=inputs,
+                attention_mask=mask,
+                position_ids=positions,
+                logits_to_keep=1,
+                use_cache=False,
+            )
+            .logits[:, -1]
+            .float()
+            .log_softmax(-1)
+            .cpu()
+        )
+        return list(zip(prefixes, scores.unbind(0), strict=True))
+    finally:
+        model.train(training)
+
+
 def compare(
     client, url, rows, *, full_vocab=False, distributions=False, temperature=0.8
 ):
@@ -171,7 +201,7 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
                 return ids
 
             prefixes = mesh.root(load_prefixes)
-            native_rows = mesh.all(lambda: reference(model, prefixes))
+            native_rows = mesh.all(lambda: batched_reference(model, prefixes))
         original_push(mesh, model, client, url, version)
 
     def run(controller, batch, spec, seed, url, **kwargs):
