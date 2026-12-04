@@ -73,12 +73,14 @@ Apertus generated 482,325 action tokens and completed 768 native resets and clos
 
 With 64 episodes per GPU, four pinned workers accepted the initial native sessions and all four GPUs generated the first wave. The next wave exhausted H200 memory before the first optimizer update. Rank 0 had 135.0 GiB allocated by Torch, with 2.41 GiB free for a 2.54 GiB allocation. The 32-episode-per-GPU qualification preserves the same global 256-episode update and context limits.
 
+A second 32-row trial spread four samples from each prompt to each of two replicas and kept prefixes on GPU when memory permitted. Its first update took **355.0 s** with 162,883 generated tokens, 517 rollout tokens/s, 459 end-to-end tokens/s, 82.0 GiB peak, 2.16% end-to-end MFU and 14.80% scoring MFU. The slowest replica finished generation 200.7 s after the fastest, with one trajectory repeatedly generating about 685 tokens. The trainer dispatched 622 tool responses before the wave finished. It completed the optimizer update with nine mixed groups and gradient norm 0.2325. Qualification stopped at that receipt.
+
 ## Readiness in the requested order
 
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
 | Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Waiting for Apertus. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Full-size fixed-work comparison underway on four H200s. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
@@ -96,6 +98,8 @@ Long multi-turn prefixes stay on GPU while available device memory covers the tr
 A gathered inference forward temporarily suspends the ZeRO parameter coordinator and DeepSpeed's training throughput timer. The timer begins synchronizing CUDA after the second optimizer step. Restoring the original engine and parameter hooks before scoring allows each subsequent rollout to capture a graph and each policy update to use the normal ZeRO partition lifecycle.
 
 With `--decode cuda_graph_pipelined`, EOS-complete responses can start their native turn while another row in the same batch is still decoding. The trainer drains outstanding requests before advancing a trajectory or closing a session. Each executor thread reuses its HTTP connection across episodes. A native EnvScaler session stays bound to its original sandbox through its session ID. On the Japan H200 node, a persistent qualification worker connection took a median 174 ms for an identity query. Opening a new connection took 328–564 ms in the same probe.
+
+An optional `--session-batch 64 --rollout-batch 32` opens 64 native sessions per replica while decoding at most 32 rows at once. Each turn regroups surviving trajectories. The trainer retains each episode’s own session, turn count, token limit, seed and global result index.
 
 The pinned sandbox admits 128 simultaneous sessions. An optional `--worker-replica URL` supplies another loopback endpoint for the same worker. Every endpoint must present the recipe's full worker fingerprint before rollout. The trainer assigns the endpoints to ranks in round-robin order. A qualification using four such sandboxes can try 64 concurrent episodes per GPU with the original 32 prompts and eight samples per prompt.
 
@@ -119,6 +123,8 @@ Moving the portable gather to the CPU writer cut its foreground pause by 62%. It
 ## Qualification spend
 
 Vast instance `64027241` was released on December 4, 2026. At 08:27 UTC the provider had posted **$25.95 of the $64.00 authorization**, leaving $38.05. The itemization is $24.606 for compute, $0.908 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.49 across the two authorizations.
+
+The RL qualification budget is $200. As of 09:53 UTC the provider had posted **$51.42** across both RL rentals, including $25.47 on the active four-H200 node. Engaging allocations have zero rental cost.
 
 ## Reproduction
 

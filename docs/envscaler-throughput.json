@@ -766,6 +766,64 @@
           "max_rank_exposed_environment_seconds": 26.932276368988823
         }
       ]
+    },
+    "apertus-resident": {
+      "student": "apertus-8b",
+      "node_gpus": 4,
+      "gpu": "NVIDIA H200 SXM",
+      "run": "apertus-resident",
+      "cutoff_seconds": 218.61816466794915,
+      "node_usd_per_hour": 22.130372807,
+      "completed_updates": 1,
+      "reason_stopped": "First complete update exceeded the economic ceiling. Resources moved to Gemma 12B after the optimizer receipt.",
+      "steps": [
+        {
+          "step": 1,
+          "seconds": 354.95840343999953,
+          "rollout_seconds": 315.01225924299797,
+          "scoring_seconds": 33.472315291000996,
+          "optimizer_seconds": 3.9504796159999387,
+          "seconds_to_last_generation_by_rank": [
+            111.51509160099886,
+            312.2439573419979,
+            148.1008545199984,
+            119.01508610000019
+          ],
+          "last_generation_spread_seconds": 200.72886574099903,
+          "rollout_action_tokens_s": 517.0687654868484,
+          "end_to_end_action_tokens_s": 458.8791205432976,
+          "episodes_per_hour": 2596.360562444841,
+          "peak_allocated_gib": 82.00025987625122,
+          "native_episodes": 256,
+          "resets": 256,
+          "closes": 256,
+          "worker_steps": 317,
+          "reservation_calls": 0,
+          "early_response_dispatches": 622,
+          "mixed_reward_groups": 9,
+          "mean_reward": 0.1453515625,
+          "grad_norm": 0.23254719376564026,
+          "new_prefill_tokens": 460172,
+          "action_tokens": 162883,
+          "scored_transcript_tokens": 379292,
+          "end_to_end_parameter_mfu": 0.02159213120271573,
+          "scoring_parameter_mfu": 0.1479584651674777,
+          "below_budget_cutoff": false,
+          "max_rank_exposed_environment_seconds": 22.893278844003362,
+          "prefix_kv_offloads_by_rank": [
+            1,
+            1,
+            2,
+            2
+          ],
+          "prefix_kv_offload_bytes_by_rank": [
+            24434966528,
+            27590131712,
+            53118107648,
+            51347062784
+          ]
+        }
+      ]
     }
   },
   "repaired_worker_h200_limits": {
@@ -781,5 +839,27 @@
       "additional_allocation_gib": 2.54,
       "free_gib_at_failure": 2.41
     }
+  },
+  "current_rl_qualification_spending": {
+    "as_of_utc": "2026-12-04T09:53:36.323480+00:00",
+    "paid_provider": "Vast.ai",
+    "instance": "64038604",
+    "original_rl_authorization_usd": 64,
+    "current_rl_campaign_cap_usd": 200,
+    "resource_released": false,
+    "elapsed_hours": 1.1359231888585621,
+    "rate_usd_per_hour": 22.130372807017547,
+    "estimated_compute_and_disk": 25.13840364957618,
+    "provider_posted_usd": {
+      "total": 25.472,
+      "gpu": 24.234,
+      "disk": 0.784,
+      "bwd": 0.45,
+      "bwu": 0.004
+    },
+    "prior_rl_posted_usd": 25.948,
+    "current_rl_posted_usd": 51.42,
+    "free_engaging_usd": 0,
+    "previous_separate_gemma_qualification_usd": 40.544
   }
 }
