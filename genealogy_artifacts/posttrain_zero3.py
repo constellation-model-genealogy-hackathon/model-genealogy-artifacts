@@ -87,7 +87,7 @@ from .tokenization import IGNORE
 
 
 def engine_config(stage, world, placement="cpu"):
-    return {
+    config = {
         "train_micro_batch_size_per_gpu": 1,
         "gradient_accumulation_steps": 1,
         "train_batch_size": world,
@@ -114,6 +114,12 @@ def engine_config(stage, world, placement="cpu"):
             "pipeline_loading_checkpoint": True,
         },
     }
+    if stage.get("zero3_cpu_parameter_shards"):
+        config["zero_optimization"]["offload_param"] = {
+            "device": "cpu",
+            "pin_memory": True,
+        }
+    return config
 
 
 class Mesh:
@@ -192,7 +198,7 @@ class Mesh:
 
 
 @contextmanager
-def gathered_rollout(engine):
+def gathered_rollout(engine, parameters=None):
     from deepspeed import zero
 
     offload = engine.optimizer.parameter_offload
@@ -207,7 +213,8 @@ def gathered_rollout(engine):
         *offload.forward_hooks,
         *offload.backward_hooks,
     ]
-    with zero.GatheredParameters(engine.module.parameters()), ExitStack() as restore:
+    parameters = engine.module.parameters() if parameters is None else parameters
+    with zero.GatheredParameters(parameters), ExitStack() as restore:
         for handle in handles:
             hooks = handle.hooks_dict_ref()
             if hooks is None or handle.id not in hooks:
@@ -226,6 +233,65 @@ def _inactive_zero_hook(*args):
 
 def rollout_weight_context(engine, mesh, stage):
     """Gather the live ZeRO weights once while HF generates an RL batch."""
+    if stage.get("rollout_backend") == "tensor_parallel_envscaler":
+        from .posttrain_graph_decode import gemma_rollout_pointwise
+        from .posttrain_tensor_rollout import tensor_partitions, tensor_views
+
+        def tensor_plan():
+            matrices, kv, groups, shared = tensor_partitions(
+                engine.module, mesh.rank, mesh.world
+            )
+            columns = [
+                linear.weight.ds_tensor.nbytes for linear, axis in matrices if axis == 1
+            ]
+            required = (
+                sum(p.ds_numel * p.element_size() for p in shared)
+                + sum(columns)
+                + 2 * max(columns)
+            )
+            if torch.cuda.mem_get_info()[0] < required:
+                raise ValueError(
+                    "Insufficient free VRAM for tensor-parallel Gemma weights"
+                )
+            return matrices, kv, groups, shared
+
+        matrices, kv, groups, shared = mesh.all(tensor_plan)
+
+        @contextmanager
+        def tensor_weights():
+            fused = (
+                gemma_rollout_pointwise(engine.module)
+                if stage.get("rollout_fused_pointwise")
+                else nullcontext()
+            )
+            with (
+                gathered_rollout(engine, shared),
+                tensor_views(matrices, kv, groups, mesh.world),
+                fused,
+            ):
+                yield engine
+
+        return tensor_weights()
+    if stage.get("rollout_backend") == "expert_parallel_envscaler":
+        from .posttrain_expert_rollout import expert_partitions, expert_views
+
+        def partition():
+            modules, shared, first = expert_partitions(
+                engine.module, mesh.rank, mesh.world
+            )
+            required = sum(p.ds_numel * p.element_size() for p in shared)
+            if torch.cuda.mem_get_info()[0] < required:
+                raise ValueError("Insufficient free VRAM for shared GPT-OSS weights")
+            return modules, shared, first
+
+        modules, shared, first = mesh.all(partition)
+
+        @contextmanager
+        def distributed_weights():
+            with gathered_rollout(engine, shared), expert_views(modules, first):
+                yield engine
+
+        return distributed_weights()
     if stage.get("rollout_backend") not in {
         "gathered_transformers",
         "replicated_envscaler",
@@ -244,6 +310,15 @@ def rollout_weight_context(engine, mesh, stage):
             )
 
     mesh.all(check_capacity)
+    if stage.get("rollout_fused_pointwise"):
+        from .posttrain_graph_decode import gemma_rollout_pointwise
+
+        @contextmanager
+        def fused_weights():
+            with gathered_rollout(engine), gemma_rollout_pointwise(engine.module):
+                yield engine
+
+        return fused_weights()
     return gathered_rollout(engine)
 
 
@@ -345,6 +420,7 @@ class CollectiveRollouts:
                     lookup_rows=spec.get("rollout_lookup_rows", 1),
                     prefix_batches=spec.get("rollout_prefix_batches", 1),
                     bucket_prefill=spec.get("rollout_bucket_prefill", False),
+                    rollout_context=spec["context"],
                 )
             started = perf_counter()
             items = rollout(
@@ -492,7 +568,12 @@ def rl_plan(batch, trajectories, spec, world):
     tokens, counts = rollout_statistics(batch, trajectories, width)
     advantages = group_advantages([item.reward for item in trajectories], width)
     weighted = list(zip(trajectories, advantages, strict=True))
-    if spec.get("rollout_backend") == "replicated_envscaler":
+    if spec.get("rollout_backend") in {
+        "replicated_envscaler",
+        "tensor_parallel_envscaler",
+        "expert_parallel_envscaler",
+        "vllm_envscaler",
+    }:
         # Group normalization is complete. Spread long transcripts and nonzero
         # advantages across ranks before scoring under the global denominator.
         effective = sorted(
@@ -524,6 +605,20 @@ def rl_plan(batch, trajectories, spec, world):
         )
         for shard in shards
     ]
+    if (
+        world > 1
+        and spec["logprob_backend"] == "packed"
+        and spec.get("rollout_backend")
+        in {"tensor_parallel_envscaler", "vllm_envscaler"}
+    ):
+        # ZeRO synchronizes each scoring round. Put similarly sized packs in
+        # the same round and leave any dummy work to the final round.
+        packs = sorted(
+            (pack for shard in local for pack in shard),
+            key=lambda pack: sum(len(item.tokens) for item, _ in pack),
+            reverse=True,
+        )
+        local = [packs[i::world] for i in range(world)]
     reasons = Counter(item.stop_reason for item in trajectories if item.stop_reason)
     update_tokens = sum(
         len(item.tokens)
@@ -724,7 +819,10 @@ def save_checkpoint(
             raise ValueError(
                 "Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe"
             )
-        snapshot = SnapshotEngine(engine.checkpoint_engine)
+        snapshot = SnapshotEngine(
+            engine.checkpoint_engine,
+            engine.optimizer if pending.borrow_optimizer else None,
+        )
         engine.checkpoint_engine = snapshot
     try:
         saved = engine.save_checkpoint(str(folder), tag=tag, save_latest=False)
@@ -854,19 +952,28 @@ def finish_export(
 
 
 def export_midpoint(
-    path, mesh, model, tokenizer, stage_report, provenance, pending, on_commit
+    path, mesh, engine, tokenizer, stage_report, provenance, pending, on_commit
 ):
     started = perf_counter()
+    model = engine.module
 
     def snapshot_rank():
         shards = []
         for tensor, aliases in checkpoint_tensors(model):
             if isinstance(tensor, torch.nn.Parameter):
-                value = tensor.ds_tensor.detach().to("cpu", copy=True).reshape(-1)
-                shards.append((aliases[0], tensor.ds_shape, value))
+                if pending.borrow_optimizer:
+                    optimizer = engine.optimizer
+                    subgroup, offset, count = optimizer.grad_position[
+                        optimizer.get_param_id(tensor)
+                    ]
+                    master = optimizer.fp32_partitioned_groups_flat[subgroup]
+                    value = master.detach().narrow(0, offset, count)
+                else:
+                    value = tensor.ds_tensor.detach().to("cpu", copy=True).reshape(-1)
+                shards.append((aliases[0], tensor.ds_shape, tensor.dtype, value))
             else:
                 value = tensor.detach().to("cpu", copy=True) if mesh.rank == 0 else None
-                shards.append((aliases[0], None, value))
+                shards.append((aliases[0], None, tensor.dtype, value))
         metadata = (
             deepcopy((model.config, tokenizer, model.generation_config, stage_report))
             if mesh.rank == 0
@@ -883,10 +990,14 @@ def export_midpoint(
         with ExitStack() as stack:
             staging = io.root(stack.enter_context, new_directory(path))
             writer = TensorWriter(staging, len(shards))
-            for name, shape, value in shards:
+            for name, shape, dtype, value in shards:
                 if shape is None:
                     io.root(writer.add, name, value)
                     continue
+
+                # The CPU master is rounded exactly as DeepSpeed rounds its
+                # live BF16 partition after Adam. Materialize one tensor at a time.
+                value = io.all(lambda: value.to(dtype))
 
                 def allocate():
                     if io.rank == 0:
@@ -959,7 +1070,7 @@ def export(
     model = engine.module
     if pending is not None:
         export_midpoint(
-            path, mesh, model, tokenizer, stage_report, provenance, pending, on_commit
+            path, mesh, engine, tokenizer, stage_report, provenance, pending, on_commit
         )
         return None
     entries = list(checkpoint_tensors(model))
@@ -1013,6 +1124,7 @@ def run_contract(recipe, world, recorded_workers=None):
                 [
                     *files.glob("posttrain*.py"),
                     files / "attention.py",
+                    files / "gemma_global_attention.py",
                     files / "packing.py",
                     files / "fused_loss.py",
                 ]
@@ -1184,6 +1296,7 @@ def preflight(
     extra_exports=0,
     async_rl=False,
     writes_checkpoints=True,
+    share_cpu_grad=False,
 ):
     if not writes_checkpoints and (needs_restore or committed_bytes or extra_exports):
         raise ValueError("A resume or export requires checkpoint workspace")
@@ -1209,8 +1322,14 @@ def preflight(
         if ratio < 1 and (not cpu or not gpu):
             raise ValueError("Hybrid requires both CPU and GPU optimizer subgroups")
         total = cpu + gpu
-        host_bytes = mesh.world * (4 * total + 16 * cpu)
+        if share_cpu_grad and (ratio != 1 or gpu):
+            raise ValueError("Shared gradients require full CPU optimizer offload")
+        host_bytes = mesh.world * (4 * total + (12 if share_cpu_grad else 16) * cpu)
         gpu_bytes = 2 * total + 16 * gpu
+        cpu_shards = zero.get("offload_param", {}).get("device") == "cpu"
+        if cpu_shards:
+            host_bytes += mesh.world * 2 * total
+            gpu_bytes -= 2 * total
         checkpoint_bytes = mesh.world * 12 * total
         # New checkpoint coexists with the committed one. Include the portable export
         # and room for serial native restore and CPU-side tensor/gather buffers.
@@ -1219,7 +1338,7 @@ def preflight(
             + (1 + extra_exports) * mesh.world * 2 * total
         )
         host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
-        if async_rl and writes_checkpoints:
+        if async_rl and writes_checkpoints and not share_cpu_grad:
             host_peak += checkpoint_bytes + (
                 2 * total * mesh.world if extra_exports else 0
             )
@@ -1240,6 +1359,7 @@ def preflight(
             "layout_sha256": identity(layout),
             "gpu_optimizer_fraction": gpu / total,
             "host_state_bytes": host_bytes,
+            "bf16_parameter_shard_device": "cpu" if cpu_shards else "cuda",
             "gpu_state_bytes_per_rank": gpu_bytes,
             "gpu_collective_bytes_per_rank": gpu_transient,
             "host_bytes_required": host_peak,
@@ -1483,6 +1603,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             mesh,
             needs_restore=bool(start or state.get("initial_save")),
             async_rl=async_rl,
+            share_cpu_grad=optimizer_placement == "cpu_shared_grad",
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()
@@ -1507,9 +1628,19 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         )
         engine, _, _, _ = deepspeed.initialize(model=model, config=config)
         del model
-        writes = CheckpointWrites(Mesh()) if async_rl else None
+        writes = (
+            CheckpointWrites(
+                Mesh(), borrow_optimizer=optimizer_placement == "cpu_shared_grad"
+            )
+            if async_rl
+            else None
+        )
         try:
             mesh.all(verify_layout, engine, layout)
+            if optimizer_placement == "cpu_shared_grad":
+                from .posttrain_hybrid import share_cpu_gradients
+
+                mesh.all(share_cpu_gradients, engine)
             hybrid = (
                 HybridCheckpoint(engine, layout, mesh.rank)
                 if optimizer_placement == "hybrid"
@@ -1679,7 +1810,18 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         )
 
                     with rollout_weight_context(engine, mesh, stage):
-                        if stage.get("rollout_backend") == "replicated_envscaler":
+                        if stage.get("rollout_backend") in {
+                            "expert_parallel_envscaler",
+                            "tensor_parallel_envscaler",
+                        }:
+                            from .posttrain_expert_rollout import sharded_rollout
+
+                            trajectories = sharded_rollout(sampler, batch, stage, seed)
+                        elif stage.get("rollout_backend") == "vllm_envscaler":
+                            from .posttrain_vllm_rollout import paged_rollout
+
+                            trajectories = paged_rollout(sampler, batch, stage, seed)
+                        elif stage.get("rollout_backend") == "replicated_envscaler":
                             trajectories = sampler.replicated_rollout(
                                 batch, stage, seed
                             )
@@ -1695,7 +1837,12 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     planner = partial(rl_plan, batch, trajectories, stage, mesh.world)
                     elapsed = perf_counter() - began
                     metrics["generation_seconds"] = elapsed
-                    if stage.get("rollout_backend") == "replicated_envscaler":
+                    if stage.get("rollout_backend") in {
+                        "replicated_envscaler",
+                        "expert_parallel_envscaler",
+                        "tensor_parallel_envscaler",
+                        "vllm_envscaler",
+                    }:
                         if mesh.rank == 0:
                             metrics["rollout_by_rank"] = sampler.replica_metrics
                     else:
@@ -1705,6 +1852,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 minibatches, plan = distribute_plan(mesh, planner, lambda: 0)
                 if stage["kind"] == "rl":
                     metrics["generated_tokens_per_second"] = plan[0] / elapsed
+                if writes is not None:
+                    writes.before_update()
                 metrics.update(
                     update(engine, mesh, tokenizer, stage, minibatches, plan)
                 )

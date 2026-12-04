@@ -1,8 +1,34 @@
-"""Single-token grouped attention with native BF16 or scaled E4M3 KV storage."""
+"""Triton kernels for BF16 policy rollout."""
 
 import torch
 import triton
 import triton.language as tl
+
+
+def bf16_gelu_table(device):
+    # BF16 has only 65,536 bit patterns. Use the native activation on the target
+    # GPU so the kernel preserves its rounding before the second multiplication.
+    bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
+    return torch.nn.functional.gelu(bits.view(torch.bfloat16), approximate="tanh")
+
+
+@triton.jit
+def _bf16_geglu(gate, up, table, output, count, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < count
+    bits = tl.load(gate + offsets, mask=valid, other=0).to(tl.uint16, bitcast=True)
+    activated = tl.load(table + bits.to(tl.int32)).to(tl.float32)
+    multiplier = tl.load(up + offsets, mask=valid, other=0).to(tl.float32)
+    tl.store(output + offsets, activated * multiplier, mask=valid)
+
+
+def bf16_geglu(gate, up, table):
+    # The Gemma projections supply contiguous BF16 tensors of the same shape.
+    output = torch.empty_like(gate)
+    _bf16_geglu[(triton.cdiv(gate.numel(), 256),)](
+        gate, up, table, output, gate.numel(), BLOCK=256
+    )
+    return output
 
 
 @triton.jit

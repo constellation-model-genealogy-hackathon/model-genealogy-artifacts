@@ -66,10 +66,21 @@ def graph_experts(module, hidden, indices, scores):
     """Compute the routed projections with GPU-resident group boundaries."""
     if module._is_expert_parallel or hidden.dtype != torch.bfloat16:
         raise ValueError("GPT-OSS graph experts require gathered BF16 weights")
+    return routed_outputs(module, hidden, indices, scores).sum(1).to(hidden.dtype)
+
+
+def routed_outputs(module, hidden, indices, scores, first_expert=None):
+    """Retain each router slot until its owning expert has contributed."""
+    experts = module.gate_up_proj.size(0)
+    if first_expert is not None:
+        local = indices - first_expert
+        # The sentinel sorts after every locally owned expert. No projection
+        # reads weights or writes a result for those routes.
+        indices = torch.where((local >= 0) & (local < experts), local, experts)
     top_k = indices.size(-1)
     ids, order = torch.sort(indices.reshape(-1))
     ends = torch.searchsorted(
-        ids, torch.arange(module.num_experts, device=ids.device), right=True
+        ids, torch.arange(experts, device=ids.device), right=True
     ).int()
     selected = hidden[order // top_k]
     up = _projection(selected, module.gate_up_proj, module.gate_up_proj_bias, ends)
@@ -77,5 +88,7 @@ def graph_experts(module, hidden, indices, scores):
         module._apply_gate(up), module.down_proj, module.down_proj_bias, ends
     )
     weighted = down * scores.reshape(-1)[order, None]
+    if first_expert is not None:
+        weighted = torch.where((ids < experts)[:, None], weighted, 0)
     restored = torch.empty_like(weighted).index_copy_(0, order, weighted)
-    return restored.view(hidden.size(0), top_k, hidden.size(-1)).sum(1).to(hidden.dtype)
+    return restored.view(hidden.size(0), top_k, hidden.size(-1))

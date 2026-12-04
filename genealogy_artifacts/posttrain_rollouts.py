@@ -412,6 +412,9 @@ def rollout_batches(tasks, spec):
         if agentic:
             width = min(width, spec.get("agent_rollout_batch_size", 4))
             width = spec.get("rollout_session_batch_size", width)
+            if indices and spec.get("rollout_refill_sessions"):
+                yield indices
+                continue
         for start in range(0, len(indices), width):
             yield indices[start : start + width]
 
@@ -509,6 +512,7 @@ def interleave_responses(
     width,
     context,
     max_tokens,
+    refill=None,
 ):
     """Share decode slots between long actions and other native episodes."""
     ready = [PendingResponse(item) for item in batch]
@@ -524,8 +528,15 @@ def interleave_responses(
             for future, state in tuple(pending.items()):
                 if future.done():
                     del pending[future]
-                    if not future.result():
+                    outcome = future.result()
+                    if state is None:
+                        ready.append(PendingResponse(outcome))
+                    elif not outcome:
                         ready.append(state)
+                    elif refill is not None:
+                        new = refill()
+                        if new is not None:
+                            pending[new] = None
             if not ready:
                 continue
 
@@ -658,7 +669,11 @@ def rollout(
         episode_indices = range(episode_offset, episode_offset + len(tasks))
     if len(episode_indices) != len(tasks):
         raise ValueError("Expected one global rollout index per task")
-    parallel = spec.get("rollout_backend") == "replicated_envscaler"
+    parallel = spec.get("rollout_backend") in {
+        "replicated_envscaler",
+        "expert_parallel_envscaler",
+        "tensor_parallel_envscaler",
+    }
     pipelined = (
         parallel and getattr(sampler, "pipeline_tools", False) and len(tasks) > 1
     )
@@ -695,6 +710,14 @@ def rollout(
                 stack.callback(
                     ordered, lambda item: item.close(), episode_stacks.values()
                 )
+                refilling = bool(
+                    tasks[indices[0]].agent and spec.get("rollout_refill_sessions")
+                )
+                frontier = (
+                    spec["rollout_session_batch_size"] if refilling else len(indices)
+                )
+                remaining = iter(indices[frontier:])
+                clients = {}
 
                 def begin(i):
                     local = client
@@ -708,24 +731,37 @@ def rollout(
                         episode_stacks[i],
                         seed + episode_indices[i] // group_size,
                     )
-                    return item, local
+                    if not 0 < len(item.tokens) < context:
+                        raise ValueError(
+                            "A rollout prompt leaves no room within "
+                            "the configured context"
+                        )
+                    clients[id(item)] = local, episode_stacks[i]
+                    result[i] = item
+                    return item
 
-                initialized = ordered(begin, indices)
-                batch = [item for item, _ in initialized]
-                clients = {id(item): local for item, local in initialized}
+                batch = ordered(begin, indices[:frontier])
+
+                def refill():
+                    index = next(remaining, None)
+                    return pool.submit(begin, index) if index is not None else None
 
                 def advance_episode(item, tokens, capped, turn):
                     try:
-                        return advance(
+                        local, session_stack = clients[id(item)]
+                        ended = advance(
                             item,
                             tokenizer,
-                            clients[id(item)],
+                            local,
                             tokens,
                             capped,
                             turn,
                             context,
                             stops,
                         )
+                        if ended and refilling:
+                            session_stack.close()
+                        return ended
                     except requests.HTTPError as error:
                         fingerprint = hashlib.sha256(item.task.key.encode()).hexdigest()
                         status = error.response.status_code
@@ -734,19 +770,17 @@ def rollout(
                             f"for task SHA-256 {fingerprint}"
                         ) from error
 
-                if any(not 0 < len(item.tokens) < context for item in batch):
-                    raise ValueError(
-                        "A rollout prompt leaves no room within the configured context"
-                    )
-                for i, trajectory in zip(indices, batch, strict=True):
-                    result[i] = trajectory
                 active = batch
                 decode_width = spec["rollout_batch_size"]
                 if tasks[indices[0]].agent:
                     decode_width = min(
                         decode_width, spec.get("agent_rollout_batch_size", 4)
                     )
-                if quantum is not None and tasks[indices[0]].agent and len(batch) > 1:
+                if (
+                    quantum is not None
+                    and tasks[indices[0]].agent
+                    and (len(batch) > 1 or refilling)
+                ):
                     if pool is None or not getattr(sampler, "pipeline_tools", False):
                         raise ValueError(
                             "Response slicing requires a pipelined native sampler"
@@ -762,6 +796,7 @@ def rollout(
                         width=decode_width,
                         context=context,
                         max_tokens=max_new_tokens,
+                        refill=refill if refilling else None,
                     )
                     continue
                 turn = 0

@@ -599,7 +599,9 @@ def main():
     mode.add_argument("--prepare-sft-cache", type=Path, metavar="DIR")
     parser.add_argument("--sft-cache", type=Path, metavar="DIR")
     parser.add_argument(
-        "--optimizer-placement", choices=("cpu", "hybrid"), default="cpu"
+        "--optimizer-placement",
+        choices=("cpu", "cpu_shared_grad", "hybrid"),
+        default="cpu",
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()

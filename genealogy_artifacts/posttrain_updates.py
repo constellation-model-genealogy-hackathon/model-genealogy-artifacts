@@ -48,6 +48,16 @@ def schedule_lr(spec, step):
 SELECTED_HEAD_TYPES = {"llama", "qwen2", "qwen3"}
 
 
+def _token_nll(logits, targets, temperature):
+    scores = logits.float()
+    if temperature != 1:
+        scores = scores / temperature
+    return F.cross_entropy(scores, targets, reduction="none")
+
+
+_compiled_token_nll = torch.compile(_token_nll, fullgraph=True, dynamic=True)
+
+
 def token_logps(
     model,
     token_rows,
@@ -57,6 +67,7 @@ def token_logps(
     *,
     backend="dense",
     forward=None,
+    nll=_token_nll,
 ):
     forward = model if forward is None else forward
     inputs, attention = padded(token_rows, pad_id, model.device)
@@ -94,9 +105,7 @@ def token_logps(
                 input_ids=inputs, attention_mask=attention, use_cache=False
             ).logits
             selected = logits[:, :-1][mask]
-    return -F.cross_entropy(
-        selected.float() / temperature, inputs[:, 1:][mask], reduction="none"
-    )
+    return -nll(selected, inputs[:, 1:][mask], temperature)
 
 
 def packed_sft_window(config):
@@ -236,6 +245,7 @@ def sft_nll(
     forward=None,
     dummy_token=0,
     temperature=1,
+    nll=_token_nll,
 ):
     if model.device.type != "cuda":
         return -token_logps(
@@ -246,6 +256,7 @@ def sft_nll(
             temperature,
             backend=backend,
             forward=forward,
+            nll=nll,
         )
     batch = packed_sft_batch(model, rows, dummy_token)
     positions = batch.pop("loss_hidden_positions")
@@ -260,10 +271,7 @@ def sft_nll(
                 positions.start, positions.stop, device=model.device
             )
         logits = forward(**batch, use_cache=False, logits_to_keep=positions).logits
-    scores = logits[0].float()
-    if temperature != 1:
-        scores = scores / temperature
-    return F.cross_entropy(scores, targets, reduction="none")
+    return nll(logits[0], targets, temperature)
 
 
 def sft_loss_sum(model, tokenizer, rows, *, forward=None, dummy_token=0):
@@ -456,6 +464,15 @@ def set_policy_scoring_mode(model):
 
 def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
     items = [item for item, _ in minibatch]
+    # Gemma has already soft-capped these logits. Fuse the FP32
+    # temperature scaling, normalization and label lookup across the vocab.
+    nll = (
+        _compiled_token_nll
+        if model.device.type == "cuda"
+        and model.config.model_type in GEMMA_TEXT
+        and model.dtype == torch.bfloat16
+        else _token_nll
+    )
     if spec["logprob_backend"] == "packed":
         rows = [
             Example(
@@ -469,7 +486,12 @@ def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
             for item in items
         ]
         logps = -sft_nll(
-            model, tokenizer, rows, temperature=spec["temperature"], forward=forward
+            model,
+            tokenizer,
+            rows,
+            temperature=spec["temperature"],
+            forward=forward,
+            nll=nll,
         )
     else:
         logps = token_logps(
@@ -480,6 +502,7 @@ def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
             spec["temperature"],
             backend=spec["logprob_backend"],
             forward=forward,
+            nll=nll,
         )
     if old is None:
         old = logps.detach()

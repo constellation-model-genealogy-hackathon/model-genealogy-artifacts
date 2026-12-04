@@ -8,18 +8,20 @@ Each student must complete three consecutive live updates with at least 20% time
 
 ## Model-specific RL targets
 
-The production plan allocates $4,000 to 16 RL continuations across five students, each with 64 updates. The 20% margin puts the projected cost of those updates at $3,200. The 4-H200 price is $22.13/hour including qualification disk. The 8-H200 planning price is $40.87/hour. Initialization, exports, transfers and the 299-task held-out evaluation have separate overhead allowances.
+The cost benchmark allocates $4,000 to the December 4 plan of 17 RL continuations across six students. Its 20% margin leaves $3,200 for optimizer updates, with 64 updates per continuation. The reference rates are $22.13/hour for four H200s and $40.87/hour for eight. Initialization, checkpoint writes, transfers and held-out evaluation require separate allowances. Historical 16-continuation receipts used the ceilings in the final column. The production owner's subsequent removal of the Apertus 1B endpoint brings the live campaign to 16 continuations, including GPT-OSS 120B.
 
-| Student | RL runs | H200s | Size-based time relative to Apertus on this node | Budget s/update | 20%-under ceiling s/update | Hours / 64 updates at ceiling | Cost / 64 at ceiling | Cost for all listed runs at ceiling |
+| Student | Runs | H200s | Budget s/update | 20%-under s/update | Hours / 64 at ceiling | Cost / 64 at ceiling | All runs at ceiling | Prior 16-run ceiling s/update |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Apertus 1.5 8B | 3 | 4 | 1.00× | 273.27 | 218.62 | 3.89 h | $86.01 | $258.03 |
-| Gemma 4 12B IT | 8 | 4 | 1.50× | 409.91 | 327.93 | 5.83 h | $129.02 | $1,032.13 |
-| Gemma 4 31B IT | 3 | 4 | 3.875× | 1,058.93 | 847.15 | 15.06 h | $333.29 | $999.87 |
-| GPT-OSS 20B | 1 | 4 | 2.50× | 683.18 | 546.55 | 9.72 h | $215.03 | $215.03 |
-| Llama 3.1 70B | 1 | 8 | 4.375× | 1,195.57 | 956.45 | 17.00 h | $694.94 | $694.94 |
+| Apertus 1.5 8B | 3 | 4 | 199.14 | 159.31 | 2.83 h | $62.68 | $188.03 | 218.62 |
+| Gemma 4 12B IT | 8 | 4 | 298.70 | 238.96 | 4.25 h | $94.02 | $752.12 | 327.93 |
+| Gemma 4 31B IT | 3 | 4 | 771.65 | 617.32 | 10.97 h | $242.87 | $728.62 | 847.15 |
+| GPT-OSS 20B | 1 | 4 | 497.84 | 398.27 | 7.08 h | $156.69 | $156.69 | 546.55 |
+| Llama 3.1 70B | 1 | 8 | 871.22 | 696.98 | 12.39 h | $506.41 | $506.41 | 956.45 |
+| GPT-OSS 120B | 1 | 8 | 1,493.52 | 1,194.82 | 21.24 h | $868.13 | $868.13 | — |
 
-For dense models, the speed comparison uses nominal parameter count at matched token work. The budget weights also account for GPU count and node price. The Llama planning row assumes ideal doubling from four to eight H200s. GPT-OSS uses its nominal size for the spending allocation. The pinned GPT-OSS 20B text geometry contains 20.915B parameters. Counting all shared text parameters and four of 32 expert slices per layer gives 4.187B for the reported parameter-FLOP estimate. The timing gate uses full native updates. Multiply the observed Apertus time by the applicable size ratio for a same-work speed reference. Natural episode lengths, prefill tokens, generated tokens and scored tokens can differ substantially by student. The earlier 571.8-second figure came from splitting a six-model cost allocation evenly by update time. GPT-OSS 120B is deferred.
+Gemma 4 31B is the first native RL qualification, followed by Gemma 4 12B, GPT-OSS (120B first), then Llama 70B. The spending allocation scales with nominal model size and GPU count. Sparse-model MFU uses the active parameter count. For the pinned 120B release, the text backbone has 116,829,156,672 parameters. Its four-of-128 routing gives 5,711,982,912 active parameters under the convention that counts all shared weights. Its 1,194.82-second ceiling assumes the eight-H200 planning rate. At a different node price, the equivalent per-update dollar ceiling is $13.56. A timing result must specify its GPU count, node price, action tokens and scored tokens. [Pinned release configuration](https://huggingface.co/openai/gpt-oss-120b/blob/b5c939de8f754692c1647ca79fbf85e8c1e70f8a/config.json)
 
+The 20B student routes four of 32 experts, with 4.187B active out of 20.915B text parameters. For a same-work speed comparison, use identical prompts, responses and scoring layouts. Native episode lengths vary by student. Reproduce the prior budget allocation for existing receipts with `verify --exclude-120b`.
 
 ## Same-work BF16 decoder comparison
 
@@ -111,6 +113,14 @@ The four-H200 node costs $22.13037/hour including its qualification disk. The ta
 | Gemma 12B, native action parsing | 465.0 (one update) | 327.9 | 728 / 579 | 3.55% / 12.51% | 72.5 | 8.27 h | $182.96 |
 | Gemma 12B, sliced actions and verified 32-token drafts, four H200 NVLs | 355.9 (one update) | 327.9 | 957 / 742 | 5.32% / 16.45% | 120.5 | 6.33 h | $121.83 |
 | Gemma 12B, native tool replies and two samples per prompt per GPU, four H200 NVLs | 319.1 (first update) | 327.9 | 926 / 814 | 4.81% / 17.91% | 117.2 | 5.67 h | $109.23 |
+| Gemma 12B, private image verifier and bounded response slices, four H200 NVLs | 238.46 (first update) | 238.96 (17-run plan) | 1,348 / 1,103 | 6.45% / 15.93% | 92.69 | 4.24 h | $91.35 |
+| Gemma 31B, four B200s, 32 sessions and 16 decoding rows per GPU | 2,191.75 (first update) | 417.68 (17-run plan) | 234 / 215 | 1.66% / 13.54% | 165.50 | 38.96 h | $1,274.46 |
+| Gemma 31B, four B200s, one TP4 policy with 64 sessions | 1,896.60 (first update) | 417.68 | 271 / 230 | 3.46% / 9.19% | 135.26 | 33.72 h | $1,102.84 |
+
+The 12B private image-verifier trial completed 256 episodes, generated 263,023 action tokens, scored 288,572 tokens and produced a gradient norm of 3.7224. Update two emitted 536,738 tokens across its four ranks before rank zero exhausted its 139.79 GiB GPU during rollout. The allocator requested 360 MiB with 216 MiB free. This trial has one qualifying update. The 31B trial starts directly from its pinned released student and accounts for its own node price. On the four-B200 rental at $32.7083/hour, the 31B 20%-under cost ceiling is 417.68 seconds per update. The four-H200 reference ceiling remains 617.32 seconds.
+
+On the B200 stack, the 31B packed global FA4 probe exhausted its 512 TMEM columns. Native Triton backward exceeded the elementwise reference tolerance on one of 3,260,416 query-gradient elements. Its absolute error was 0.01660. The fallback retains the Triton forward and computes the backward in tiles within each packed example. All four trainer ranks passed startup with the original seed and tolerances. A separate 1,029-token and 17-token two-document test compared output and all three gradients with independent FP32 attention and exercised accumulation across tiles.
+
 
 Apertus generated 482,325 action tokens and completed 768 native resets and closes. The worker returned from eight calls to `reserve_bed`, with six on update 2 and two on update 3. The dedicated paired reservation probe verifies the resulting tool state. Gradient norms were 0.0916, 0.3641 and 0.1944. Update 3 completed after fixing the DeepSpeed timer capture error and exceeded the economic ceiling by 99.7 seconds. The last generation wave finished 168.6 seconds later on the slowest rank than on the fastest. In that rank's long-context waves, batches of nine or ten trajectories took 11.6–12.0 seconds for 55–150 decode steps. Smaller waves of seven below the previous fixed prefix-offload threshold took 1.0–2.6 seconds for 43–150 steps.
 
@@ -120,13 +130,41 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 
 ## Readiness in the requested order
 
+### December 4 production deadline
+
+At 9:45 am Pacific the Gemma SFT owner released the two New Mexico hosts, each with two H200 NVLs. Both local GPU pairs used PCIe. The containers had isolated network namespaces and neither direction passed the nonce or peer SSH check. The owner stopped before transferring the model weights. This trial produced zero optimizer updates and no multi-node MFU. Vast confirmed both leases absent at 17:45:20 UTC. Elapsed rental and measured traffic give a **$1.94** estimate for the SFT owner's pair. The Gemma SFT lane is working toward noon–midnight Pacific. The full campaign's hard start and finish are 6 pm and 2 am Pacific.
+
+At 9:37 am Pacific, the production owners confirmed **18 SFT runs, 5,896,227,146 supervised targets and 16 dependent RL continuations** across six models. Four SFT runs have fully bound inputs. Engaging has the two Apertus parents queued. Production GPU assignments for the other five students are outstanding. The 16 continuations require **1,024 full optimizer updates and 262,144 episodes**. Starting everything at 6 pm would require the SFT fleet to sustain **204,730 supervised tokens/s** and the RL fleet to average **32,768 episodes/hour** across the eight-hour window, with each continuation waiting for its own endpoint. Earlier SFT starts increase the available time.
+
+| Student | SFT runs / RL continuations | Supervised SFT targets | Fully bound SFT runs | Timing relevant to the deadline |
+| --- | ---: | ---: | ---: | --- |
+| Apertus 8B | 2 / 2 | 600M | 2 | SFT plus RL projects to 11.6–12.2 h for 200M and 19.0–20.3 h for 400M on four H200s. |
+| Gemma 12B | 10 / 8 | 2.8B | 0 | Two 1B parents take an estimated 4.56 h **each** on 32 H200 SXMs at a hypothetical 50% MFU. Each has four 100M branches. One H200 RL update projects to 4.24 h per continuation on four GPUs. Its second rollout exhausted memory. |
+| Gemma 31B | 3 / 3 | 1.6B | 0 | At the same hypothetical 32-H200 rate, SFT takes 2.39, 4.79 and 11.97 h for its independent 200M, 400M and 1B parents. The fastest measured full RL update on four B200s projects to 33.72 h per continuation. |
+| GPT-OSS 20B | 1 / 1 | 296,227,146 | 1 | Three bound SFT stages project to 3.87 h in total on the measured four-H200 NVL topology with NV6 links on all six GPU pairs. The PCIe fallback has a different topology and an unmeasured time. The released policy still needs a complete production-shaped RL timing. |
+| GPT-OSS 120B | 1 / 1 | 300M | 0 | The first 100M agentic SFT stage alone projects to 9.97 h at 2,785 supervised tokens/s on four H200 SXMs. Full-curriculum binding and released-model RL timing are outstanding. |
+| Llama 70B | 1 / 1 | 300M | 1 | Eight H200 SXMs at a hypothetical 50% MFU give 11.08 h for the three frozen SFT stages. Released-model RL timing is outstanding. |
+
+The SFT timing scenarios exclude staging, exports, evaluation and RL. The 1B Gemma 31B parent would have to start before **2:02 pm Pacific** even to finish SFT by 2 am at the stated 32-H200 rate. At 9:37 am Pacific the latest tentative 400M Apertus B200 start was **3:16 pm**. Its H200 alternative was forecast after the deadline and the 200M allocation had no estimate. The production owner maintains the live queue, warm rate and finish projections in `outputs/apertus-prod-dec04/production-timing.md` in the artifacts checkout.
+
+The production window runs from 6 pm Pacific on December 4 to 2 am Pacific on December 5. A single 64-update RL continuation that occupies the entire eight hours can average at most **450 seconds per complete update**, before startup, exports and evaluation. Four hours for RL would allow **225 seconds per update**. Gemma 31B's fastest completed four-B200 update took 1,896.60 s, projecting to 33.72 hours for 64 updates if repeated. Its cost-based ceiling on this rental is 417.68 s. These times count native tool turns, rewards, scoring and AdamW.
+
+There is a physical two-host Gemma 31B **SFT** observation. Engaging jobs 31579969 and 31587597 joined two B200s per host for one cold optimizer update on frozen math. They processed 2,065,723 inputs and 2,032,679 supervised positions in 992.21 s, or **2,049 supervised tokens/s and 4.82% wall MFU**. The next forward exhausted GPU memory on the longest row after AdamW allocated its state. The matched warm multi-host SFT rate and full multi-host RL rate are still unmeasured. The original JSONL and warm failure log are under `outputs/sft-mfu-dec04/gemma-opt/joined-31579969-31587597/` in the artifacts checkout.
+
+The approved 31B mixed timing draw contains 590,468 supervised positions and an estimated 4.02744 × 10¹⁷ useful FLOPs. If the 1B-supervised-token parent averages this work per target, its SFT floor alone is **21.05 h at the four-B200 dense peak of 9 PFLOP/s**. Finishing SFT in eight hours requires 34,723 supervised tokens/s and 74.83% wall MFU on 32 H200 SXMs. Production also needs time for RL, evaluation and durable writes.
+
+The Apertus production owner queued the 200M and 400M SFT parents, each followed by its own 64-update RL continuation on a single four-GPU node. At 9:27 am Pacific the 400M B200 job had a tentative 4:30 pm start. The 200M parents had no start forecast. The two dependent RL jobs must also obtain allocations. The owner's four-H200 measurements give **11.6–12.2 h for 200M** and **19.0–20.3 h for 400M**, extrapolating warm SFT update times and three full RL updates. Startup, exports, evaluation and queue waits add to these estimates. Four-B200 Apertus end-to-end timings remain open.
+
+### Model qualification
+
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
-| Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | The four-H200 SXM update took 465.0 s. The optimized four-H200 NVL update took 355.9 s, 27.9 s above the 327.9 s ceiling. |
-| Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
-| GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
+| Gemma 4 31B IT | Trained-SFT-export smoke passed at 16 episodes and 63 generated tokens/s. The released student completed a full 256-episode GRPO update with 3,565 native tool calls, 18 mixed-reward groups and gradient norm 14.7613. | The four-B200 baseline took 2,191.75 s. The four-way tensor-parallel trial took 1,896.60 s and needs a 4.54× speedup at its measured workload and price to meet the 417.68 s ceiling. |
+| Gemma 4 12B IT | Trained-SFT-export smoke passed at 16 episodes and 42 generated tokens/s. A full 256-episode update ran in 238.46 s. | One update passed the 238.96 s H200 reference ceiling. The second update exhausted GPU memory during rollout. |
+| GPT-OSS 120B | Local expert-partition checks cover live routing and the Harmony sampler. | First GPT-OSS qualification after Gemma. A released-size GRPO update is outstanding. |
+| GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Follows GPT-OSS 120B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
+| Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the historical 218.62 s ceiling. All three exceeded the current 159.31 s H200 reference ceiling. |
 
 The first full Gemma 12B batch on the released IT weights generated 192,613 tokens in 355.7 s (541.6 rollout tokens/s) and used 65.6 GiB/GPU. The native worker recorded 256 resets and closes and zero submitted actions. All episodes truncated, all 32 prompt groups had uniform zero reward and the trainer correctly skipped the optimizer. Three replicas finished their local rollouts in 89.8–131.9 s. The fourth took 354.8 s, with one response repeatedly reaching the 1,024-token limit. This batch supplies an inference measurement. A full-update MFU, cost per successful continuation and three-update qualification require actual optimizer updates.
 
@@ -144,7 +182,7 @@ A second H200 trial used native Gemma tool replies, opened 64 sessions per rank 
 
 The optional `--response-quantum 256` gives ready episodes decode slots while another action is still generating. A tool sees the assembled response exactly once, at EOS, its original token limit or its remaining context limit. Regression checks covered partial responses, intervening observations, trajectory ordering, masks and both attention geometries after a cache wrap. When a tool reply is outstanding, the sliced scheduler can start a different episode’s next decode batch. A regression test held a native reply through the next decode and checked that both success and a decoder exception drained the outstanding call before session closure. Twelve pipeline and response-slicing checks passed. A released-size timing result is required to select this scheduler. In the native 12B update, 28 long responses used prompt lookup for 24,248 tokens. Those verifications occupied 157.2 s on the slowest rank. The optional `--lookup-backend batched --lookup-tokens 32` verifies proposed tokens together against the current BF16 policy. Local regression checks cover accepted drafts, rejected drafts, EOS, the response cap and cache rollback for both Gemma sizes.
 
-GPT-OSS 120B is deferred. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
+The distributed 120B rollout is under qualification. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
 
 ## Execution and checkpointing
 
@@ -165,6 +203,10 @@ The pinned sandbox admits 128 simultaneous sessions. An optional `--worker-repli
 Gemma's fixed-work benchmark replays exactly the same BF16 policy, prefix and forced tokens with grouped and split-K sliding attention. Both modes use BF16 split-K for global attention. The report gives steady-state tokens/s, memory and differences in the final logits. Its timing excludes prompt prefill, tools, scoring and optimization. The native three-update measurement covers those phases.
 
 The trainer probes the configured packed scoring attention before issuing native tool requests and records the selected backend for each Gemma layer type. This startup work and model loading precede the per-update timer.
+
+The optional fixture flag `--cpu-parameter-shards` stores the ZeRO BF16 parameter partitions in pinned host memory between gathers. A live gathered policy still runs in BF16 on each GPU. The 31B four-rank layout moves 14.30 GiB per GPU to the host. The preflight accounts for both placements. On a one-GPU miniature GRPO run, native recovery and the portable midpoint and final weights matched the GPU-shard reference bitwise after interruption and resume. The per-rank AdamW state and RNG matched as well.
+
+The fixed-work decoder accepts `--compare-pointwise` for Gemma. Both variants replay the same forced tokens with grouped sliding attention. The fused variant uses the released model's BF16 RMSNorm and tanh GeGLU semantics through Liger kernels. The training fixture enables it with `--fused-pointwise`. The trainer restores the native module forwards before policy scoring.
 
 During a mid-RL checkpoint the trainer snapshots rank-local ZeRO tensors, optimizer moments, RNG and report state. A CPU writer per rank serializes and hashes the snapshot. The optimized portable writer stages each rank’s own BF16 partition and gathers it on CPU while rollout proceeds. A dedicated Gloo group publishes the recovery pointer after all ranks succeed. Portable milestone tensors also receive private CPU copies. The writer commits the portable directory by rename and records its fingerprint. The next rollout and optimizer update may proceed while these writes run. The next checkpoint waits for outstanding writes, keeping at most one checkpoint generation in flight. Preflight reserves host memory for the resumable and portable snapshots. Initial and final saves complete before their dependent work starts.
 
@@ -264,3 +306,116 @@ To reproduce the two-B200 speed candidate, use two workers and `torchrun --nproc
 On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
 
 For a bounded checkpoint-only qualification add `--until-midpoint` to the trainer benchmark command. It returns after both artifacts are durable and the active native sessions have closed. Run `python scripts/benchmark_envscaler.py check-midpoint outputs/qualification/apertus/trainer` on the stopped midpoint to rehash every recovery file and compare every portable tensor with the assembled ZeRO master weights. Use a fresh output directory for every benchmark. Pass `--stop-on-gate-miss` to `step` to stop at the first completed update that fails its model-specific qualification criterion. The verifier reports partial observations and requires every planned update for a pass. A production run uses its bound training recipe and normal `posttrain --backend zero3` entry point. The throughput fixture must never serve as a production recipe.
+
+### Gemma 31B on four B200s
+
+Point `MODEL` at the pinned 31B snapshot, `MANIFEST` at the 1,700-task RL manifest and `QUAL` at the corresponding private qualification template. The four local worker endpoints must serve its bound fingerprint. The measured node price was $32.70833/hour. The following commands use the corresponding 522.10-second budget and apply the required 20% margin in both the trainer and verifier.
+
+```bash
+run=outputs/qualification/gemma-31b-b200
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" "$run.yaml" \
+  --template "$QUAL" --steps 3 --decode cuda_graph_pipelined --scoring packed \
+  --action-format gemma_native_dialogue --rollout-batch 16 --session-batch 32 \
+  --prefix-batches 2 --response-quantum 256 --lookup-backend batched \
+  --lookup-tokens 32 --lookup-rows 3 --gemma-sliding grouped --bucket-prefill \
+  --group-shard 2 --score-batch 4 --score-pack-tokens 32768 \
+  --worker-replica http://127.0.0.1:18870 --worker-replica http://127.0.0.1:18871 \
+  --worker-replica http://127.0.0.1:18872
+torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
+  "$run.yaml" "$run" --optimizer-placement cpu --stop-on-gate-miss --target-seconds 522.098986
+python scripts/benchmark_envscaler.py verify "$run" --student gemma-31b \
+  --template "$QUAL" --action-format gemma_native_dialogue --hourly 32.708333 \
+  --bf16-tflops-per-gpu 2250 --target-seconds 522.098986
+```
+
+The second native trial uses one tensor-parallel policy across four B200s. Use the same commands with a fresh output directory. In the fixture replace the rollout and session widths with `--rollout-batch 64 --session-batch 64`, set `--prefix-batches 1`, remove `--group-shard 2`, and add `--backend tensor_parallel_envscaler --refill-sessions`. The completed update generated 436,900 actions, scored 1,211,791 positions and performed 3,417 native tool calls with 20 mixed-reward groups. Its 5,556,410 recomputed prompt tokens are counted once across the tensor-parallel ranks. Total physical prefix KV offload fell from 4,785.0 to 606.6 GiB. The four ranks spent 1,614.80 s in rollout, 269.90 s scoring and 11.60 s in AdamW. Refill admits a new episode when a slot becomes free. Each episode retains its global seed, turn order and position in the GRPO group. The rollout uses native BF16 pointwise operations and live GPU weight partitions. The two- and four-GPU reference checks compared fixed-token logits and KV state against the unpartitioned model across both Gemma attention types.
+
+```bash
+torchrun --standalone --nproc-per-node=2 scripts/qualify_gemma_tensor_rollout.py
+torchrun --standalone --nproc-per-node=4 scripts/qualify_gemma_tensor_rollout.py
+python scripts/benchmark_rl_decode.py "$MODEL" --compare-pointwise --batch 16 \
+  --prompt 2048 --tokens 64 --capacity 4096 --repeats 3
+```
+
+The first fused-pointwise prototype increased fixed-work decode from 457 to 621 tokens/s and matched all 16 final argmax rows. Its final logits had 3.72% relative L2 error against the 1% admission threshold. The tensor-parallel native trial uses the reference pointwise path.
+
+### Continuously batched Gemma RL qualification
+
+The candidate uses a separate vLLM 0.34.0 inference environment and the pinned ZeRO trainer environment on the same machine. Both processes see the same four GPUs in the same order. The trainer sends its live BF16 weights and persistent buffers through CUDA IPC at each update. Each trajectory retains its native worker session and full tokenized transcript. The serving engine sleeps before the trainer scores the completed episodes. The trainer still owns rewards, grouped advantages, gradients and AdamW.
+
+On four B200s the default serving backend selected FlashInfer. Its TRTLLM-GEN context launcher lacked the 512-wide global-head kernel and failed during startup. The retry explicitly selects Triton paged attention. The packed ZeRO scorer uses its separately probed sliding and global training kernels.
+
+The Triton serving engine started and completed the released-weight comparison. It matched three of four greedy tokens. Maximum top-eight log-probability error was **2.08683** against the **0.20** threshold. Across all 262,144 vocabulary entries the total variation distances were 0.02823 at 17 input tokens and 0.05664 at 1,027. Qualification stopped before native episodes or an optimizer update. This serving path has no qualified RL throughput. The four-B200 rental was released at 9:42 am Pacific. At 9:43 am, this RL campaign had $128.62 in posted charges and $129.66 estimated including delayed metering.
+
+The scorer computes advantages on complete prompt groups and then distributes eligible trajectories by transcript length across the training ranks. The native TP4 run kept entire prompt groups on each scoring rank. Its scoring phase took 269.90 s for 1,211,791 positions. The continuously batched rollout uses the same length-balanced scorer as the replicated native trainer. Four backend checks verify that the global denominator and the trajectory-to-advantage assignments survive redistribution.
+
+### Gemma policy scoring and prompt reuse
+
+On the fastest released 31B update, rollout took 1,614.80 s, policy scoring took 269.90 s and CPU AdamW took 11.60 s. The policy scorer runs a transformer forward and backward on the four GPUs. The transcript includes prompts and tool replies because later actions attend to them. Only sampled action positions contribute to the GRPO loss. The rollout scheduler recorded 2.86 s waiting for environment work with no episode ready to decode. Halving policy scoring alone would reduce the 1,896.60-second update by 7.1%. The released-weight qualification threshold on that node is 417.68 s for each of three updates.
+
+The Gemma BF16 scorer now compiles FP32 temperature scaling and cross-entropy over the vocabulary after the model applies its final logit cap. The reduced-model comparison uses both attention types, the released 262,144-entry vocabulary and a fixed signed-advantage batch. Warm medians are from one local RTX 4090. Peak memory counts allocations above the start of the measured operation.
+
+| Measured work | Eager | Compiled | Eager peak | Compiled peak |
+|---|---:|---:|---:|---:|
+| Loss and backward, 512 action positions | 14.14 ms | 2.96 ms | 1,536 MiB | 512 MiB |
+| Loss and backward, 1,024 action positions | 30.66 ms | 6.76 ms | 3,072 MiB | 1,024 MiB |
+| Four-layer Gemma forward and backward, 2,048 transcript positions and 1,024 actions | 95.72 ms | 70.25 ms | 3,952 MiB | 2,928 MiB |
+
+Maximum per-token loss difference was 9.54e-7 and maximum BF16 input-gradient difference was 4.77e-7. Both Gemma text families passed the clipped-objective and parameter-gradient comparison. A one-rank ZeRO-3 update on the 74.2M-parameter fixture completed with a finite global gradient norm of 227.97. This test uses SDPA and the selected-token head. Production uses packed attention and requires a new released-weight measurement.
+
+After group normalization, the trainer assigns eligible transcripts across ranks by length. It schedules the existing TP4 scoring packs in descending total length so similar amounts of work reach each synchronization point. Five fixed synthetic batches each contain 32 groups of eight episodes with 20 mixed-reward groups. Compared with the original whole-group assignment, the sum of the largest transcript count in each round fell by 25.0–38.7%. Dummy packs fell from 9–27 per update to zero. Reordering already length-balanced packs accounted for 0.2–2.4% of the count reduction relative to that intermediate layout. These counts describe scheduling. The qualification launcher also writes actual pack lengths and scoring wall time per rank.
+
+Four returning waves in the released 31B rollout followed a single context-limited episode. Their prefix cache hit count was zero. Together they processed 2,542,934 padded prompt positions and took 196.47 s including generation. The native Gemma sampler now lets a terminal singleton read the retained batch's KV without replacing it. In a fixed eight-row, two-singleton test, the returning wave reused 4,096 positions and submitted 32 padded positions, down from 4,128. Median time for the two singletons and returning wave fell from 160.31 to 138.82 ms across five measured repeats. Every greedy action and termination flag matched. End-to-end 31B timing with both changes is pending.
+
+Run the local checks from the trainer checkout with its pinned environment.
+
+```bash
+PYTHONPATH=. python scripts/benchmark_gemma_grpo.py head
+PYTHONPATH=. python scripts/benchmark_gemma_grpo.py layout
+PYTHONPATH=. OMP_NUM_THREADS=2 torchrun --standalone --nproc-per-node=1 \
+  scripts/benchmark_gemma_grpo.py model
+PYTHONPATH=. OMP_NUM_THREADS=2 python scripts/benchmark_gemma_grpo.py refill
+PYTHONPATH=. pytest -q tests/test_envscaler_throughput.py \
+  -k 'compiled_gemma_policy_loss or distributes_existing_packs or terminal_singleton_keeps'
+```
+
+### Paged serving reference commands
+
+The four-B200 serving log selected vLLM's native RMS normalization implementation. On 64 actual 31B embedding rows and the released first-layer scale, rounding before the learned scale differed from Transformers at 86,177 of 344,064 BF16 values. Applying the scale in FP32 matched every value. Retaining FP32 tensor-parallel partials also reduced relative error on 64 released down-projection rows with synthetic activations from 0.00325 to 0.00257 in a single-GPU emulation.
+
+The isolated normalization fix still failed a 60-layer, 39.5M-parameter synthetic test with the same sequence of sliding and global layers. Maximum top-eight log-probability error was 11.20 for stock vLLM, 9.70 with Transformers normalization, and 8.47 with vLLM's Transformers model backend. All three used Triton paged attention on one RTX 4090. On the 17-token prefix, embedding inputs matched exactly. The stock first-layer output differed by 1.04% relative L2 and layer 59 by 77.16%. These numbers describe the synthetic policy. The released four-B200 maximum error remains 2.08683.
+
+Capture the released-weight reference in the trainer environment before starting the server. Use a private machine with a loopback-only listener because vLLM's development API accepts serialized CUDA IPC handles.
+
+```bash
+python scripts/qualify_gemma_served_policy.py reference "$MODEL" "$RUN/reference.pt"
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_INSECURE_SERIALIZATION=1 VLLM_RELOAD_MODE=direct \
+  "$VLLM_ENV/bin/vllm" serve "$MODEL" --host 127.0.0.1 --port 19887 \
+  --served-model-name live-policy --attention-backend TRITON_ATTN \
+  --dtype bfloat16 --tensor-parallel-size 4 \
+  --language-model-only --max-model-len 16384 --max-num-seqs 192 \
+  --max-num-batched-tokens 8192 --gpu-memory-utilization 0.68 \
+  --kv-cache-memory-bytes 80G --enable-sleep-mode --generation-config vllm \
+  --weight-transfer-config '{"backend":"ipc"}' --enable-prompt-tokens-details \
+  --max-logprobs -1 --disable-log-requests --max-cudagraph-capture-size 192
+```
+
+Run the following commands from the trainer environment after the server responds on its health endpoint. The first comparison also measures full-vocabulary divergence on two deterministic prefixes. Each timed rollout compares the synchronized serving policy with the current ZeRO model at four prefix lengths. The reference checks and weight transfers are included in update wall time.
+
+```bash
+python scripts/qualify_gemma_served_policy.py compare "$RUN/reference.pt"
+curl --fail -X POST 'http://127.0.0.1:19887/sleep?level=2'
+run="$RUN/gemma-31b-vllm"
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" "$run.yaml" \
+  --template "$QUAL" --steps 3 --backend vllm_envscaler --decode vllm \
+  --vllm-url http://127.0.0.1:19887 --action-format gemma_native_dialogue \
+  --rollout-batch 192 --scoring packed --score-batch 4 --score-pack-tokens 32768 \
+  --worker-replica http://127.0.0.1:18870 --worker-replica http://127.0.0.1:18871 \
+  --worker-replica http://127.0.0.1:18872
+torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
+  "$run.yaml" "$run" --check-served-policy --optimizer-placement cpu \
+  --stop-on-gate-miss --target-seconds 522.098986
+python scripts/benchmark_envscaler.py verify "$run" --student gemma-31b \
+  --template "$QUAL" --action-format gemma_native_dialogue --hourly 32.708333 \
+  --bf16-tflops-per-gpu 2250 --target-seconds 522.098986
+```

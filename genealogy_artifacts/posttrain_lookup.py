@@ -4,7 +4,18 @@ import torch
 from transformers.generation.candidate_generator import PromptLookupCandidateGenerator
 
 
-def verify_tail(model, prefix, past, budget, draft_width, processors, stops, *, sample):
+def verify_tail(
+    model,
+    prefix,
+    past,
+    budget,
+    draft_width,
+    processors,
+    stops,
+    *,
+    sample,
+    synchronize_draws=None,
+):
     """Accept each draft token only when it equals a draw from the live policy."""
     seen = prefix.cpu()
     start = seen.size(1)
@@ -45,7 +56,10 @@ def verify_tail(model, prefix, past, budget, draft_width, processors, stops, *, 
             torch.multinomial(scores.softmax(-1), 1).flatten()
             if sample
             else scores.argmax(-1)
-        ).cpu()
+        )
+        if synchronize_draws is not None:
+            synchronize_draws(chosen)
+        chosen = chosen.cpu()
         mismatch = (chosen[: draft.size(1)] != draft[0]).nonzero()
         matched = int(mismatch[0, 0]) if mismatch.numel() else draft.size(1)
         accepted = chosen[: matched + 1]

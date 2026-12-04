@@ -5,6 +5,7 @@ import json
 import math
 import os
 from collections import Counter
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -21,15 +22,19 @@ COHORT = {
     "gemma-31b": (31, 4, 3, 22.130372807),
     "gpt-oss-20b": (20, 4, 1, 22.130372807),
     "llama-70b": (70, 8, 1, 40.87),
+    "gpt-oss-120b": (120, 8, 1, 40.87),
 }
 
 
-def cohort_targets(budget=4000.0, steps=64):
+def cohort_targets(budget=4000.0, steps=64, *, exclude_120b=False):
+    cohort = {
+        k: v for k, v in COHORT.items() if not (exclude_120b and k == "gpt-oss-120b")
+    }
     ratios = {
-        model: size / 8 * 4 / gpus for model, (size, gpus, _, _) in COHORT.items()
+        model: size / 8 * 4 / gpus for model, (size, gpus, _, _) in cohort.items()
     }
     hourly = sum(
-        ratios[model] * runs * rate for model, (_, _, runs, rate) in COHORT.items()
+        ratios[model] * runs * rate for model, (_, _, runs, rate) in cohort.items()
     )
     base_seconds = 3600 * budget / (steps * hourly)
     return {model: base_seconds * ratio for model, ratio in ratios.items()}
@@ -44,6 +49,7 @@ def checkpoint_student(path):
         ("gemma4_unified_text", 3840, 48): "gemma-12b",
         ("gemma4_text", 5376, 60): "gemma-31b",
         ("gpt_oss", 2880, 24): "gpt-oss-20b",
+        ("gpt_oss", 2880, 36): "gpt-oss-120b",
         ("llama", 8192, 80): "llama-70b",
     }
     if shape not in students:
@@ -100,6 +106,8 @@ def fixture(args):
         export_at=[args.checkpoint_at] if args.checkpoint_at is not None else [],
         checkpoint_every=1,
     )
+    if getattr(args, "vllm_url", None):
+        stage["rollout_vllm_url"] = args.vllm_url
     if args.group_shard is not None:
         stage["rollout_group_shard_size"] = args.group_shard
     if args.gemma_sliding is not None:
@@ -122,6 +130,12 @@ def fixture(args):
         stage["rollout_prefix_batches"] = args.prefix_batches
     if args.bucket_prefill:
         stage["rollout_bucket_prefill"] = True
+    if args.cpu_parameter_shards:
+        stage["zero3_cpu_parameter_shards"] = True
+    if args.fused_pointwise:
+        stage["rollout_fused_pointwise"] = True
+    if args.refill_sessions:
+        stage["rollout_refill_sessions"] = True
     if args.lookup_backend is not None:
         stage["rollout_lookup_backend"] = args.lookup_backend
     if args.lookup_rows is not None:
@@ -144,10 +158,22 @@ def benchmark(args):
 
     recipe = read_posttrain_recipe(args.recipe)
     (stage,) = recipe.stages
+    policy_checks = nullcontext()
+    if getattr(args, "check_served_policy", False):
+        if stage.get("rollout_backend") != "vllm_envscaler":
+            raise ValueError("--check-served-policy requires colocated vLLM rollouts")
+        from scripts.qualify_gemma_served_policy import checked_weight_updates
+
+        policy_checks = checked_weight_updates()
     cutoff = None
     if args.stop_on_gate_miss:
         student = checkpoint_student(Path(recipe.model["checkpoint"]))
-        cutoff = 0.80 * cohort_targets()[student]
+        target = args.target_seconds
+        if target is None:
+            target = cohort_targets(exclude_120b=args.exclude_120b)[student]
+        if not math.isfinite(target) or target <= 0:
+            raise ValueError("Expected a positive finite target in seconds")
+        cutoff = 0.80 * target
     if (
         stage["kind"] != "rl"
         or stage["checkpoint_every"] != 1
@@ -177,6 +203,7 @@ def benchmark(args):
 
     request = posttrain_rollouts.request_worker
     sample = zero.sample
+    update = zero.update
     checkpoint = zero.save_checkpoint
     previous_receipt = None
     marker = None
@@ -240,6 +267,21 @@ def benchmark(args):
     class Finished(Exception):
         pass
 
+    def measured_update(engine, mesh, tokenizer, stage, minibatches, info):
+        result = update(engine, mesh, tokenizer, stage, minibatches, info)
+        scoring = mesh.gather(
+            {
+                "transcript_positions_by_pack": [
+                    sum(len(item.tokens) for item, _ in pack) for pack in minibatches
+                ],
+                "dummy_rounds": info[4] - len(minibatches),
+                "backward_seconds": result["backward_seconds"],
+            }
+        )
+        if mesh.rank == 0:
+            result["scoring_by_rank"] = scoring
+        return result
+
     def measured_step(path, mesh, engine, state, entry=None, **kwargs):
         nonlocal previous_receipt
         if entry is None:
@@ -301,15 +343,22 @@ def benchmark(args):
         instrumented_request
     )
     zero.save_checkpoint = measured_step
+    zero.update = measured_update
     preflight = zero.preflight
     if not stage.get("export_at"):
         # measured_step writes scalar receipts and stops before the final export.
         # A checkpoint timing fixture still needs the full production workspace.
         zero.preflight = partial(preflight, writes_checkpoints=False)
     try:
-        posttrain.run(
-            recipe, args.out / "trainer", backend="zero3", device="cuda", resume=False
-        )
+        with policy_checks:
+            posttrain.run(
+                recipe,
+                args.out / "trainer",
+                backend="zero3",
+                device="cuda",
+                resume=False,
+                optimizer_placement=args.optimizer_placement,
+            )
     except Finished:
         return
     except RuntimeError as error:
@@ -324,6 +373,7 @@ def benchmark(args):
         return
     finally:
         zero.preflight = preflight
+        zero.update = update
     raise RuntimeError("The trainer exited before recording an update")
 
 
@@ -392,8 +442,12 @@ def verify(args):
         "rollout_lookup_rows",
         "rollout_prefix_batches",
         "rollout_bucket_prefill",
+        "zero3_cpu_parameter_shards",
+        "rollout_fused_pointwise",
+        "rollout_refill_sessions",
         "rollout_response_quantum",
         "rollout_action_format",
+        "rollout_vllm_url",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -425,7 +479,7 @@ def verify(args):
             raise ValueError(
                 "Supply --student when verifying receipts without the checkpoint"
             )
-        target = cohort_targets()[student]
+        target = cohort_targets(exclude_120b=args.exclude_120b)[student]
     else:
         target = args.target_seconds
     if not math.isfinite(target) or target <= 0 or not 0 <= args.margin < 1:
@@ -717,16 +771,38 @@ def main():
     )
     f.add_argument(
         "--backend",
-        choices=("replicated_envscaler", "gathered_transformers"),
+        choices=(
+            "replicated_envscaler",
+            "gathered_transformers",
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+            "vllm_envscaler",
+        ),
         default="replicated_envscaler",
     )
     f.add_argument(
         "--decode",
-        choices=("transformers", "cuda_graph", "cuda_graph_pipelined"),
+        choices=("transformers", "cuda_graph", "cuda_graph_pipelined", "vllm"),
         default="transformers",
     )
+    f.add_argument("--vllm-url", help="Colocated vLLM loopback endpoint")
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--refill-sessions",
+        action="store_true",
+        help="Replace completed native episodes within the session limit",
+    )
+    f.add_argument(
+        "--fused-pointwise",
+        action="store_true",
+        help="Fuse Gemma BF16 RMSNorm and GeGLU during rollout",
+    )
+    f.add_argument(
+        "--cpu-parameter-shards",
+        action="store_true",
+        help="Keep the BF16 ZeRO parameter partitions on the host between gathers",
+    )
     f.add_argument(
         "--action-format",
         choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
@@ -788,8 +864,16 @@ def main():
     f.add_argument("--turns", type=int, default=24)
     f.add_argument("--tokens", type=int, default=1024)
     run = sub.add_parser("step")
+    run.add_argument(
+        "--check-served-policy",
+        action="store_true",
+        help="Check served logits against the live ZeRO policy after each transfer",
+    )
     run.add_argument("recipe", type=Path)
     run.add_argument("out", type=Path)
+    run.add_argument(
+        "--optimizer-placement", choices=("cpu", "cpu_shared_grad"), default="cpu"
+    )
     run.add_argument(
         "--stop-on-gate-miss",
         action="store_true",
@@ -819,10 +903,19 @@ def main():
     check.add_argument(
         "--template", type=Path, default=Path("configs/distillation/rl/envscaler.yaml")
     )
+    for command in (run, check):
+        command.add_argument(
+            "--exclude-120b",
+            action="store_true",
+            help="Reproduce the previous 16-continuation budget allocation",
+        )
     check.add_argument("--student", choices=COHORT)
-    check.add_argument(
-        "--target-seconds", type=float, help="Override the size-weighted cohort target"
-    )
+    for command in (run, check):
+        command.add_argument(
+            "--target-seconds",
+            type=float,
+            help="Per-update budget in seconds before the time margin",
+        )
     check.add_argument("--margin", type=float, default=0.20)
     check.add_argument("--hourly", type=float)
     mid = sub.add_parser("check-midpoint")

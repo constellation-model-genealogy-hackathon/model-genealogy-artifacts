@@ -1,8 +1,10 @@
 """CUDA graph replay of one-token forwards on a gathered BF16 text policy."""
 
 import traceback
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from time import perf_counter
+from types import MethodType
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +23,56 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from .posttrain_prefill import PromptPrefill
 from .posttrain_rollouts import sample, trim_responses
 from .posttrain_weights import GEMMA_TEXT
+
+
+@contextmanager
+def gemma_rollout_pointwise(model):
+    """Fuse native BF16 Gemma norm and tanh GeGLU during gathered inference."""
+    from liger_kernel.transformers.functional import liger_rms_norm
+
+    from .posttrain_decode_kernel import bf16_geglu, bf16_gelu_table
+
+    if (
+        model.config.model_type not in GEMMA_TEXT
+        or model.config.hidden_activation != "gelu_pytorch_tanh"
+    ):
+        raise ValueError(
+            "Fused rollout pointwise operations require a tanh-GELU Gemma text model"
+        )
+    if model.device.type != "cuda" or model.dtype != torch.bfloat16:
+        raise ValueError("Fused Gemma rollout requires a CUDA BF16 policy")
+
+    gelu_table = bf16_gelu_table(model.device)
+
+    def norm(module, x):
+        return liger_rms_norm(
+            x,
+            getattr(module, "weight", None),
+            module.eps,
+            casting_mode="gemma",
+            in_place=False,
+        )
+
+    def mlp(module, x):
+        return module.down_proj(
+            bf16_geglu(module.gate_proj(x), module.up_proj(x), gelu_table)
+        )
+
+    with ExitStack() as restore:
+
+        def bind(module, forward):
+            if "forward" in vars(module):
+                restore.callback(setattr, module, "forward", module.forward)
+            else:
+                restore.callback(delattr, module, "forward")
+            module.forward = MethodType(forward, module)
+
+        for layer in model.base_model.layers:
+            bind(layer.mlp, mlp)
+        for module in model.base_model.modules():
+            if type(module).__name__ in {"Gemma4RMSNorm", "Gemma4UnifiedRMSNorm"}:
+                bind(module, norm)
+        yield
 
 
 class SparseSuppression:
@@ -294,6 +346,8 @@ class GraphSampler:
         lookup_rows=1,
         prefix_batches=1,
         bucket_prefill=False,
+        synchronize_draws=None,
+        rollout_context=None,
     ):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
@@ -302,6 +356,8 @@ class GraphSampler:
         self.lookup_backend = lookup_backend
         self.lookup_rows = lookup_rows
         self.resuming_lookup = False
+        self.synchronize_draws = synchronize_draws
+        self.rollout_context = rollout_context
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -310,11 +366,13 @@ class GraphSampler:
             "prefill_tokens_computed": 0,
             "prefill_padded_tokens": 0,
             "prefill_split_waves": 0,
+            "terminal_singleton_cache_bypasses": 0,
             "prefix_tokens_reused": 0,
             "prefix_kv_offloads": 0,
             "prefix_kv_offload_bytes": 0,
             "decode_token_slots": 0,
             "decode_graph_captures": 0,
+            "decode_graph_early_releases": 0,
             "decode_graph_capture_seconds": 0.0,
             "prompt_lookup_responses": 0,
             "prompt_lookup_multirow_waves": 0,
@@ -368,19 +426,47 @@ class GraphSampler:
     ):
         pad = generation_config.pad_token_id
         width = input_ids.size(1)
-        past, unique_logits = self.history(model, self.unique, pad)
-        self.metrics["prefill_padded_tokens"] += self.history.padded_tokens
-        self.metrics["prefill_split_waves"] += int(self.history.split_wave)
-        self.metrics["prefix_tokens_reused"] += self.history.reused_tokens
+        end = generation_config.max_length
+        batch = 1 << (input_ids.size(0) - 1).bit_length()
+        capacity = (end + 1023) // 1024 * 1024
+        if self.shape is not None:
+            old_batch, old_capacity = self.shape
+            if (
+                capacity > old_capacity
+                or batch > old_batch
+                or (batch < old_batch and capacity != old_capacity)
+            ):
+                # This allocation cannot serve the next wave. Drop it before
+                # prefill constructs that wave's longer full and sliding K/V.
+                self.smaller.clear()
+                self.graph = self.shape = None
+                self.metrics["decode_graph_early_releases"] += 1
+        history = self.history
+        if (
+            end == self.rollout_context
+            and input_ids.size(0) == 1
+            and len(history.prompts) > 1
+            and model.config.model_type in GEMMA_TEXT
+        ):
+            # This single episode reaches its context limit if it fills the
+            # slice. It may read existing prefixes without evicting the batch
+            # that will resume afterward. PromptPrefill replaces snapshot
+            # lists and builds independent KV tensors on each call.
+            history = copy(history)
+            self.metrics["terminal_singleton_cache_bypasses"] += 1
+        past, unique_logits = history(model, self.unique, pad)
+        self.metrics["prefill_padded_tokens"] += history.padded_tokens
+        self.metrics["prefill_split_waves"] += int(history.split_wave)
+        self.metrics["prefix_tokens_reused"] += history.reused_tokens
         self.metrics["prefill_tokens_computed"] += (
-            sum(map(len, self.unique)) - self.history.reused_tokens
+            sum(map(len, self.unique)) - history.reused_tokens
         )
+        del history
         indices = torch.tensor(self.indices, device=model.device)
         logits = unique_logits.index_select(0, indices)
         logits_processor = prepare_logits_processors(logits_processor, logits)
         unique_lengths = torch.tensor(list(map(len, self.unique)), device=model.device)
         active = torch.ones(input_ids.size(0), dtype=torch.bool, device=model.device)
-        end = generation_config.max_length
         live_rows = torch.arange(input_ids.size(0), device=model.device)
         pending = torch.ones_like(active) if self.on_response is not None else None
         sequences = input_ids.new_empty((input_ids.size(0), end))
@@ -391,6 +477,8 @@ class GraphSampler:
                 chosen = torch.multinomial(scores.softmax(-1), 1).squeeze(1)
             else:
                 chosen = scores.argmax(-1)
+            if self.synchronize_draws is not None:
+                self.synchronize_draws(chosen)
             chosen = torch.where(active, chosen, pad)
             sequences[:, slot].copy_(chosen)
             active = active & ~stopping_criteria(sequences[:, : slot + 1], None)
@@ -411,8 +499,6 @@ class GraphSampler:
                             self.on_response(row, response)
                     pending.index_fill_(0, finished, False)
             if slot == width:
-                batch = 1 << (input_ids.size(0) - 1).bit_length()
-                capacity = (end + 1023) // 1024 * 1024
                 graph, capacity = self.wave_graph(model, past, batch, capacity)
                 expanded = self.indices + [self.indices[0]] * (
                     batch - len(self.indices)
@@ -483,6 +569,7 @@ class GraphSampler:
                                 logits_processor,
                                 self.stops,
                                 sample=generation_config.do_sample,
+                                synchronize_draws=self.synchronize_draws,
                             )
                             for key, value in stats.items():
                                 self.metrics[key] = self.metrics.get(key, 0) + value
@@ -526,7 +613,11 @@ class GraphSampler:
             previous_batch, previous_capacity = self.shape
             if previous_batch == batch:
                 capacity = max(capacity, previous_capacity)
-            elif batch < previous_batch and previous_capacity == capacity:
+            elif (
+                self.synchronize_draws is None
+                and batch < previous_batch
+                and previous_capacity == capacity
+            ):
                 # Compacted graphs already share the larger graph's KV. Keep
                 # that allocation across waves only with room for another KV copy.
                 kv_bytes = sum(

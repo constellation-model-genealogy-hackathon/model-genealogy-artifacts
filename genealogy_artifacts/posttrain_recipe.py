@@ -150,7 +150,11 @@ def validate_stage(step, datasets):
                 "rollout_lookup_rows",
                 "rollout_prefix_batches",
                 "rollout_bucket_prefill",
+                "zero3_cpu_parameter_shards",
+                "rollout_fused_pointwise",
+                "rollout_refill_sessions",
                 "rollout_action_format",
+                "rollout_vllm_url",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -235,13 +239,64 @@ def validate_stage(step, datasets):
             "transformers",
             "cuda_graph",
             "cuda_graph_pipelined",
+            "vllm",
         }:
             raise ValueError("Unknown rollout_decode")
-        if (
-            step["rollout_decode"] != "transformers"
-            and step["rollout_backend"] != "replicated_envscaler"
+        paged = step["rollout_backend"] == "vllm_envscaler"
+        if paged != (step["rollout_decode"] == "vllm") or paged != (
+            "rollout_vllm_url" in step
         ):
+            raise ValueError(
+                "Colocated vLLM rollout requires its backend, decoder and URL together"
+            )
+        if paged:
+            url = urlsplit(step["rollout_vllm_url"])
+            if (
+                url.scheme != "http"
+                or url.hostname != "127.0.0.1"
+                or not url.port
+                or url.username
+                or url.password
+                or url.path.strip("/")
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError("Colocated inference requires a loopback HTTP origin")
+            if step.get("rollout_action_format") != "gemma_native_dialogue":
+                raise ValueError("Colocated Gemma inference requires native dialogue")
+            if any(
+                k in step
+                for k in (
+                    "rollout_sliding_attention",
+                    "rollout_response_quantum",
+                    "rollout_prefix_batches",
+                    "rollout_bucket_prefill",
+                    "rollout_prompt_lookup_tokens",
+                    "rollout_fused_pointwise",
+                    "rollout_refill_sessions",
+                )
+            ):
+                raise ValueError(
+                    "Torch graph options do not configure the colocated vLLM engine"
+                )
+        if step["rollout_decode"] in ("cuda_graph", "cuda_graph_pipelined") and step[
+            "rollout_backend"
+        ] not in {
+            "replicated_envscaler",
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+        }:
             raise ValueError("CUDA graph decoding requires replicated_envscaler")
+        if step["rollout_backend"] in {
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+        } and (
+            step["rollout_decode"] == "transformers"
+            or step.get("rollout_lookup_backend", "batched") != "batched"
+        ):
+            raise ValueError(
+                "Sharded rollout requires graph decode and batched verification"
+            )
         if "rollout_group_shard_size" in step:
             shard_size = step["rollout_group_shard_size"]
             integer(shard_size, "rollout_group_shard_size")
@@ -255,7 +310,11 @@ def validate_stage(step, datasets):
         if "rollout_session_batch_size" in step:
             sessions = step["rollout_session_batch_size"]
             integer(sessions, "rollout_session_batch_size")
-            if step["rollout_backend"] != "replicated_envscaler" or sessions < min(
+            if step["rollout_backend"] not in {
+                "replicated_envscaler",
+                "expert_parallel_envscaler",
+                "tensor_parallel_envscaler",
+            } or sessions < min(
                 step["rollout_batch_size"], step["agent_rollout_batch_size"]
             ):
                 raise ValueError(
@@ -270,6 +329,37 @@ def validate_stage(step, datasets):
             if step.get("rollout_lookup_backend") != "batched":
                 raise ValueError(
                     "Multi-row prompt lookup requires batched verification"
+                )
+        if "zero3_cpu_parameter_shards" in step:
+            if type(step["zero3_cpu_parameter_shards"]) is not bool:
+                raise ValueError("zero3_cpu_parameter_shards must be a boolean")
+            if step["zero3_cpu_parameter_shards"] and step["rollout_backend"] in {
+                "expert_parallel_envscaler",
+                "tensor_parallel_envscaler",
+            }:
+                raise ValueError(
+                    "Sharded rollout requires device-resident parameter partitions"
+                )
+        if "rollout_fused_pointwise" in step:
+            if type(step["rollout_fused_pointwise"]) is not bool:
+                raise ValueError("rollout_fused_pointwise must be a boolean")
+            if step["rollout_fused_pointwise"] and step["rollout_backend"] not in {
+                "replicated_envscaler",
+                "tensor_parallel_envscaler",
+            }:
+                raise ValueError(
+                    "Fused pointwise rollout requires a gathered EnvScaler replica"
+                )
+        if "rollout_refill_sessions" in step:
+            if type(step["rollout_refill_sessions"]) is not bool:
+                raise ValueError("rollout_refill_sessions must be a boolean")
+            if step["rollout_refill_sessions"] and (
+                step["rollout_decode"] != "cuda_graph_pipelined"
+                or "rollout_response_quantum" not in step
+                or "rollout_session_batch_size" not in step
+            ):
+                raise ValueError(
+                    "Session refill requires pipelined slices and a session batch size"
                 )
         if "rollout_bucket_prefill" in step:
             if type(step["rollout_bucket_prefill"]) is not bool:
@@ -326,6 +416,9 @@ def validate_stage(step, datasets):
             "cached",
             "gathered_transformers",
             "replicated_envscaler",
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+            "vllm_envscaler",
         ):
             raise ValueError("Unknown rollout_backend")
         if step["clip_ratio"] >= 1 or step["max_new_tokens"] >= step["context"]:
@@ -543,18 +636,28 @@ def source_schedule(mix, count, seed):
 
 
 def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
-    if optimizer_placement not in {"cpu", "hybrid"}:
+    if optimizer_placement not in {"cpu", "cpu_shared_grad", "hybrid"}:
         raise ValueError(f"Unknown optimizer placement: {optimizer_placement}")
+    if optimizer_placement == "cpu_shared_grad" and backend != "zero3":
+        raise ValueError("Shared CPU gradients require the ZeRO-3 backend")
     if optimizer_placement == "hybrid" and (
         backend != "zero3" or any(stage["kind"] != "sft" for stage in recipe.stages)
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
     if backend == "single":
+        if any(stage.get("zero3_cpu_parameter_shards") for stage in recipe.stages):
+            raise ValueError("CPU parameter shards require the ZeRO-3 backend")
         if any(stage.get("logprob_backend") == "packed" for stage in recipe.stages):
             raise ValueError("Packed GRPO scoring requires the ZeRO-3 backend")
         if any(
             stage.get("rollout_backend")
-            in {"gathered_transformers", "replicated_envscaler"}
+            in {
+                "gathered_transformers",
+                "replicated_envscaler",
+                "expert_parallel_envscaler",
+                "tensor_parallel_envscaler",
+                "vllm_envscaler",
+            }
             for stage in recipe.stages
         ):
             raise ValueError(
@@ -572,9 +675,17 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
             "transformers",
             "gathered_transformers",
             "replicated_envscaler",
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+            "vllm_envscaler",
         ):
             raise ValueError("Unsupported rollout_backend for ZeRO-3")
-        if stage.get("rollout_backend") == "replicated_envscaler" and any(
+        if stage.get("rollout_backend") in {
+            "replicated_envscaler",
+            "expert_parallel_envscaler",
+            "tensor_parallel_envscaler",
+            "vllm_envscaler",
+        } and any(
             recipe.datasets[source]["kind"] != "envscaler" for source in stage["mix"]
         ):
             raise ValueError("replicated_envscaler requires EnvScaler training tasks")

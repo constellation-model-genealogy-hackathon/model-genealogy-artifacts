@@ -182,7 +182,16 @@ def test_graph_teacher_forced_logits_across_ring_wraps(family):
         sequences = [unique[i].copy() for i in (0, 1, 0, 1)]
 
 
-def test_grpo_group_order_global_denominator_and_balanced_scoring():
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "replicated_envscaler",
+        "tensor_parallel_envscaler",
+        "expert_parallel_envscaler",
+        "vllm_envscaler",
+    ],
+)
+def test_grpo_group_order_global_denominator_and_balanced_scoring(backend):
     tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(2)]
     rewards = [0, 1, 0, 1, 1, 1, 1, 1]
     items = [
@@ -194,7 +203,7 @@ def test_grpo_group_order_global_denominator_and_balanced_scoring():
         micro_batch_size=2,
         agent_micro_batch_size=2,
         logprob_backend="selected",
-        rollout_backend="replicated_envscaler",
+        rollout_backend=backend,
     )
     (tokens, counts, _, _), shards = rl_plan([("rl", t) for t in tasks], items, spec, 4)
     assert tokens == sum(sum(i.mask) for i in items)
@@ -211,6 +220,80 @@ def test_grpo_group_order_global_denominator_and_balanced_scoring():
         for row, a in zip(items, normalized, strict=True)
         if a
     )
+
+
+def test_gemma_packed_scoring_distributes_existing_packs_by_synchronous_round():
+    tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(5)]
+    lengths = (16, 11, 16, 5, 15, 6, 15, 2, 13, 2, 12, 8, 11, 5, 8, 3, 8, 1, 5, 2)
+    items = [
+        Trajectory(tasks[i // 4], [i] * n, [False] + [True] * (n - 1), reward=i % 2)
+        for i, n in enumerate(lengths)
+    ]
+    spec = dict(
+        samples_per_prompt=4,
+        micro_batch_size=3,
+        agent_micro_batch_size=3,
+        logprob_backend="packed",
+        context=16,
+        score_pack_tokens=20,
+    )
+    batch = [("rl", task) for task in tasks]
+    metrics, original = rl_plan(
+        batch, items, dict(spec, rollout_backend="replicated_envscaler"), 4
+    )
+    result, optimized = rl_plan(
+        batch, items, dict(spec, rollout_backend="tensor_parallel_envscaler"), 4
+    )
+    assert result == metrics
+
+    def signatures(shards):
+        return sorted(
+            tuple((t.tokens[0], a) for t, a in pack) for rank in shards for pack in rank
+        )
+
+    assert signatures(original) == signatures(optimized)
+    sizes = [
+        sum(len(t.tokens) for t, _ in pack)
+        for round_idx in range(max(map(len, optimized)))
+        for rank in optimized
+        for pack in rank[round_idx : round_idx + 1]
+    ]
+    assert sizes == sorted(sizes, reverse=True)
+    assert max(map(len, optimized)) - min(map(len, optimized)) <= 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled BF16 Gemma scorer")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+def test_compiled_gemma_policy_loss_preserves_clipped_gradients(family, monkeypatch):
+    from genealogy_artifacts import posttrain_updates as updates
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    task = Task("sample", [])
+    rows = [
+        (Trajectory(task, [1, 4, 5, 6, 7], [False, True, False, True, True]), 0.7),
+        (Trajectory(task, [1, 8, 3], [False, True, True]), -0.6),
+    ]
+    spec = dict(logprob_backend="selected", temperature=0.8, clip_ratio=0.2)
+    _, previous = rl_objective(model, TOKENIZER, spec, rows, None)
+    old = previous + previous.new_tensor([0.4, 0.0, -0.1, -0.4, 0.1])
+
+    def gradients():
+        model.zero_grad(set_to_none=True)
+        loss, _ = rl_objective(model, TOKENIZER, spec, rows, old)
+        loss.backward()
+        return loss.detach(), {
+            k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None
+        }
+
+    actual, optimized = gradients()
+    monkeypatch.setattr(updates, "_compiled_token_nll", updates._token_nll)
+    expected, reference = gradients()
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert optimized.keys() == reference.keys()
+    for name in reference:
+        torch.testing.assert_close(
+            optimized[name], reference[name], rtol=0.01, atol=1e-6
+        )
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -439,6 +522,11 @@ def test_size_weighted_rl_targets_preserve_campaign_budget():
     )
     assert projected_cost == pytest.approx(4000)
     assert projected_cost * 0.8 == pytest.approx(3200)
+    assert sum(runs for _, _, runs, _ in COHORT.values()) == 17
+    old = cohort_targets(exclude_120b=True)
+    assert "gpt-oss-120b" not in old
+    assert 0.8 * old["gemma-31b"] == pytest.approx(847.145388088303)
+    assert targets["gpt-oss-120b"] == pytest.approx(7.5 * targets["apertus-8b"])
 
 
 @pytest.mark.parametrize("generation_fails", [False, True])
@@ -1223,13 +1311,14 @@ def test_batched_verification_matches_native_greedy_after_rejected_drafts(family
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Gemma verified graph tail")
-@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("rows", [1, 3])
 @torch.no_grad()
 def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family, rows):
     from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+    from genealogy_artifacts.posttrain_weights import construct_sharded_model
 
-    model = student(family, "cuda").to(torch.bfloat16)
+    model = construct_sharded_model(student(family).config).eval().cuda()
     model.generation_config.suppress_tokens = [
         i for i in range(model.config.vocab_size) if i != 7
     ]
@@ -1254,15 +1343,16 @@ def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph response slices")
-@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_resumed_repeated_slices_verify_from_the_first_new_token(family):
     from concurrent.futures import ThreadPoolExecutor
 
     from genealogy_artifacts.posttrain_graph_decode import GraphSampler
     from genealogy_artifacts.posttrain_rollouts import interleave_responses
+    from genealogy_artifacts.posttrain_weights import construct_sharded_model
 
-    model = student(family, "cuda").to(torch.bfloat16)
+    model = construct_sharded_model(student(family).config).eval().cuda()
     model.generation_config.suppress_tokens = [i for i in range(64) if i != 7]
     sampler = GraphSampler(
         [2], lookup_tokens=32, lookup_backend="batched", lookup_rows=2
@@ -1453,6 +1543,32 @@ def test_decode_reuses_shared_graph_storage_across_changing_wave_widths(
     assert sampler.shape == (2, 1024) and not sampler.smaller
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Gemma rollout")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_terminal_singleton_keeps_concurrent_gemma_prefixes(family):
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [2]
+    original, candidate = GraphSampler([2]), GraphSampler([2], rollout_context=32)
+    parents = [[4, 15, 8, 6, 5], [9, 7, 10]]
+    for prompts, cap in [(parents, 3), ([parents[0] + [8] * 25], 2), ([[7] * 29], 3)]:
+        assert candidate(model, TOKENIZER, prompts, cap, 0) == original(
+            model, TOKENIZER, prompts, cap, 0
+        )
+    assert candidate.metrics["terminal_singleton_cache_bypasses"] == 2
+    assert candidate.history.prompts == list(map(tuple, parents))
+    before = candidate.metrics["prefix_tokens_reused"]
+    resumed = [parents[1] + [12, 8, 4], parents[0] + [5]]
+    assert candidate(model, TOKENIZER, resumed, 3, 0) == original(
+        model, TOKENIZER, resumed, 3, 0
+    )
+    assert candidate.metrics["prefix_tokens_reused"] - before == sum(map(len, parents))
+    candidate(model, TOKENIZER, [[4, 5, 6]], 2, 0)
+    assert candidate.history.prompts == [(4, 5, 6)]
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_split_prefill_preserves_row_order_kv_and_following_turn(family):
@@ -1516,6 +1632,74 @@ def test_live_receipts_require_consecutive_published_updates(tmp_path):
         observed_steps(tmp_path, 3)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 expert partitions")
+@pytest.mark.parametrize("world", [2, 4])
+@torch.no_grad()
+def test_expert_shards_restore_every_route_and_live_parameter(world):
+    from transformers.integrations.moe import grouped_mm_experts_forward
+
+    from genealogy_artifacts.posttrain_decode_experts import routed_outputs
+    from genealogy_artifacts.posttrain_expert_rollout import (
+        expert_partitions,
+        expert_views,
+        prefill_routes,
+    )
+    from genealogy_artifacts.posttrain_weights import construct_sharded_model
+
+    config = student(GptOssConfig).config
+    config.num_local_experts = 8
+    config.num_experts_per_tok = 4
+    model = construct_sharded_model(config).cuda()
+    experts = model.model.layers[0].mlp.experts
+    for param in experts.parameters():
+        param.normal_(std=0.06)
+    hidden = torch.randn(37, 64, device="cuda", dtype=torch.bfloat16)
+    scores, ids = torch.randn(37, 8, device="cuda", dtype=torch.bfloat16).topk(4)
+    # Exercise first and last expert, noncontiguous owners and repeated routes.
+    ids[:19] = torch.tensor([0, 7, 2, 1], device="cuda")
+    scores = scores.softmax(-1)
+    full = routed_outputs(experts, hidden, ids, scores)
+    native = grouped_mm_experts_forward(experts, hidden, ids, scores)
+    parts = []
+    for rank in range(world):
+        for layer in model.model.layers:
+            for param in layer.mlp.experts.parameters():
+                param.ds_numel = param.numel()
+                param.ds_shape = param.shape
+                param.ds_tensor = param.chunk(world)[rank].contiguous().view(-1)
+        modules, shared, first = expert_partitions(model, rank, world)
+        assert {id(p) for p in shared} == {
+            id(p) for name, p in model.named_parameters() if ".mlp.experts." not in name
+        }
+        originals = [
+            (p, p.data_ptr(), p.shape) for _, views in modules for p, _ in views
+        ]
+        with pytest.raises(RuntimeError, match="restore on exit"):
+            with expert_views(modules, first):
+                actual = routed_outputs(experts, hidden, ids, scores, first)
+                owned = (ids >= first) & (
+                    ids < first + config.num_local_experts // world
+                )
+                torch.testing.assert_close(actual[owned], full[owned], rtol=0, atol=0)
+                assert torch.count_nonzero(actual[~owned]) == 0
+                prefill = prefill_routes(experts, hidden, ids, scores, first)
+                torch.testing.assert_close(prefill, actual, atol=0.002, rtol=0.025)
+                assert torch.count_nonzero(prefill[~owned]) == 0
+                empty = prefill_routes(
+                    experts, hidden, torch.full_like(ids, 9), scores, first
+                )
+                assert torch.count_nonzero(empty) == 0
+                parts.append(actual)
+                raise RuntimeError("restore on exit")
+        assert "forward" not in vars(experts)
+        assert all(
+            p.data_ptr() == ptr and p.shape == shape for p, ptr, shape in originals
+        )
+    restored = torch.stack(parts).sum(0)
+    torch.testing.assert_close(restored, full, atol=0, rtol=0)
+    torch.testing.assert_close(restored.sum(1), native, atol=0.002, rtol=0.025)
+
+
 def test_long_padded_append_retains_exact_final_sliding_windows():
     from genealogy_artifacts.posttrain_prefill import AppendCache
 
@@ -1572,3 +1756,270 @@ def test_gemma_long_suffix_windows_match_previous_batched_kv(family, monkeypatch
         torch.testing.assert_close(layer.values, expected.values, rtol=0, atol=0)
         assert layer.get_seq_length() == expected.get_seq_length()
     assert not actual.final_windows and not actual.window_slices
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 Gemma GeGLU kernel")
+@torch.no_grad()
+def test_gemma_fused_geglu_keeps_native_intermediate_bf16_rounding():
+    from genealogy_artifacts.posttrain_decode_kernel import bf16_geglu, bf16_gelu_table
+
+    device = torch.device("cuda")
+    bits = torch.arange(65536, device=device, dtype=torch.int32)
+    gate = bits.to(torch.int16).view(torch.bfloat16)
+    multiplier = (bits % 41 - 20).to(torch.bfloat16) / 7
+    expected = torch.nn.functional.gelu(gate, approximate="tanh") * multiplier
+    actual = bf16_geglu(gate, multiplier, bf16_gelu_table(device))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 fused Gemma rollout")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_gemma_fused_rollout_preserves_model_and_restores_training_forwards(family):
+    from genealogy_artifacts.posttrain_graph_decode import gemma_rollout_pointwise
+
+    model = student(family, "cuda").bfloat16()
+    modules = list(model.base_model.modules())
+    forwards = [m.forward for m in modules]
+    params = [p.data_ptr() for p in model.parameters()]
+    ids = torch.tensor([[9, 16, 5, 7, 11], [4, 5, 21, 16, 11]], device=model.device)
+    expected = model(ids, use_cache=True)
+    with gemma_rollout_pointwise(model):
+        actual = model(ids, use_cache=True)
+        torch.testing.assert_close(
+            actual.logits, expected.logits, atol=0.005, rtol=0.02
+        )
+        for layer, ref in zip(
+            actual.past_key_values.layers, expected.past_key_values.layers, strict=True
+        ):
+            for field in ("keys", "values"):
+                torch.testing.assert_close(
+                    getattr(layer, field), getattr(ref, field), atol=0.025, rtol=0.02
+                )
+    assert [m.forward for m in modules] == forwards
+    assert [p.data_ptr() for p in model.parameters()] == params
+    torch.testing.assert_close(model(ids).logits, expected.logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("reset_fails", [False, True])
+def test_refill_reuses_one_slot_while_another_native_episode_waits(reset_fails):
+    from threading import Event, Lock
+
+    from transformers import GenerationConfig
+
+    from genealogy_artifacts.posttrain_rollouts import rollout
+
+    admitted = Event()
+    lock = Lock()
+    live = set()
+    opened, closed = {}, []
+    tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(4)]
+
+    def close(key):
+        with lock:
+            live.remove(key)
+            closed.append(key)
+
+    def initial(task, _tokenizer, _client, stack, seed):
+        with lock:
+            assert task.key not in opened and len(live) < 2
+            opened[task.key] = seed
+            live.add(task.key)
+        stack.callback(close, task.key)
+        if task.key == "2":
+            assert "1" in closed
+            admitted.set()
+            if reset_fails:
+                raise ValueError("replacement reset failed")
+        return Trajectory(task, [20 + int(task.key)], [False])
+
+    def advance(item, _tokenizer, _client, tokens, capped, turn, *_):
+        if item.task.key == "0":
+            assert admitted.wait(5)
+        assert turn == 1 and not capped
+        item.tokens.extend(tokens)
+        item.mask.extend([True] * len(tokens))
+        item.reward = int(item.task.key) % 2
+        return True
+
+    def sample(_model, _tokenizer, prompts, _cap, _temp):
+        return [([2], False) for _ in prompts]
+
+    sample.pipeline_tools = True
+    spec = dict(
+        context=32,
+        max_new_tokens=8,
+        rollout_backend="replicated_envscaler",
+        rollout_batch_size=2,
+        agent_rollout_batch_size=2,
+        rollout_session_batch_size=2,
+        rollout_response_quantum=4,
+        rollout_refill_sessions=True,
+    )
+    kwargs = dict(
+        temperature=0.8,
+        seed=13,
+        group_size=2,
+        episode_indices=[6, 3, 2, 7],
+        sampler=sample,
+        adapter=SimpleNamespace(initial=initial, advance=advance, stops=[2]),
+    )
+    model = SimpleNamespace(eval=lambda: None, generation_config=GenerationConfig())
+    if reset_fails:
+        with pytest.raises(ValueError, match="replacement reset failed"):
+            rollout(model, None, tasks, spec, **kwargs)
+    else:
+        result = rollout(model, None, tasks, spec, **kwargs)
+        assert [(r.tokens, r.mask, r.reward) for r in result] == [
+            ([20 + i, 2], [False, True], i % 2) for i in range(4)
+        ]
+        assert opened == {"0": 16, "1": 14, "2": 14, "3": 16}
+    assert not live and sorted(opened) == sorted(closed)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "reason", "stop_reason", "expected"),
+    [
+        ([9, 2], "stop", 2, ([9, 2], False, 1)),
+        ([9], "stop", 2, ([9, 2], False, 1)),
+        ([9, 8], "length", None, ([9, 8], True, 1)),
+        ([9], "stop", None, None),
+        ([9], "length", None, None),
+        ([2, 9], "length", None, None),
+    ],
+)
+def test_colocated_rollout_preserves_native_eos_and_action_mask(
+    monkeypatch, tokens, reason, stop_reason, expected
+):
+    from genealogy_artifacts import posttrain_vllm_rollout as backend
+
+    def serve(client, url, path, *, json):
+        assert json["prompt"] == [7, 11] and not json["add_special_tokens"]
+        assert (
+            json["temperature"] == 0.8 and json["top_k"] == -1 and json["top_p"] == 1.0
+        )
+        assert json["max_tokens"] == 2 and json["stop_token_ids"] == [2, 50]
+        return {
+            "choices": [
+                {
+                    "prompt_token_ids": [7, 11],
+                    "token_ids": tokens,
+                    "finish_reason": reason,
+                    "stop_reason": stop_reason,
+                }
+            ],
+            "usage": {"prompt_tokens_details": {"cached_tokens": 1}},
+        }
+
+    monkeypatch.setattr(backend, "request", serve)
+    args = (None, "", [7, 11], 2, [2, 50], 0.8, 123)
+    if expected is None:
+        with pytest.raises(ValueError):
+            backend.complete(*args)
+    else:
+        assert backend.complete(*args) == expected
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_order(
+    monkeypatch, fails
+):
+    from collections import Counter
+    from threading import Lock
+
+    from genealogy_artifacts import posttrain_vllm_rollout as backend
+
+    calls, lock = [], Lock()
+    agent = {
+        "max_turns": 2,
+        "url": "http://127.0.0.1:1",
+        "replica_urls": ["http://127.0.0.1:2"],
+    }
+    batch = [(i, Task(str(i), [], None, agent=agent)) for i in (11, 15)]
+    controller = SimpleNamespace(model=SimpleNamespace(), tokenizer=None)
+    monkeypatch.setattr(backend, "eos_ids", lambda model, tok: [2])
+    monkeypatch.setattr(backend, "GemmaToolAction", lambda *args, **kwargs: None)
+
+    def record(event, key, reset_seed, url):
+        with lock:
+            calls.append((event, key, reset_seed, url))
+
+    def initial(task, tok, native, stack, reset_seed):
+        record("reset", task.key, reset_seed, task.agent["url"])
+        stack.callback(record, "close", task.key, reset_seed, task.agent["url"])
+        return SimpleNamespace(task=task, tokens=[int(task.key)], reward=0.0)
+
+    def draw(client, url, tokens, cap, stops, temperature, seed):
+        if fails and tokens[0] == 15:
+            raise RuntimeError("failed native inference")
+        return [7, 2], False, 1
+
+    def advance(
+        item, tok, native, tokens, capped, turn, context, stops, *, native_parser
+    ):
+        item.tokens.extend(tokens)
+        if turn == 2:
+            item.reward = 0.5
+            return True
+        return False
+
+    monkeypatch.setattr(backend, "initial_trajectory", initial)
+    monkeypatch.setattr(backend, "complete", draw)
+    monkeypatch.setattr(backend, "stop_or_advance", advance)
+    spec = dict(
+        samples_per_prompt=2,
+        agent_rollout_batch_size=3,
+        rollout_batch_size=3,
+        max_new_tokens=16,
+        context=32,
+        temperature=0.8,
+    )
+    if fails:
+        with pytest.raises(RuntimeError):
+            backend.concurrent_episodes(
+                controller, batch, spec, 71, "http://127.0.0.1:80"
+            )
+    else:
+        trajectories = backend.concurrent_episodes(
+            controller, batch, spec, 71, "http://127.0.0.1:80"
+        )
+        assert [t.task.key for t in trajectories] == ["11", "11", "15", "15"]
+        assert all(t.reward == 0.5 for t in trajectories)
+        assert controller.replica_metrics[0]["prefill_tokens_computed"] == 8
+    opened = Counter((k, s, url) for event, k, s, url in calls if event == "reset")
+    closed = Counter((k, s, url) for event, k, s, url in calls if event == "close")
+    assert opened == closed
+    assert all(
+        (s, url)
+        == ((71, agent["url"]) if k == "11" else (72, agent["replica_urls"][0]))
+        for k, s, url in opened
+    )
+
+
+def test_served_policy_check_rejects_stale_scores_with_identical_argmax(monkeypatch):
+    from scripts.qualify_gemma_served_policy import compare, rollout
+
+    logits = torch.arange(12, dtype=torch.float32)
+    expected = logits.log_softmax(0)
+    served = expected
+
+    def reply(client, url, path, *, json):
+        scores = {f"token_id:{i}": value.item() for i, value in enumerate(served)}
+        return {
+            "choices": [
+                {
+                    "prompt_token_ids": json["prompt"],
+                    "token_ids": [served.argmax().item()],
+                    "logprobs": {"top_logprobs": [scores]},
+                }
+            ]
+        }
+
+    monkeypatch.setattr(rollout, "request", reply)
+    rows = [([6, 7], expected)]
+    result = compare(None, "", rows, full_vocab=True)
+    assert result["matching_argmax"] == 1
+    assert result["checks"][0]["total_variation"] == 0
+    served = (0.5 * logits).log_softmax(0)
+    with pytest.raises(ValueError, match="Live policy reference failed"):
+        compare(None, "", rows, full_vocab=True)
