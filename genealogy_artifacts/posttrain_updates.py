@@ -3,6 +3,7 @@
 import math
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import partial
 from time import perf_counter
 
 import torch
@@ -56,6 +57,48 @@ def _token_nll(logits, targets, temperature):
 
 
 _compiled_token_nll = torch.compile(_token_nll, fullgraph=True, dynamic=True)
+
+
+class _ChunkedPolicyNLL(torch.autograd.Function):
+    """Recompute each vocabulary tile in backward, retaining only the input logits."""
+
+    @staticmethod
+    def forward(ctx, logits, targets, temperature, rows_per_chunk, nll):
+        ctx.save_for_backward(logits, targets)
+        ctx.temperature = temperature
+        ctx.rows_per_chunk = rows_per_chunk
+        ctx.nll = nll
+        return torch.cat(
+            [
+                nll(values, labels, temperature)
+                for values, labels in zip(
+                    logits.split(rows_per_chunk),
+                    targets.split(rows_per_chunk),
+                    strict=True,
+                )
+            ]
+        )
+
+    @staticmethod
+    def backward(ctx, derivatives):
+        logits, targets = ctx.saved_tensors
+        gradient = torch.empty_like(logits)
+        for start in range(0, len(targets), ctx.rows_per_chunk):
+            rows = slice(start, start + ctx.rows_per_chunk)
+            with torch.enable_grad():
+                values = logits[rows].detach().requires_grad_(True)
+                losses = ctx.nll(values, targets[rows], ctx.temperature)
+                (partial,) = torch.autograd.grad(losses, values, derivatives[rows])
+            gradient[rows].copy_(partial)
+        return gradient, None, None, None, None
+
+
+def gemma_policy_nll(logits, targets, temperature, *, nll=_token_nll):
+    # One tile of temperature-scaled FP32 logits occupies at most 256 MiB.
+    rows_per_chunk = max(1, (256 << 20) // (4 * logits.shape[-1]))
+    if len(targets) <= rows_per_chunk:
+        return nll(logits, targets, temperature)
+    return _ChunkedPolicyNLL.apply(logits, targets, temperature, rows_per_chunk, nll)
 
 
 def token_logps(
@@ -480,6 +523,8 @@ def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
         ):
             raise ValueError("Compiled policy loss requires a CUDA BF16 Gemma policy")
         nll = _compiled_token_nll
+    if model.config.model_type in GEMMA_TEXT:
+        nll = partial(gemma_policy_nll, nll=nll)
     if spec["logprob_backend"] == "packed":
         rows = [
             Example(

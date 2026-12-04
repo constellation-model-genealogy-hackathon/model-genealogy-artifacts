@@ -2337,3 +2337,20 @@ def test_served_policy_check_rejects_stale_scores_with_identical_argmax(monkeypa
     served = (0.5 * logits).log_softmax(0)
     with pytest.raises(ValueError, match="Live policy reference failed"):
         compare(None, "", rows, full_vocab=True)
+
+
+@pytest.mark.parametrize("temperature", [0.8, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chunked_gemma_policy_nll_preserves_per_action_gradients(temperature, dtype):
+    from genealogy_artifacts.posttrain_updates import _ChunkedPolicyNLL, _token_nll
+
+    gen = torch.Generator().manual_seed(141)
+    values = torch.randn(17, 123, dtype=dtype, generator=gen).requires_grad_(True)
+    labels = torch.randint(123, (17,), generator=gen)
+    weights = torch.randn(34, generator=gen)[::2]
+    reference = _token_nll(values, labels, temperature)
+    tiled = _ChunkedPolicyNLL.apply(values, labels, temperature, 4, _token_nll)
+    (expected_grad,) = torch.autograd.grad(reference, values, weights)
+    (actual_grad,) = torch.autograd.grad(tiled, values, weights)
+    torch.testing.assert_close(tiled, reference, rtol=0, atol=0)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
