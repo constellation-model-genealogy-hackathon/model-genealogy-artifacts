@@ -81,6 +81,12 @@ def fixture(args):
         export_at=[args.checkpoint_at] if args.checkpoint_at is not None else [],
         checkpoint_every=1,
     )
+    if args.rollout_batch is not None:
+        if args.rollout_batch <= 0:
+            raise ValueError("The per-replica rollout batch must be positive")
+        stage["rollout_batch_size"] = stage["agent_rollout_batch_size"] = (
+            args.rollout_batch
+        )
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
 
 
@@ -141,20 +147,24 @@ def benchmark(args):
         result = request(client, agent, method, **kwargs)
         with lock:
             calls[method] += 1
-            if method == "step" and result.get("done"):
-                calls["terminal"] += 1
-                calls["positive_terminal"] += int(result.get("reward", 0) > 0)
+            if method == "step":
+                if result.get("done"):
+                    calls["terminal"] += 1
+                    calls["positive_terminal"] += int(result.get("reward", 0) > 0)
+                if kwargs["action"]["name"] == "reserve_bed":
+                    calls["reservation_calls"] += 1
         return result
 
     def instrumented_sample(model, tokenizer, prompts, cap, temperature, **kwargs):
         if midpoint_published():
             raise Finished("qualification midpoint published")
+        input_tokens = sum(map(len, prompts))
         started = perf_counter()
         result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
         emit(
             "generation",
             episodes=len(prompts),
-            input_tokens=sum(map(len, prompts)),
+            input_tokens=input_tokens,
             cap=cap,
             generated_tokens=sum(len(tokens) for tokens, _ in result),
             max_response=max(len(tokens) for tokens, _ in result),
@@ -504,10 +514,17 @@ def main():
         default="replicated_envscaler",
     )
     f.add_argument(
-        "--decode", choices=("transformers", "cuda_graph"), default="transformers"
+        "--decode",
+        choices=("transformers", "cuda_graph", "cuda_graph_pipelined"),
+        default="transformers",
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--rollout-batch",
+        type=int,
+        help="Number of simultaneous episodes per policy replica",
+    )
     f.add_argument("--steps", type=int, default=1)
     f.add_argument(
         "--checkpoint-at",

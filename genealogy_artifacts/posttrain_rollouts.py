@@ -320,6 +320,35 @@ def rollout_batches(tasks, spec):
             yield indices[start : start + width]
 
 
+def pipelined_turn(sampler, generate, group, advance, pool, timings):
+    """Start independent native turns as their EOS rows finish decoding."""
+    pending = {}
+
+    def dispatch(index, response):
+        if index in pending:
+            raise RuntimeError("A generated row was dispatched twice")
+        pending[index] = pool.submit(advance, (group[index], response))
+
+    sampler.on_response = dispatch
+    try:
+        samples = generate()
+        if timings is not None:
+            timings["early_tool_dispatches"] = timings.get(
+                "early_tool_dispatches", 0
+            ) + len(pending)
+        for index, response in enumerate(samples):
+            if index not in pending:
+                dispatch(index, response)
+    finally:
+        # Let each native operation finish before the next turn or session close.
+        sampler.on_response = None
+        start = perf_counter()
+        wait(pending.values())
+        if timings is not None:
+            timings["environment_phase_seconds"] += perf_counter() - start
+    return [pending[index].result() for index in range(len(group))]
+
+
 def rollout(
     model,
     tokenizer,
@@ -408,13 +437,15 @@ def rollout(
                         groups.setdefault(cap, []).append(item)
                     active = []
                     for cap, group in groups.items():
-                        samples = sampler(
-                            model,
-                            tokenizer,
-                            [item.tokens for item in group],
-                            cap,
-                            temperature,
-                        )
+
+                        def generate():
+                            return sampler(
+                                model,
+                                tokenizer,
+                                [item.tokens for item in group],
+                                cap,
+                                temperature,
+                            )
 
                         def advance_one(pair):
                             item, (tokens, truncated) = pair
@@ -429,7 +460,16 @@ def rollout(
                                 stops,
                             )
 
-                        done = ordered(advance_one, zip(group, samples, strict=True))
+                        if pool is not None and getattr(
+                            sampler, "pipeline_tools", False
+                        ):
+                            done = pipelined_turn(
+                                sampler, generate, group, advance_one, pool, timings
+                            )
+                        else:
+                            done = ordered(
+                                advance_one, zip(group, generate(), strict=True)
+                            )
                         active.extend(
                             item
                             for item, ended in zip(group, done, strict=True)

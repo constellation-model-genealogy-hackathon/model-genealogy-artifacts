@@ -1,5 +1,6 @@
 """CUDA graph replay of one-token forwards on a gathered BF16 text policy."""
 
+import traceback
 from time import perf_counter
 
 import torch
@@ -7,7 +8,7 @@ import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from .posttrain_prefill import PromptPrefill
-from .posttrain_rollouts import sample
+from .posttrain_rollouts import sample, trim_responses
 from .posttrain_weights import GEMMA_TEXT
 
 
@@ -151,8 +152,26 @@ class DecodeGraph:
                 forward()
             torch.cuda.current_stream().wait_stream(stream)
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=stream):
-                self.logits = forward()
+            # capture_end can mask the forward exception. Keep the failing
+            # operation visible when Mesh.all propagates the error to peers.
+            first_error = None
+            try:
+                with torch.cuda.graph(self.graph, stream=stream):
+                    try:
+                        self.logits = forward()
+                    except Exception as error:
+                        first_error = error
+                        raise
+            except Exception as error:
+                if first_error is not None and error is not first_error:
+                    frames = traceback.extract_tb(first_error.__traceback__)
+                    location = frames[-1]
+                    raise RuntimeError(
+                        f"CUDA graph capture failed in {location.filename}:"
+                        f"{location.lineno} "
+                        f"({location.name}): {first_error}"
+                    ) from first_error
+                raise
         finally:
             model.config._attn_implementation = previous
             ALL_ATTENTION_FUNCTIONS.register(
@@ -169,8 +188,10 @@ class DecodeGraph:
 class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
 
-    def __init__(self, stops):
+    def __init__(self, stops, *, pipeline_tools=False):
         self.stops = stops
+        self.pipeline_tools = pipeline_tools
+        self.on_response = None
         self.graph = None
         self.smaller = {}
         self.history = PromptPrefill()
@@ -227,6 +248,7 @@ class GraphSampler:
         active = torch.ones(input_ids.size(0), dtype=torch.bool, device=model.device)
         end = generation_config.max_length
         live_rows = torch.arange(input_ids.size(0), device=model.device)
+        pending = torch.ones_like(active) if self.on_response is not None else None
         sequences = input_ids.new_empty((input_ids.size(0), end))
         sequences[:, :width].copy_(input_ids)
         for slot in range(width, end):
@@ -240,6 +262,20 @@ class GraphSampler:
             active = active & ~stopping_criteria(sequences[:, : slot + 1], None)
             if not active.any() or slot + 1 == end:
                 break
+            if pending is not None and (slot - width + 1) % 16 == 0:
+                finished = (pending & ~active).nonzero().flatten()
+                if finished.numel():
+                    prefix = sequences[:, width : slot + 1].index_select(0, finished)
+                    for row, response in zip(
+                        finished.tolist(),
+                        trim_responses(prefix.tolist(), self.stops),
+                        strict=True,
+                    ):
+                        # A non-EOS stopping criterion can leave padding in the
+                        # final response. Let the ordinary return path handle it.
+                        if not response[1]:
+                            self.on_response(row, response)
+                    pending.index_fill_(0, finished, False)
             if slot == width:
                 batch = 1 << (input_ids.size(0) - 1).bit_length()
                 capacity = (end + 1023) // 1024 * 1024

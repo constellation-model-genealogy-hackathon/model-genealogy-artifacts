@@ -213,10 +213,14 @@ def validate_stage(step, datasets):
             integer(step[key], key)
         number(step["temperature"], "temperature", exclusive=True)
         number(step["clip_ratio"], "clip_ratio", exclusive=True)
-        if step["rollout_decode"] not in {"transformers", "cuda_graph"}:
+        if step["rollout_decode"] not in {
+            "transformers",
+            "cuda_graph",
+            "cuda_graph_pipelined",
+        }:
             raise ValueError("Unknown rollout_decode")
         if (
-            step["rollout_decode"] == "cuda_graph"
+            step["rollout_decode"] != "transformers"
             and step["rollout_backend"] != "replicated_envscaler"
         ):
             raise ValueError("CUDA graph decoding requires replicated_envscaler")

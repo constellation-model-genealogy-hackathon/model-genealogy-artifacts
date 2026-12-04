@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import uuid
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -165,6 +165,39 @@ class Mesh:
         return results
 
 
+@contextmanager
+def gathered_rollout(engine):
+    from deepspeed import zero
+
+    offload = engine.optimizer.parameter_offload
+    # The ZeRO coordinator and the engine's throughput timer are separate
+    # root hooks. The timer synchronizes every forward starting at update
+    # three, which is illegal inside CUDA graph capture. Gathered inference
+    # needs neither these training hooks nor the submodule partition hooks.
+    handles = [
+        engine.module_forward_pre_hook,
+        engine.module_forward_post_hook,
+        offload.fwd_pre_hook,
+        *offload.forward_hooks,
+        *offload.backward_hooks,
+    ]
+    with zero.GatheredParameters(engine.module.parameters()), ExitStack() as restore:
+        for handle in handles:
+            hooks = handle.hooks_dict_ref()
+            if hooks is None or handle.id not in hooks:
+                raise RuntimeError(
+                    "Missing registered ZeRO hook on the gathered policy"
+                )
+            restore.callback(hooks.__setitem__, handle.id, hooks[handle.id])
+            # Keep the handle and its ordering relative to user-installed hooks.
+            hooks[handle.id] = _inactive_zero_hook
+        yield engine
+
+
+def _inactive_zero_hook(*args):
+    return None
+
+
 def rollout_weight_context(engine, mesh, stage):
     """Gather the live ZeRO weights once while HF generates an RL batch."""
     if stage.get("rollout_backend") not in {
@@ -172,7 +205,6 @@ def rollout_weight_context(engine, mesh, stage):
         "replicated_envscaler",
     }:
         return nullcontext()
-    from deepspeed.runtime.zero.stage3 import unwrap_model_for_generation
 
     def check_capacity():
         required = sum(
@@ -186,7 +218,7 @@ def rollout_weight_context(engine, mesh, stage):
             )
 
     mesh.all(check_capacity)
-    return unwrap_model_for_generation(engine)
+    return gathered_rollout(engine)
 
 
 class CollectiveRollouts:
@@ -254,10 +286,13 @@ class CollectiveRollouts:
             sampler = partial(
                 sample, synced_gpus=False, stops=stops, share_prefill=True
             )
-            if spec.get("rollout_decode") == "cuda_graph":
+            if spec.get("rollout_decode") in {"cuda_graph", "cuda_graph_pipelined"}:
                 from .posttrain_graph_decode import GraphSampler
 
-                sampler = GraphSampler(stops)
+                sampler = GraphSampler(
+                    stops,
+                    pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
+                )
             items = rollout(
                 self.model,
                 self.tokenizer,

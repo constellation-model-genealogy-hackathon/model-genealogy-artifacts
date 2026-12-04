@@ -382,3 +382,123 @@ def test_size_weighted_rl_targets_preserve_campaign_budget():
     )
     assert projected_cost == pytest.approx(4000)
     assert projected_cost * 0.8 == pytest.approx(3200)
+
+
+@pytest.mark.parametrize("generation_fails", [False, True])
+def test_pipelined_tools_run_during_generation_and_drain_on_failure(generation_fails):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from genealogy_artifacts.posttrain_rollouts import pipelined_turn
+
+    sampler = SimpleNamespace(on_response=None)
+    started, release, finished = Event(), Event(), Event()
+    handled = []
+
+    def advance(pair):
+        index, response = pair
+        if index == 1:
+            started.set()
+            assert release.wait(5)
+            finished.set()
+        handled.append((index, response))
+        return index == 1
+
+    responses = [([9], True), ([3, 2], False)]
+
+    def generate():
+        sampler.on_response(1, responses[1])
+        assert started.wait(5)
+        release.set()
+        if generation_fails:
+            raise ValueError("decoder failed")
+        return responses
+
+    timings = {"environment_phase_seconds": 0.0}
+    with ThreadPoolExecutor(2) as pool:
+        if generation_fails:
+            with pytest.raises(ValueError, match="decoder failed"):
+                pipelined_turn(sampler, generate, [0, 1], advance, pool, timings)
+            assert handled == [(1, responses[1])]
+        else:
+            done = pipelined_turn(sampler, generate, [0, 1], advance, pool, timings)
+            assert done == [False, True]
+            assert sorted(handled) == list(enumerate(responses))
+            assert timings["early_tool_dispatches"] == 1
+    assert sampler.on_response is None and finished.is_set()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph")
+@torch.no_grad()
+def test_graph_streams_exact_eos_rows_before_longer_rows(monkeypatch):
+    from genealogy_artifacts import posttrain_graph_decode as decode
+    from genealogy_artifacts.posttrain_rollouts import padded, trim_responses
+
+    model = student(Apertus1p5TextConfig, device="cuda")
+    prompts = [[4, 7], [3, 5], [4, 7], [3, 5]]
+    checkpoints = []
+
+    def controlled(model, tokenizer, prompts, cap, temperature, **kwargs):
+        ids, _ = padded(prompts, 0, model.device, left=True)
+        width = ids.size(1)
+
+        def processor(sequence, scores):
+            step = sequence.size(1) - width
+            choice = torch.tensor(
+                [2 if step == 3 else 7, 2 if step == 24 else 6, 8, 5], device=ids.device
+            )
+            return torch.full_like(scores, -torch.inf).scatter_(1, choice[:, None], 0.0)
+
+        cfg = SimpleNamespace(pad_token_id=0, max_length=width + cap, do_sample=False)
+        sequences = kwargs["custom_generate"](
+            model, ids, processor, lambda seq, _: seq[:, -1].eq(2), cfg
+        )
+        return trim_responses(sequences[:, width:].tolist(), [2])
+
+    monkeypatch.setattr(decode, "sample", controlled)
+    expected = decode.GraphSampler([2])(model, TOKENIZER, prompts, 40, 0)
+    sampler = decode.GraphSampler([2], pipeline_tools=True)
+    sampler.on_response = lambda index, response: checkpoints.append((index, response))
+    actual = sampler(model, TOKENIZER, prompts, 40, 0)
+    assert actual == expected
+    assert checkpoints == [(0, expected[0]), (1, expected[1])]
+    assert expected[2][1] and expected[3][1]
+
+
+def test_gathered_rollout_restores_only_zero_hooks_even_on_error(monkeypatch):
+    from contextlib import nullcontext
+
+    deepspeed = pytest.importorskip("deepspeed")
+    from genealogy_artifacts.posttrain_zero3 import gathered_rollout
+
+    model = torch.nn.Linear(2, 1)
+    invoked = []
+    timer = model.register_forward_pre_hook(
+        lambda *_: invoked.append("timer"), with_kwargs=True
+    )
+    epilogue = model.register_forward_hook(lambda *_: invoked.append("epilogue"))
+    root = model.register_forward_pre_hook(lambda *_: invoked.append("coordinator"))
+    user = model.register_forward_pre_hook(lambda *_: invoked.append("user"))
+    fetch = model.register_forward_pre_hook(lambda *_: invoked.append("fetch"))
+    release = model.register_forward_hook(lambda *_: invoked.append("release"))
+    offload = SimpleNamespace(
+        fwd_pre_hook=root, forward_hooks=[fetch], backward_hooks=[release]
+    )
+    engine = SimpleNamespace(
+        module=model,
+        optimizer=SimpleNamespace(parameter_offload=offload),
+        module_forward_pre_hook=timer,
+        module_forward_post_hook=epilogue,
+    )
+    monkeypatch.setattr(
+        deepspeed.zero, "GatheredParameters", lambda params: nullcontext()
+    )
+    with pytest.raises(ValueError, match="tool error"), gathered_rollout(engine):
+        model(torch.zeros(1, 2))
+        assert invoked == ["user"]
+        raise ValueError("tool error")
+    invoked.clear()
+    model(torch.zeros(1, 2))
+    assert invoked == ["timer", "coordinator", "user", "fetch", "epilogue", "release"]
+    for handle in (timer, root, user, fetch, epilogue, release):
+        handle.remove()
