@@ -1,0 +1,99 @@
+# EnvScaler RL qualification
+
+The production unit is one 256-episode GRPO update. The approved recipe draws 32 prompts and samples eight episodes per prompt, allows 24 native tool turns, limits each response to 1,024 tokens, and uses a 16,384-token context. One endpoint receives 64 updates, or 16,384 episodes. The rollout length and the amount of policy scoring depend on the sampled trajectories and rewards.
+
+Per-update counts and memory are available in the measurement file. [Machine-readable results](envscaler-throughput.json)
+
+The qualification target is three consecutive live optimizer updates in at most **457.44 seconds each**. This gives 20% time headroom against the 571.8-second budget. Each update must complete all 256 resets and closes, execute native tool steps, include a prompt group with reward variance, and have a finite positive gradient norm. The benchmark checks the approved task and worker fingerprints. The 299-task held-out evaluation and production collection remain separate.
+
+## Four-H200 Apertus measurements
+
+The runs below started from the released BF16 Apertus 1.5 8B text weights. The first update uses the same prompt schedule and sampling configuration in each measurement. Numerically different attention kernels can change the sampled actions, episode durations and number of groups contributing gradients. The qualification rental costs $21.80395 per node-hour including disk.
+
+| BF16 implementation | Full update | Rollout incl. tools | Generated tokens/s | Episodes/h | Peak GiB/GPU | 64-update time at this rate | 64-update compute and disk |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial decoder graph | 11m28s | 10m37s | 242 | 1,340 | 83.1 | 12.23 h | $267 |
+| Grouped attention, prefix reuse, active-row compaction | 2m36s | 2m08s | 1,147 | 5,907 | 82.4 | 2.77 h | $60 |
+| Same decoder with sampling graph | 2m45s | 2m17s | 1,075 | 5,599 | 82.4 | 2.93 h | $64 |
+| Split-K BF16 attention on 128-wide heads, sampling graph | 3m36s | 2m58s | 883 | 4,272 | 82.7 | 3.84 h | $84 |
+| Grouped BF16 decoder, foreground portable gather | 2m41s before staging | 2m14s | 1,099 | 5,709 | 82.4 | 2.87 h | $63 |
+| Grouped BF16 decoder, asynchronous CPU portable gather | 2m38s before staging | 2m10s | 1,132 | 5,816 | 82.4 | 2.82 h | $61 |
+
+The fastest row generated 147,349 action tokens, completed 256 native episodes and updated the policy with gradient norm 0.09079. Its 64-step projection uses one observation. Initial setup, checkpointing, export, transfer and held-out evaluation are additional. The sampling-graph and 128-wide split-K experiments each stopped at update 2 on a native exception in the pinned `reserve_bed` tool. Its environment source shadows the `datetime` module with the class and then calls `datetime.datetime.utcnow()`. That environment supplies 50 of the 1,700 RL tasks. The trainer preserves the native error and fails the update.
+
+The instrumented split-K run computed 302,810 new prefill tokens, generated 156,803 action tokens, and scored 345,195 transcript tokens with nonzero group advantages. A parameter-FLOP estimate gives **3.0% end-to-end MFU** and **13.5% during policy forward/backward**. It uses 2 × 8.609B parameters per new inference token, 6 × 8.609B per policy-scoring token, and 989 dense BF16 TFLOP/s per H200. Attention FLOPs, padding, recomputation and CPU tool execution are outside the useful-FLOP numerator. The instrumented grouped-decoder run reached 2.5% end-to-end and 10.8% during policy forward/backward with four mixed groups. The 2m36s run predates the prefill counters.
+
+## Readiness in the requested order
+
+| Student | Real optimizer evidence | Three-update throughput gate |
+| --- | --- | --- |
+| Apertus 1.5 8B | Full 256-episode updates from released weights, native rewards and distributed AdamW | Open. The pinned tool failed at update 2 in two runs. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Waiting for Apertus. |
+| Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
+| Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for 31B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
+| GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Llama. |
+
+GPT-OSS 120B is deferred. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
+
+## Execution and checkpointing
+
+The optimized ZeRO-3 path gathers the current BF16 policy once per rollout update. Each GPU generates independent native EnvScaler episodes with preserved group membership and environment seeds. Completed trajectories return to their original order for global group normalization. The trainer distributes packed teacher-forced policy scoring across ranks and normalizes the gradient over the global token denominator. Zero-advantage groups contribute no policy gradient.
+
+The decoder reuses prompt-prefix KV across tool turns and graphs single-token policy forwards. It compacts finished rows while retaining the original sampling row order. Native Transformers logits processors and stopping criteria run at every sampling step. Gemma uses a ring for sliding KV and a separate cache for full attention. Measured H200 microkernels at batch eight used 51, 32, 70 and 203 microseconds for BF16 split-K at the Apertus, Gemma sliding, Gemma 12B full and Gemma 31B full geometries. Corresponding scaled FP8 KV times were 60, 40, 84 and 275 microseconds. End-to-end comparisons determine the production choice.
+
+During a mid-RL checkpoint the trainer snapshots rank-local ZeRO tensors, optimizer moments, RNG and report state. A CPU writer per rank serializes and hashes the snapshot. The optimized portable writer stages each rank’s own BF16 partition and gathers it on CPU while rollout proceeds. A dedicated Gloo group publishes the recovery pointer after all ranks succeed. Portable milestone tensors also receive private CPU copies. The writer commits the portable directory by rename and records its fingerprint. The next rollout and optimizer update may proceed while these writes run. The next checkpoint waits for outstanding writes, keeping at most one checkpoint generation in flight. Preflight reserves host memory for the resumable and portable snapshots. Initial and final saves complete before their dependent work starts.
+
+### Measured checkpoint overlap
+
+The four-H200 test moved the production midpoint to update 1 of a bounded fixture. Both implementations saved a complete released-size Apertus optimizer and model. The next batch ran native EnvScaler actions during publication. The adjacent publication times are measured from each artifact’s own staging start and overlap.
+
+| Portable snapshot implementation | Recovery staging on trainer | Portable staging on trainer | Combined trainer pause | Recovery durable | Portable durable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gather full parameters on the trainer | 4.45 s | 13.76 s | 18.21 s | 41.18 s | 61.82 s |
+| Stage rank-local BF16 partitions, gather on writer | 4.53 s | 5.21 s | **9.74 s** | 42.32 s | 79.02 s |
+
+Moving the portable gather to the CPU writer cut its foreground pause by 62%. It extended time to portable publication by 17.20 s. The prior resume pointer stays valid until the new recovery state is durable. A test that deliberately held the write through the following optimizer update then interrupted and resumed the trainer matched synchronous midpoint weights, final weights, AdamW state and per-rank Python, NumPy, Torch and CUDA RNG state exactly. Separate H200 checks compared packed and separate-example GRPO loss and output-head gradients. Both released-size runs rehashed all 12 ZeRO recovery files (103.31 GB), reconstructed the model from four FP32 master partitions, and matched every one of the portable export’s 451 tensors (8,609,083,520 elements, 17.26 GB on disk). The full suite passed 335 tests with 26 skips. Explicit one-GPU and two-H200 restart checks also passed.
+
+## Qualification spend
+
+Vast instance `64027241` was released on December 4, 2026. The provider posted **$25.71 of the $64.00 authorization**. The itemization is $24.376 for compute, $0.900 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.25 across the two authorizations.
+
+## Reproduction
+
+Use the repository lockfile and point the worker at the approved `rl-bundle`, upstream simulator and container image. For the original pin the worker source is Git blob `89e84f509c6fa72c029f12120671e4e1e7144b7a`, present in commit `850baf80cc42bed4ab7e60449afd0017c38f89af`. Set `MODEL` to the local BF16 text export and `MANIFEST` to the approved RL manifest. The timing fixture omits initial and final exports and evaluations. Passing `--checkpoint-at 1` exercises a real intermediate recovery checkpoint and portable export at the first update.
+
+On the Docker host, run the pinned worker in a separate terminal. The fixture's default URL is `http://127.0.0.1:18869` on each training rank. The benchmark used a loopback SSH tunnel from the GPU node to this worker.
+
+```bash
+bundle="$PWD/outputs/envscaler-webshop-v1"
+worker_dir=$(mktemp -d)
+git cat-file blob 89e84f509c6fa72c029f12120671e4e1e7144b7a > "$worker_dir/envscaler_worker.py"
+.venv/bin/python "$worker_dir/envscaler_worker.py" \
+  --bundle "$bundle/envscaler-qualified/rl-bundle" \
+  --upstream "$bundle/envscaler-upstream/interact_with_env" \
+  --image sha256:518a9a8f753b41c2d9da48ad4132dcffc146c774c8c3e7ec8b1b38324988bac6 \
+  --port 18869
+```
+
+On the training node, use the locked environment and launch all four ranks.
+
+```bash
+uv sync --locked --python 3.11 --extra zero3 --extra fa4 --extra fused-loss
+export PYTHONPATH="$PWD" PATH="$PWD/.venv/bin:$PATH"
+mkdir -p outputs/qualification
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" \
+  outputs/qualification/apertus.yaml --steps 3 --decode cuda_graph \
+  --scoring packed --score-batch 8 --checkpoint-at 1
+torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
+  outputs/qualification/apertus.yaml outputs/qualification/apertus
+python scripts/benchmark_envscaler.py verify outputs/qualification/apertus \
+  --hourly 21.803947
+POSTTRAIN_ZERO3_CUDA=2 python -m pytest -q tests/test_posttrain_zero3.py \
+  -k apertus_async_rl_checkpoint_resume
+python -m pytest -q tests/test_envscaler_throughput.py
+python scripts/benchmark_envscaler.py kernels --compare-fp8
+```
+
+On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
+
+For a bounded checkpoint-only qualification add `--until-midpoint` to the trainer benchmark command. It returns after both artifacts are durable and the active native sessions have closed. Run `python scripts/benchmark_envscaler.py check-midpoint outputs/qualification/apertus/trainer` on the stopped midpoint to rehash every recovery file and compare every portable tensor with the assembled ZeRO master weights. Use a fresh output directory for every benchmark. A production run uses its bound training recipe and normal `posttrain --backend zero3` entry point. The throughput fixture must never serve as a production recipe.
