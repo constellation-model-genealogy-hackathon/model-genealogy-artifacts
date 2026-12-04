@@ -359,3 +359,83 @@ def test_scoring_weight_cache_respects_byte_budget_and_releases_on_failure():
     with zero.cached_scoring_weights(engine, 1):
         assert all(not w.ds_active_sub_modules for w in model.weights)
     assert releases == [True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA weight staging")
+def test_paged_weight_pipeline_overlaps_stage_and_waits_for_ack(monkeypatch):
+    import base64
+    import pickle
+    from threading import Event
+
+    from genealogy_artifacts.posttrain_weights import checkpoint_tensors
+
+    model = (
+        torch.nn.Sequential(*(torch.nn.Linear(48, 32, bias=False) for _ in range(5)))
+        .cuda()
+        .bfloat16()
+    )
+    model.tied = model[0]
+    model.register_buffer(
+        "tail", torch.tensor([7, 5, 3], dtype=torch.int32, device="cuda")
+    )
+    tensors = list(checkpoint_tensors(model))
+    chunks = [
+        [(names[0], p, p.shape, p.numel() * p.element_size())] for p, names in tensors
+    ]
+    monkeypatch.setattr(paged, "live_weight_chunks", lambda *_: chunks)
+    buffers = {}
+
+    def register(tensor):
+        key = len(buffers)
+        buffers[key] = tensor
+        return None, key
+
+    monkeypatch.setattr(paged, "reduce_tensor", register)
+    staged, receiving = Event(), Event()
+    count = 0
+
+    def run(fn, *args):
+        nonlocal count
+        if fn.__name__ == "stage":
+            count += 1
+            if count == 2:
+                assert receiving.wait(8)
+        value = fn(*args)
+        if fn.__name__ == "stage" and count == 2:
+            staged.set()
+        return value
+
+    mesh = SimpleNamespace(
+        all=run,
+        local_rank=0,
+        host_gather=lambda row: [row],
+        on_hosts=lambda fn, *a, **k: fn(*a, **k),
+    )
+    received, finished = [], []
+
+    def request(_, url, route, *, json=None):
+        if route == "/update_weights":
+            info = json["update_info"]
+            (slot,) = pickle.loads(
+                base64.b64decode(info["ipc_handles_pickled"])
+            ).values()
+            if not received:
+                receiving.set()
+                assert staged.wait(8)
+            (name,) = info["names"]
+            (size,) = info["tensor_sizes"]
+            received.append((name, buffers[slot][:size].cpu().clone()))
+        if route == "/finish_weight_update":
+            finished.append(json["weight_version"])
+        return {}
+
+    monkeypatch.setattr(paged, "request", request)
+    paged.push_live_weights(mesh, model, None, "local", 37, pipeline=True)
+    assert finished == ["37"] and len(buffers) == len(chunks)
+    assert len({buffer.data_ptr() for buffer in buffers.values()}) == 2
+    assert len(received) == len(tensors) == 6
+    for (name, data), (param, names) in zip(received, tensors, strict=True):
+        assert name == names[0]
+        torch.testing.assert_close(
+            data, param.detach().flatten().view(torch.uint8).cpu(), atol=0, rtol=0
+        )

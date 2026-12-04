@@ -661,3 +661,21 @@ Four on-demand VMs each ran one H200 SXM, a colocated BF16 vLLM replica and one 
 The complete rollout produced 485,493 actions with 3,467 native tool calls, 256 closed sessions and 20 mixed-reward groups. Rollout and planning took 553.91 seconds, or 876.48 actions/s, exceeding the 417.68-second full-update target before scoring. The trainer assigned 1,257,091 transcript positions to 12 packed scoring rounds. The first backward exhausted device memory. Rank zero requested 22.46 GiB with 22.37 GiB free. This run produced zero Adam updates. Full-update throughput and MFU on four physical hosts are open. [Machine-readable measurements](envscaler-throughput.json)
 
 The Gemma policy objective now limits each FP32 vocabulary tile to 256 MiB and recomputes its token losses during backward. Ordinary policy updates apply the change to both packed and dense Gemma scoring. The H200 control used the released tied projection with 23,000 selected positions, a 262,144-token vocabulary, soft cap 30 and temperature 0.8. Peak memory fell from 103.96 to 59.04 GiB. All loss values, hidden-state gradients and weight gradients were byte-identical. With a 69.90 GiB allocator limit the repaired head passed and the original head exhausted memory. The repaired full-model multi-host GRPO update still requires qualification.
+
+## Multi-host rollout and scoring qualification
+
+For Llama 70B, `tensor_parallel_envscaler` accepts a host-local `rollout_tensor_parallel_size`. The native decoder partitions query, key, value, attention output and MLP projections. A four-rank Gloo test used two replicas with the released 64-query-head, eight-KV-head geometry. Logits, KV state and greedy tokens matched the unsharded reference across both live policy versions on the reduced model.
+
+For GPT-OSS, `expert_parallel_envscaler` accepts `rollout_expert_parallel_size`. This width must divide the GPU count on each host. The trainer reconstructs contiguous expert shards for each replica when the live policy changes. Routing reductions during decoding stay in the replica group. Two independent CPU replicas matched the upstream grouped matrix multiplication for 32- and 128-expert layouts with distinct inputs and fresh weights. The qualification launch uses a replicated policy when a complete GPT-OSS 20B BF16 replica fits on one GPU. Larger-model GPU optimizer timings remain open.
+
+For paged Gemma, `rollout_pipeline_weight_sync: true` overlaps staging the next ZeRO weight chunk with its predecessor’s acknowledged HTTP transfer to vLLM. Each buffer is sized for the largest chunk assigned to its slot. Switching slots creates a fresh CUDA IPC reference for the pinned vLLM importer. A separate CUDA process using that importer verified 13 tensor payloads in each of nine changed policies, including an integer buffer and a tied parameter. This local fixture measured correctness. The 31B transfer time on a new fleet remains open.
+
+`compile_policy_loss: true` uses compiled FP32 normalization and chosen-token lookup after the model’s own logit transforms. With 640 BF16 action rows on an RTX 4090, alternating eight warm forward/backward measurements per method gave these medians. Both measurements include the clipped GRPO objective and its nonuniform upstream gradients. The decoder, tool calls, vocabulary projection and optimizer are outside the timing interval.
+
+| Released vocabulary | Eager | Compiled | Loss and backward speedup | Eager / compiled incremental peak |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 31B, 262,144 entries | 17.91 ms | 5.65 ms | 3.17× | 1,216 / 704 MiB |
+| GPT-OSS 20B and 120B, 201,088 entries | 9.03 ms | 2.45 ms | 3.68× | 1,473 / 491 MiB |
+| Llama 70B, 128,256 entries | 5.76 ms | 1.74 ms | 3.31× | 939 / 313 MiB |
+
+Across those widths, maximum absolute chosen-action log-probability error was 1.91e-6 and maximum absolute BF16 logit-gradient error was 4.77e-7. An earlier released 31B forward/backward on 4,096 transcript positions and 2,048 actions took 1.441 s eager and 1.431 s compiled. The full 31B acceptance remains three genuine 256-episode updates, each within 417.68 s. The historical best complete 31B update was 1,896.60 s on four B200s. End-to-end released-model GRPO throughput remains unmeasured for GPT-OSS 20B, GPT-OSS 120B and Llama 70B.

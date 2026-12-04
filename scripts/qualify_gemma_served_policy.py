@@ -176,7 +176,7 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
     original_push, original_run = rollout.push_live_weights, rollout.concurrent_episodes
     rows = native_rows = None
 
-    def push(mesh, model, client, url, version):
+    def push(mesh, model, client, url, version, **options):
         nonlocal rows, native_rows
         if check_synthetic:
             rows = mesh.all(lambda: reference(model))
@@ -202,7 +202,7 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
 
             prefixes = mesh.root(load_prefixes)
             native_rows = mesh.all(lambda: batched_reference(model, prefixes))
-        original_push(mesh, model, client, url, version)
+        original_push(mesh, model, client, url, version, **options)
 
     def run(controller, batch, spec, seed, url, **kwargs):
         result = {}

@@ -163,6 +163,7 @@ def validate_stage(step, datasets):
                 "rollout_action_format",
                 "rollout_vllm_url",
                 "rollout_vllm_tensor_parallel_size",
+                "rollout_pipeline_weight_sync",
                 "rollout_tensor_parallel_size",
                 "rollout_expert_parallel_size",
                 "rollout_hierarchical_weights",
@@ -259,6 +260,12 @@ def validate_stage(step, datasets):
         ):
             raise ValueError(
                 "Colocated vLLM rollout requires its backend, decoder and URL together"
+            )
+        if "rollout_pipeline_weight_sync" in step and (
+            not paged or type(step["rollout_pipeline_weight_sync"]) is not bool
+        ):
+            raise ValueError(
+                "Pipelined weight sync requires a boolean and the vLLM backend"
             )
         if "rollout_expert_parallel_size" in step:
             integer(

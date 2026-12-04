@@ -185,7 +185,7 @@ def _expert_replica_rank(rank, rendezvous):
                     model, replica.local_rank, 2, trainer_world=4
                 )
                 expected = [p.chunk(2)[replica.local_rank].clone() for p in params]
-                # Different inputs on each replica detect an unintended full-world reduction.
+                # Different inputs expose accidental full-world reductions.
                 torch.manual_seed(91 + rank // 2 + version)
                 x = torch.randn(21, 64).bfloat16()
                 scores, ids = torch.randn(21, count).topk(4)
@@ -378,9 +378,11 @@ def test_gemma_packed_scoring_distributes_existing_packs_by_synchronous_round():
     assert max(map(len, optimized)) - min(map(len, optimized)) <= 1
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled BF16 Gemma scorer")
-@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
-def test_compiled_gemma_policy_loss_preserves_clipped_gradients(family):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled BF16 policy scorer")
+@pytest.mark.parametrize(
+    "family", [Gemma4TextConfig, Gemma4UnifiedTextConfig, GptOssConfig, LlamaConfig]
+)
+def test_compiled_policy_loss_preserves_clipped_gradients(family):
     model = student(family, "cuda").to(torch.bfloat16)
     task = Task("sample", [])
     rows = [

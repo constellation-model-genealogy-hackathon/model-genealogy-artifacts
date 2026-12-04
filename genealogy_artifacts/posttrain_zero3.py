@@ -233,6 +233,8 @@ class Mesh:
                 self.leader_control = peers_control
 
     def host_gather(self, row):
+        if self.local_world == 1:
+            return [row]
         result = [None] * self.local_world if self.local_rank == 0 else None
         dist.gather_object(
             row, result, dst=self.rank - self.local_rank, group=self.host_control
@@ -317,11 +319,15 @@ class Mesh:
             error = None
         except Exception as exception:
             error = f"Rank {self.rank}: {type(exception).__name__}: {exception}"
+        # A successful call needs only consensus. Serialize rank diagnostics
+        # when a participant actually failed.
+        failed = torch.tensor(error is not None, dtype=torch.uint8, device="cpu")
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=self.control)
+        if not failed.item():
+            return result
         errors = [None] * self.world
         dist.all_gather_object(errors, error, group=self.control)
-        if any(errors):
-            raise RuntimeError("; ".join(item for item in errors if item))
-        return result
+        raise RuntimeError("; ".join(item for item in errors if item))
 
     def live_rollouts(self, function):
         """Stop independent decoders at the next wave after a peer fails."""

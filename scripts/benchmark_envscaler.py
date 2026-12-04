@@ -110,6 +110,8 @@ def fixture(args):
     )
     if getattr(args, "vllm_url", None):
         stage["rollout_vllm_url"] = args.vllm_url
+    if getattr(args, "pipeline_weight_sync", False):
+        stage["rollout_pipeline_weight_sync"] = True
     if getattr(args, "vllm_tp_size", None) is not None:
         stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
     if getattr(args, "native_tp_size", None) is not None:
@@ -627,6 +629,7 @@ def verify(args):
         "rollout_vllm_tensor_parallel_size",
         "rollout_tensor_parallel_size",
         "rollout_expert_parallel_size",
+        "rollout_pipeline_weight_sync",
         "rollout_hierarchical_weights",
         "micro_batch_size",
         "agent_micro_batch_size",
@@ -960,6 +963,7 @@ def main():
         ),
         default="replicated_envscaler",
     )
+    f.add_argument("--pipeline-weight-sync", action="store_true")
     f.add_argument(
         "--native-tp-size", type=int, help="GPUs per host-local native TP replica"
     )
@@ -996,7 +1000,7 @@ def main():
     f.add_argument(
         "--compile-policy-loss",
         action="store_true",
-        help="Qualify compiled FP32 token normalization after Gemma soft-capping",
+        help="Compile FP32 policy token normalization on BF16 Gemma, GPT-OSS or Llama",
     )
     f.add_argument(
         "--slice-to-shortest",

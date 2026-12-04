@@ -49,19 +49,20 @@ def live_weight_chunks(model, limit):
 
 
 @torch.no_grad()
-def push_live_weights(mesh, model, client, url, version):
-    """Keep the IPC allocation live through finish, recycling it after each ACK."""
+def push_live_weights(mesh, model, client, url, version, *, pipeline=False):
+    """Keep IPC storage live through finish and reuse each buffer only after its ACK."""
     from deepspeed import zero
 
     chunks = list(live_weight_chunks(model, 256 << 20))
-    capacity = max(sum(row[3] for row in chunk) for chunk in chunks)
+    count = min(2 if pipeline else 1, len(chunks))
     device = torch.device("cuda", torch.cuda.current_device())
-    buf = mesh.all(lambda: torch.empty(capacity, dtype=torch.uint8, device=device))
     uuid = str(torch.cuda.get_device_properties(device).uuid)
-    handles = mesh.host_gather((uuid, reduce_tensor(buf)[1]))
-    encoded = None
-    if mesh.local_rank == 0:
-        encoded = base64.b64encode(pickle.dumps(dict(handles))).decode("ascii")
+    buffers = []
+    for slot in range(count):
+        capacity = max(sum(row[3] for row in chunk) for chunk in chunks[slot::count])
+        buffers.append(
+            mesh.all(lambda: torch.empty(capacity, dtype=torch.uint8, device=device))
+        )
     mesh.on_hosts(
         request,
         client,
@@ -70,34 +71,73 @@ def push_live_weights(mesh, model, client, url, version):
         json={"init_info": {"packed": True}},
     )
     mesh.on_hosts(request, client, url, "/start_weight_update")
-    for chunk in chunks:
-        params = [tensor for _, tensor, _, _ in chunk if hasattr(tensor, "ds_id")]
+    # Only the HTTP receiver runs on the worker thread. ZeRO and control
+    # collectives always run on the trainer thread in identical rank order.
+    pool = (
+        ThreadPoolExecutor(max_workers=1)
+        if count == 2 and mesh.local_rank == 0
+        else None
+    )
+    with pool if pool is not None else nullcontext():
+        pending = None
+        for i, chunk in enumerate(chunks):
+            slot = i % count
+            buf = buffers[slot]
+            params = [tensor for _, tensor, _, _ in chunk if hasattr(tensor, "ds_id")]
 
-        def stage(chunk=chunk, buf=buf):
-            with zero.GatheredParameters(params) if params else nullcontext():
-                offset = 0
-                for _, tensor, shape, size in chunk:
-                    if tuple(tensor.shape) != shape:
-                        raise ValueError(
-                            "Incomplete live parameter during IPC transfer"
+            def stage():
+                with zero.GatheredParameters(params) if params else nullcontext():
+                    offset = 0
+                    for _, tensor, shape, size in chunk:
+                        if tuple(tensor.shape) != shape:
+                            raise ValueError(
+                                "Incomplete live parameter during IPC transfer"
+                            )
+                        buf[offset : offset + size].copy_(
+                            tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                         )
-                    buf[offset : offset + size].copy_(
-                        tensor.detach().contiguous().reshape(-1).view(torch.uint8)
-                    )
-                    offset += size
-                torch.cuda.synchronize(device)
+                        offset += size
+                    torch.cuda.current_stream(device).synchronize()
 
-        mesh.all(stage)
-        info = {
-            "names": [row[0] for row in chunk],
-            "dtype_names": [str(row[1].dtype).removeprefix("torch.") for row in chunk],
-            "shapes": [row[2] for row in chunk],
-            "tensor_sizes": [row[3] for row in chunk],
-            "ipc_handles_pickled": encoded,
-        }
-        mesh.on_hosts(
-            request, client, url, "/update_weights", json={"update_info": info}
-        )
+            mesh.all(stage)
+            # vLLM caches one imported allocation. Switching slots drops its
+            # previous mapping, so each switch needs a fresh CUDA IPC refcount.
+            if i == 0 or count == 2:
+                handles = mesh.host_gather((uuid, reduce_tensor(buf)[1]))
+                encoded = (
+                    base64.b64encode(pickle.dumps(dict(handles))).decode("ascii")
+                    if mesh.local_rank == 0
+                    else None
+                )
+            info = {
+                "names": [row[0] for row in chunk],
+                "dtype_names": [
+                    str(row[1].dtype).removeprefix("torch.") for row in chunk
+                ],
+                "shapes": [row[2] for row in chunk],
+                "tensor_sizes": [row[3] for row in chunk],
+                "ipc_handles_pickled": encoded,
+            }
+            if count == 1:
+                mesh.on_hosts(
+                    request, client, url, "/update_weights", json={"update_info": info}
+                )
+            else:
+
+                def submit():
+                    if pending is not None:
+                        pending.result()
+                    return pool.submit(
+                        request,
+                        client,
+                        url,
+                        "/update_weights",
+                        json={"update_info": info},
+                    )
+
+                pending = mesh.on_hosts(submit)
+        if count == 2:
+            mesh.on_hosts(lambda: pending.result())
     mesh.on_hosts(
         request,
         client,
@@ -347,7 +387,10 @@ def paged_rollout(controller, batch, spec, seed):
                 request, client, url, "/wake_up", params={"tags": "weights"}
             )
             started = perf_counter()
-            push_live_weights(replicas, model, client, url, seed)
+            options = (
+                {"pipeline": True} if spec.get("rollout_pipeline_weight_sync") else {}
+            )
+            push_live_weights(replicas, model, client, url, seed, **options)
             sync_seconds = perf_counter() - started
             mesh.all(torch.cuda.empty_cache)
             replicas.on_hosts(

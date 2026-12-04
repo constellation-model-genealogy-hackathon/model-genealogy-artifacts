@@ -512,16 +512,17 @@ def set_policy_scoring_mode(model):
 
 def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
     items = [item for item, _ in minibatch]
-    # Gemma has already soft-capped these logits. Fuse the FP32
-    # temperature scaling, normalization and label lookup across the vocab.
+    # The model applies any final soft cap before this temperature-scaled loss.
     nll = _token_nll
     if spec.get("compile_policy_loss", False):
         if (
             model.device.type != "cuda"
-            or model.config.model_type not in GEMMA_TEXT
+            or model.config.model_type not in {*GEMMA_TEXT, "gpt_oss", "llama"}
             or model.dtype != torch.bfloat16
         ):
-            raise ValueError("Compiled policy loss requires a CUDA BF16 Gemma policy")
+            raise ValueError(
+                "Compiled loss requires a CUDA BF16 Gemma, GPT-OSS or Llama policy"
+            )
         nll = _compiled_token_nll
     if model.config.model_type in GEMMA_TEXT:
         nll = partial(gemma_policy_nll, nll=nll)
