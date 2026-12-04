@@ -262,7 +262,14 @@ class PromptPrefill:
         groups.clear()
         tails = [p[length:] for p, length in zip(prompts, lengths, strict=True)]
         width = max(map(len, prompts))
-        past.retain_final_windows(prefix, list(map(len, tails)), width)
+        tail_lengths = list(map(len, tails))
+        uniform = min(tail_lengths) == max(tail_lengths)
+        if uniform:
+            # All suffixes finish at the last batch column. The native cache
+            # already retains the correct right-aligned full and sliding KV.
+            past.sliding.clear()
+        else:
+            past.retain_final_windows(prefix, tail_lengths, width)
         ids, tail_mask = padded(tails, pad_id, device)
         self.padded_tokens += ids.numel()
         mask = torch.cat((prefix_mask, tail_mask), dim=-1)
@@ -305,6 +312,19 @@ class PromptPrefill:
             softcap = model.config.final_logit_softcapping
             if softcap is not None:
                 logits = (logits / softcap).tanh() * softcap
+        if uniform:
+            # Transformers' sliding cache may be a view into a larger last
+            # chunk. Release its discarded columns before retaining the turn.
+            for layer in past.layers:
+                if layer.is_initialized and layer.is_sliding:
+                    if layer.keys.untyped_storage().nbytes() > layer.keys.nbytes:
+                        layer.keys = layer.keys.clone(
+                            memory_format=torch.contiguous_format
+                        )
+                        layer.values = layer.values.clone(
+                            memory_format=torch.contiguous_format
+                        )
+            return past, logits
         past.window_slices.clear()
         ends = prefix + torch.tensor([len(t) for t in tails], device=device)
         for i, layer in enumerate(past.layers):

@@ -392,6 +392,34 @@ def test_ordered_prefix_batch_shares_kv_and_preserves_parent_on_append():
         torch.testing.assert_close(layer.values, values)
 
 
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_uniform_suffix_keeps_compact_kv_for_unequal_parents(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    history = PromptPrefill(chunk_tokens=3)
+    parents = [(11, 18, 26), (12, 17, 19, 21, 23, 25)]
+    history(model, parents, 0)
+    prompts = [p + tuple(range(30, 40)) for p in reversed(parents)]
+    cached, logits = history(model, prompts, 0)
+    fresh, reference = PromptPrefill()(model, prompts, 0)
+    torch.testing.assert_close(logits, reference, atol=3e-5, rtol=1e-4)
+    assert history.reused_tokens == 9
+    for layer, expected in zip(cached.layers, fresh.layers, strict=True):
+        if layer.is_initialized:
+            for buf, ref in (
+                (layer.keys, expected.keys),
+                (layer.values, expected.values),
+            ):
+                assert buf.untyped_storage().nbytes() == buf.nbytes
+                for i, row in enumerate(prompts):
+                    n = min(len(row), buf.size(2))
+                    torch.testing.assert_close(
+                        buf[i, :, -n:], ref[i, :, -n:], atol=4e-5, rtol=1e-4
+                    )
+
+
 @pytest.mark.parametrize("family", FAMILIES[:-1])
 @pytest.mark.parametrize("chunk_tokens", [4, 512])
 @torch.no_grad()
