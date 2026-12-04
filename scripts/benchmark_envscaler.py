@@ -1,0 +1,502 @@
+"""Measure consecutive EnvScaler updates on disposable ZeRO-3 trainer weights."""
+
+import argparse
+import json
+import math
+import os
+from collections import Counter
+from pathlib import Path
+from threading import Lock
+from time import perf_counter
+
+import yaml
+
+
+def fixture(args):
+    recipe = yaml.safe_load(args.template.read_text())
+    (stage,) = recipe["stages"]
+    source = recipe["datasets"]["rl"]
+    if not 1 <= args.steps <= stage["steps"]:
+        raise ValueError("Requested updates must fit the training recipe")
+    if not 1 <= args.prompts <= stage["batch_size"]:
+        raise ValueError("Prompt count must fit the training batch")
+    if not 1 <= args.turns <= source["max_turns"]:
+        raise ValueError("Turn cap must fit the training recipe")
+    if not 1 <= args.tokens <= stage["max_new_tokens"]:
+        raise ValueError("Generation cap must fit the training recipe")
+    if args.checkpoint_at is not None and not 0 < args.checkpoint_at < args.steps:
+        raise ValueError("Checkpoint must precede the final measured update")
+    source.update(
+        path=str(args.manifest.resolve()), url=args.worker, max_turns=args.turns
+    )
+    recipe["model"]["checkpoint"] = str(args.checkpoint.resolve())
+    recipe["datasets"] = {"rl": source}
+    recipe.pop("evaluations", None)
+    stage.update(
+        steps=args.steps,
+        batch_size=args.prompts,
+        rollout_backend=args.backend,
+        rollout_decode=args.decode,
+        logprob_backend=args.scoring,
+        agent_micro_batch_size=args.score_batch,
+        max_new_tokens=args.tokens,
+        export_at=[args.checkpoint_at] if args.checkpoint_at is not None else [],
+        checkpoint_every=1,
+    )
+    args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
+
+
+def benchmark(args):
+    from genealogy_artifacts import posttrain, posttrain_harmony, posttrain_rollouts
+    from genealogy_artifacts import posttrain_zero3 as zero
+    from genealogy_artifacts.posttrain_recipe import read_posttrain_recipe
+
+    recipe = read_posttrain_recipe(args.recipe)
+    (stage,) = recipe.stages
+    if (
+        stage["kind"] != "rl"
+        or stage["checkpoint_every"] != 1
+        or recipe.evaluations
+        or any(s["kind"] != "envscaler" for s in recipe.datasets.values())
+    ):
+        raise ValueError(
+            "Use an EnvScaler-only stage with per-update receipts and no evaluations"
+        )
+    args.out.mkdir(exist_ok=True, parents=True)
+    rank = int(os.environ["RANK"])
+    trace = args.out / f"rank-{rank}.jsonl"
+    if trace.exists():
+        raise FileExistsError(trace)
+    start = perf_counter()
+    lock = Lock()
+    calls = Counter()
+
+    def emit(event, **values):
+        with lock, trace.open("a") as stream:
+            print(
+                json.dumps(
+                    {"event": event, "elapsed": perf_counter() - start, **values}
+                ),
+                file=stream,
+            )
+
+    request = posttrain_rollouts.request_worker
+    sample = zero.sample
+    checkpoint = zero.save_checkpoint
+    previous_receipt = None
+    marker = None
+    if args.until_midpoint:
+        events = stage.get("export_at", ())
+        if len(events) != 1:
+            raise ValueError(
+                "--until-midpoint needs a fixture with one --checkpoint-at"
+            )
+        marker = f"intermediate-checkpoints/{stage['name']}/step-{events[0]:06d}"
+
+    def midpoint_published():
+        if marker is None or not (args.out / "trainer" / marker).is_dir():
+            return False
+        durable = json.loads((args.out / "trainer/resume-zero3.json").read_text())
+        return marker in durable["report"].get("intermediate_exports", {})
+
+    def instrumented_request(client, agent, method, **kwargs):
+        result = request(client, agent, method, **kwargs)
+        with lock:
+            calls[method] += 1
+            if method == "step" and result.get("done"):
+                calls["terminal"] += 1
+                calls["positive_terminal"] += int(result.get("reward", 0) > 0)
+        return result
+
+    def instrumented_sample(model, tokenizer, prompts, cap, temperature, **kwargs):
+        if midpoint_published():
+            raise Finished("qualification midpoint published")
+        started = perf_counter()
+        result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
+        emit(
+            "generation",
+            episodes=len(prompts),
+            input_tokens=sum(map(len, prompts)),
+            cap=cap,
+            generated_tokens=sum(len(tokens) for tokens, _ in result),
+            max_response=max(len(tokens) for tokens, _ in result),
+            seconds=perf_counter() - started,
+        )
+        return result
+
+    class Finished(Exception):
+        pass
+
+    def measured_step(path, mesh, engine, state, entry=None, **kwargs):
+        nonlocal previous_receipt
+        if entry is None:
+            emit("ready")
+            previous_receipt = perf_counter()
+            return
+        if entry["step"] in stage.get("export_at", ()):
+            checkpoint(path, mesh, engine, state, entry, **kwargs)
+        current = perf_counter()
+        entry["seconds_since_previous_receipt"] = current - previous_receipt
+        previous_receipt = current
+        emit("completed", step=entry["step"], worker=dict(calls))
+        workers = mesh.gather(dict(calls))
+
+        def record():
+            row = {**entry, "worker_by_rank": workers}
+            (args.out / f"step-{entry['step']:03d}.json").write_text(
+                json.dumps(row, indent=2) + "\n"
+            )
+            (args.out / "measured-step.json").write_text(
+                json.dumps(row, indent=2) + "\n"
+            )
+
+        mesh.root(record)
+        calls.clear()
+        if entry["step"] == stage["steps"]:
+            raise Finished
+
+    from genealogy_artifacts import posttrain_graph_decode
+
+    zero.sample = posttrain_graph_decode.sample = instrumented_sample
+    posttrain_rollouts.request_worker = posttrain_harmony.request_worker = (
+        instrumented_request
+    )
+    zero.save_checkpoint = measured_step
+    try:
+        posttrain.run(
+            recipe, args.out / "trainer", backend="zero3", device="cuda", resume=False
+        )
+    except Finished:
+        return
+    except RuntimeError as error:
+        # Each rank closes its live worker sessions before the coordinator
+        # propagates this deliberate stop at the next generation boundary.
+        if not midpoint_published() or not all(
+            part.endswith("Finished: qualification midpoint published")
+            for part in str(error).split("; ")
+        ):
+            raise
+        emit("midpoint_published", path=marker)
+        return
+    raise RuntimeError("The trainer exited before recording an update")
+
+
+def verify(args):
+    recipe = yaml.safe_load(args.run.with_suffix(".yaml").read_text())
+    (stage,) = recipe["stages"]
+    source = recipe["datasets"]["rl"]
+    approved = yaml.safe_load(args.template.read_text())
+    expected = approved["stages"][0]
+    for key in ("seed", "version"):
+        if recipe.get(key) != approved.get(key):
+            raise ValueError(f"Gate recipe differs from training at {key}")
+    execution = {
+        "steps",
+        "export_at",
+        "checkpoint_every",
+        "logprob_backend",
+        "rollout_backend",
+        "rollout_decode",
+        "micro_batch_size",
+        "agent_micro_batch_size",
+        "rollout_batch_size",
+        "agent_rollout_batch_size",
+    }
+    for key in (set(stage) | set(expected)) - execution:
+        if stage.get(key) != expected.get(key):
+            raise ValueError(f"Gate stage differs from training at {key}")
+    original_source = approved["datasets"]["rl"]
+    for key in (set(source) | set(original_source)) - {"url", "path"}:
+        if source.get(key) != original_source.get(key):
+            raise ValueError(f"Gate source differs from the approved worker at {key}")
+    if (
+        not math.isfinite(args.target_seconds)
+        or args.target_seconds <= 0
+        or not 0 <= args.margin < 1
+    ):
+        raise ValueError("The time target must be positive and the margin in [0, 1)")
+    if stage["steps"] < 3:
+        raise ValueError(
+            "The repeatability gate needs at least three successive updates"
+        )
+    expected_episodes = stage["batch_size"] * stage["samples_per_prompt"]
+    cutoff = args.target_seconds * (1 - args.margin)
+    rows = []
+    for i in range(1, stage["steps"] + 1):
+        step = json.loads((args.run / f"step-{i:03d}.json").read_text())
+        data = step["sources"]["rl"]
+        workers = step["worker_by_rank"]
+        seconds = step.get(
+            "seconds_since_previous_receipt", step["step_seconds_before_checkpoint"]
+        )
+        norm = step["grad_norm"]
+        ok = (
+            step["step"] == i
+            and step["policy_updates"] == 1
+            and len(norm) == 1
+            and math.isfinite(norm[0])
+            and norm[0] > 0
+            and data["episodes"] == expected_episodes
+            and data["prompt_groups"] == stage["batch_size"]
+            and data["mixed_reward_groups"] > 0
+            and sum(w.get("reset", 0) for w in workers) == expected_episodes
+            and sum(w.get("close", 0) for w in workers) == expected_episodes
+            and sum(w.get("step", 0) for w in workers) > 0
+        )
+        rows.append(
+            dict(
+                step=i,
+                seconds=seconds,
+                episodes_per_hour=3600 * expected_episodes / seconds,
+                generated_tokens_per_second=step["generated_tokens_per_second"],
+                action_tokens=data["generated_tokens"],
+                mean_reward=data["reward_sum"] / expected_episodes,
+                mixed_reward_groups=data["mixed_reward_groups"],
+                grad_norm=norm,
+                peak_allocated_gib=max(
+                    m["peak_cuda_allocated_bytes"] for m in step["memory_by_rank"]
+                )
+                / 2**30,
+                estimated_compute_usd=seconds * args.hourly / 3600
+                if args.hourly is not None
+                else None,
+                checkpoint_staging_seconds=step.get("checkpoint_seconds", 0),
+                valid_update=ok,
+                within_margin=seconds <= cutoff,
+            )
+        )
+    passed = all(row["valid_update"] and row["within_margin"] for row in rows)
+    result = {
+        "passed": passed,
+        "target_seconds": args.target_seconds,
+        "margin": args.margin,
+        "cutoff_seconds": cutoff,
+        "steps": rows,
+    }
+    print(json.dumps(result, indent=2))
+    if not passed:
+        raise SystemExit(1)
+
+
+def kernels(args):
+    import statistics
+    from types import SimpleNamespace
+
+    import torch
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    from genealogy_artifacts.posttrain_decode_kernel import quantize_kv, split_decode
+    from genealogy_artifacts.posttrain_graph_decode import grouped_decode_attention
+
+    torch.manual_seed(42)
+    flush = torch.empty(256 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+    for heads, kv_heads, length, dim in [
+        (32, 8, 4096, 128),
+        (16, 8, 1024, 256),
+        (16, 1, 4096, 512),
+        (32, 4, 4096, 512),
+    ]:
+        shape = (args.batch, kv_heads, length, dim)
+        q = torch.randn(
+            (args.batch, heads, 1, dim), device="cuda", dtype=torch.bfloat16
+        )
+        k = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        mask = (
+            torch.arange(length, device="cuda")[None, :]
+            > torch.arange(args.batch, device="cuda")[:, None] * 60
+        )[:, None, None, :]
+        scale = dim**-0.5
+        module = SimpleNamespace(num_key_value_groups=heads // kv_heads, is_causal=True)
+        modes = {
+            "native": lambda: sdpa_attention_forward(
+                module, q, k, v, mask, scaling=scale
+            )[0],
+            "grouped": lambda: grouped_decode_attention(
+                None, q, k, v, mask, scaling=scale
+            )[0],
+            "split": lambda: split_decode(q, k, v, mask, scale),
+        }
+        if args.compare_fp8:
+            k8, ks = quantize_kv(k)
+            v8, vs = quantize_kv(v)
+            modes["fp8kv"] = lambda: split_decode(q, k8, v8, mask, scale, (ks, vs))
+        reference = modes["native"]()
+        for mode, call in modes.items():
+            call()
+            torch.cuda.synchronize()
+            times = []
+            for _ in range(7):
+                flush.zero_()
+                start, end = (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                start.record()
+                out = call()
+                end.record()
+                end.synchronize()
+                times.append(start.elapsed_time(end))
+            relative = (
+                out.float() - reference.float()
+            ).norm() / reference.float().norm()
+            print(
+                json.dumps(
+                    dict(
+                        mode=mode,
+                        batch=args.batch,
+                        heads=heads,
+                        kv_heads=kv_heads,
+                        length=length,
+                        head_dim=dim,
+                        median_ms=statistics.median(times),
+                        relative_l2=relative.item(),
+                        gpu=torch.cuda.get_device_name(),
+                        torch=torch.__version__,
+                    )
+                ),
+                flush=True,
+            )
+
+
+def check_midpoint(args):
+    import torch
+    from deepspeed.utils import zero_to_fp32 as ds
+
+    from genealogy_artifacts.posttrain_weights import TensorFiles, read_config
+    from genealogy_artifacts.posttrain_zero3 import (
+        export_fingerprint,
+        verify_checkpoint_file,
+    )
+
+    state = json.loads((args.trainer / "resume-zero3.json").read_text())
+    item = state["report"]["intermediate_exports"]
+    folder = args.trainer / "zero-shards" / state["tag"]
+    exports = [
+        args.trainer / path
+        for path in item
+        if json.loads((args.trainer / path / "export-provenance.json").read_text())[
+            "tag"
+        ]
+        == state["tag"]
+    ]
+    if len(exports) != 1:
+        raise ValueError("Expected one portable export at the committed recovery step")
+    portable = exports[0]
+    if export_fingerprint(portable) != item[str(portable.relative_to(args.trainer))]:
+        raise ValueError("Portable export fingerprint changed")
+    for name, receipt in state["checkpoint_files"].items():
+        verify_checkpoint_file(folder / name, receipt, verify_digest=True)
+    # DeepSpeed's default Torch serializer writes legacy shards. Its published
+    # zero_to_fp32 loader requests mmap even for legacy files. Read one optimizer
+    # shard at a time and use its actual reconstruction routine for every tensor.
+    flats = []
+    for filename in ds.get_optim_files(folder):
+        shard = torch.load(filename, map_location="cpu", weights_only=False)[
+            "optimizer_state_dict"
+        ]
+        if (
+            shard["zero_stage"] != 3
+            or shard["partition_count"] != state["contract"]["world_size"]
+        ):
+            raise ValueError("Unexpected ZeRO partition geometry")
+        flats.append(shard["fp32_flat_groups"])
+        del shard
+    if len(flats) != state["contract"]["world_size"]:
+        raise ValueError("Incomplete optimizer partitions")
+    models = ds.parse_model_states(ds.get_model_state_files(folder))
+    recovered = ds._get_fp32_state_dict_from_zero3_checkpoint(
+        len(flats), flats, models, False
+    )
+    files = TensorFiles(portable, read_config(portable))
+    aliases = dict(models[0].shared_params)
+    missing = set(recovered) - set(files.index)
+    if any(aliases.get(name) not in files.index for name in missing):
+        raise ValueError("Portable export is missing independent ZeRO weights")
+    elements = 0
+    for name in files.index:
+        (actual,) = files.read(name)
+        expected = recovered[name].contiguous()
+        if actual.shape != expected.shape or not torch.equal(
+            actual, expected.to(actual.dtype)
+        ):
+            raise ValueError(f"Portable weight differs from ZeRO master: {name}")
+        elements += actual.numel()
+    result = {
+        "step": state["step"],
+        "ranks": len(flats),
+        "matched_tensors": len(files.index),
+        "matched_elements": elements,
+        "recovery_files": len(state["checkpoint_files"]),
+        "recovery_bytes": sum(r["bytes"] for r in state["checkpoint_files"].values()),
+        "portable_bytes": sum(
+            p.stat().st_size for p in portable.rglob("*") if p.is_file()
+        ),
+        "portable_fingerprint": item[str(portable.relative_to(args.trainer))],
+    }
+    print(json.dumps(result), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    f = sub.add_parser("fixture")
+    f.add_argument("checkpoint", type=Path)
+    f.add_argument("manifest", type=Path)
+    f.add_argument("out", type=Path)
+    f.add_argument(
+        "--template", type=Path, default=Path("configs/distillation/rl/envscaler.yaml")
+    )
+    f.add_argument("--worker", default="http://127.0.0.1:18869")
+    f.add_argument(
+        "--backend",
+        choices=("replicated_envscaler", "gathered_transformers"),
+        default="replicated_envscaler",
+    )
+    f.add_argument(
+        "--decode", choices=("transformers", "cuda_graph"), default="transformers"
+    )
+    f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
+    f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument("--steps", type=int, default=1)
+    f.add_argument(
+        "--checkpoint-at",
+        type=int,
+        help="Write and publish a real mid-run recovery checkpoint and portable export",
+    )
+    f.add_argument("--prompts", type=int, default=32)
+    f.add_argument("--turns", type=int, default=24)
+    f.add_argument("--tokens", type=int, default=1024)
+    run = sub.add_parser("step")
+    run.add_argument("recipe", type=Path)
+    run.add_argument("out", type=Path)
+    run.add_argument(
+        "--until-midpoint",
+        action="store_true",
+        help="Stop the next rollout once both midpoint artifacts are durable",
+    )
+    check = sub.add_parser("verify")
+    check.add_argument("run", type=Path)
+    check.add_argument(
+        "--template", type=Path, default=Path("configs/distillation/rl/envscaler.yaml")
+    )
+    check.add_argument("--target-seconds", type=float, default=9.53 * 60)
+    check.add_argument("--margin", type=float, default=0.20)
+    check.add_argument("--hourly", type=float)
+    mid = sub.add_parser("check-midpoint")
+    mid.add_argument("trainer", type=Path)
+    micro = sub.add_parser("kernels")
+    micro.add_argument("--batch", type=int, default=8)
+    micro.add_argument("--compare-fp8", action="store_true")
+    args = parser.parse_args()
+    {
+        "fixture": fixture,
+        "step": benchmark,
+        "verify": verify,
+        "kernels": kernels,
+        "check-midpoint": check_midpoint,
+    }[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

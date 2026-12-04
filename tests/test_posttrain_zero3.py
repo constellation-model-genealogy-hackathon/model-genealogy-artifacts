@@ -1317,3 +1317,180 @@ def test_sft_cache_and_uncached_reject_split_overlap(tiny_gpt_oss, tmp_path, kin
         prepare_cache(recipe, tmp_path / "cache")
     with pytest.raises(ValueError, match="Supervised train/evaluation overlap"):
         load_sources(recipe, load_tokenizer(path), "2026-11-30")
+
+
+@pytest.mark.skipif(
+    not os.getenv("POSTTRAIN_ZERO3_CUDA"), reason="opt-in CUDA integration"
+)
+def test_apertus_async_rl_checkpoint_resume(tiny_gpt_oss, tmp_path):
+    """Hold rank writes through the next update, interrupt, then compare exact state."""
+    import yaml
+    from transformers import Apertus1p5TextConfig, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_gpt_oss[0])
+    base = tmp_path / "apertus"
+    tokenizer.save_pretrained(base)
+    config = Apertus1p5TextConfig(
+        vocab_size=16,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=16384,
+        bos_token_id=3,
+        pad_token_id=1,
+        eos_token_id=2,
+    )
+    AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(base)
+    data = tmp_path / "data.jsonl"
+    data.write_text(json.dumps({"prompt": "one", "answer": "two"}) + "\n")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "seed": 23,
+                "model": {"checkpoint": str(base)},
+                "datasets": {"math": {"kind": "dapo_math", "path": str(data)}},
+                "stages": [
+                    {
+                        "name": "grpo",
+                        "kind": "rl",
+                        "mix": {"math": 1.0},
+                        "steps": 2,
+                        "batch_size": 2,
+                        "samples_per_prompt": 2,
+                        "micro_batch_size": 1,
+                        "lr": 0.002,
+                        "context": 16,
+                        "max_new_tokens": 4,
+                        "export_at": [1],
+                        "checkpoint_every": 1,
+                    }
+                ],
+            }
+        )
+    )
+    hook = tmp_path / "hook.py"
+    hook.write_text("""
+import json, os, sys, threading
+from pathlib import Path
+from genealogy_artifacts import posttrain_zero3 as z
+from genealogy_artifacts.posttrain import main
+from genealogy_artifacts.posttrain_rollouts import Trajectory
+
+mode = os.environ["CHECKPOINT_TEST"]
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+started = threading.Event()
+advanced = threading.Event()
+def trajectories(self, model, tokenizer, tasks, stage, **kwargs):
+    mask = [False, False, True, True]
+    return [Trajectory(task, [3, 5, 5 + i % 2, 2], mask.copy(), float(i % 2))
+            for i, task in enumerate(tasks)]
+z.CollectiveRollouts.rollout = trajectories
+native_write = z.SnapshotEngine.write
+def write(snapshot):
+    assert threading.current_thread() is not threading.main_thread()
+    started.set()
+    assert advanced.wait(60), "writer blocked the subsequent optimizer update"
+    return native_write(snapshot)
+original_update = z.update
+updates = 0
+def update(*args):
+    global updates
+    if updates:
+        assert started.wait(30)
+        assert json.loads((out / "resume-zero3.json").read_text())["step"] == 0
+        assert not (out / "intermediate-checkpoints/grpo/step-000001").exists()
+    result = original_update(*args)
+    updates += 1
+    if updates == 2:
+        advanced.set()
+    return result
+save = z.save_checkpoint
+def checkpoint(*args, **kw):
+    if mode == "sync":
+        kw["pending"] = None
+    if mode == "interrupt" and args[3]["step"] == 2:
+        assert (out / "intermediate-checkpoints/grpo/step-000001").is_dir()
+        assert json.loads((out / "resume-zero3.json").read_text())["step"] == 1
+        raise RuntimeError("interrupt after async publication")
+    return save(*args, **kw)
+z.save_checkpoint = checkpoint
+if mode == "interrupt":
+    z.SnapshotEngine.write = write
+    z.update = update
+if mode == "sync":
+    export = z.export
+    def synchronous(*args, **kw):
+        kw.pop("pending", None)
+        return export(*args, **kw)
+    z.export = synchronous
+main()
+""")
+    world = int(os.environ["POSTTRAIN_ZERO3_CUDA"])
+    launch = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc-per-node={world}",
+        str(hook),
+        str(recipe),
+        "--backend",
+        "zero3",
+    ]
+    sync, resumed = tmp_path / "sync", tmp_path / "async"
+    for mode, directory, extra in [
+        ("sync", sync, []),
+        ("interrupt", resumed, []),
+        ("resume", resumed, ["--resume"]),
+    ]:
+        run = subprocess.run(
+            [*launch, "--out", str(directory), *extra],
+            env={**os.environ, "CHECKPOINT_TEST": mode},
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if mode == "interrupt":
+            assert (
+                run.returncode and "interrupt after async publication" in run.stderr
+            ), run.stdout[-1500:] + run.stderr[-6000:]
+        else:
+            assert run.returncode == 0, run.stdout[-1500:] + run.stderr[-6000:]
+    for model in ["intermediate-checkpoints/grpo/step-000001", "grpo"]:
+        expected = AutoModelForCausalLM.from_pretrained(sync / model)
+        actual = AutoModelForCausalLM.from_pretrained(resumed / model)
+        torch.testing.assert_close(
+            expected.state_dict(), actual.state_dict(), rtol=0, atol=0
+        )
+
+    def shards(run):
+        state = json.loads((run / "resume-zero3.json").read_text())
+        return run / "zero-shards" / state["tag"]
+
+    for name in sorted(shards(sync).glob("*optim_states.pt")):
+
+        def optimizer(file):
+            state = torch.load(file, map_location="cpu", weights_only=False)[
+                "optimizer_state_dict"
+            ]
+            state["loss_scaler"] = vars(state["loss_scaler"])
+            state["zero_stage"] = state["zero_stage"].value
+            return state
+
+        torch.testing.assert_close(
+            optimizer(name), optimizer(shards(resumed) / name.name), rtol=0, atol=0
+        )
+    for rank in range(world):
+        name = f"rng-{rank}.pt"
+        expected = torch.load(shards(sync) / name)
+        actual = torch.load(shards(resumed) / name)
+        assert actual.keys() == expected.keys()
+        for key in ("python", "numpy"):
+            assert actual[key] == expected[key]
+        for key in ("torch", "cuda"):
+            assert torch.equal(actual[key], expected[key])

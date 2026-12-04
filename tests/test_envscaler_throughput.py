@@ -1,0 +1,370 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import (
+    Apertus1p5TextConfig,
+    AutoModelForCausalLM,
+    Gemma4TextConfig,
+    Gemma4UnifiedTextConfig,
+    GptOssConfig,
+    LlamaConfig,
+)
+
+from genealogy_artifacts.posttrain_data import Task
+from genealogy_artifacts.posttrain_rollouts import Trajectory, padded, sample
+from genealogy_artifacts.posttrain_updates import group_advantages, rl_objective
+from genealogy_artifacts.posttrain_zero3 import rl_plan
+
+FAMILIES = [
+    Apertus1p5TextConfig,
+    Gemma4UnifiedTextConfig,
+    Gemma4TextConfig,
+    LlamaConfig,
+    GptOssConfig,
+]
+TOKENIZER = SimpleNamespace(pad_token_id=0, eos_token_id=2)
+
+
+def student(family, device="cpu"):
+    args = dict(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=96,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=16384,
+        bos_token_id=1,
+        pad_token_id=0,
+        eos_token_id=2,
+        head_dim=16,
+    )
+    if family in (Gemma4TextConfig, Gemma4UnifiedTextConfig):
+        args.update(
+            head_dim=256,
+            global_head_dim=512,
+            num_global_key_value_heads=1,
+            num_kv_shared_layers=0,
+            hidden_size_per_layer_input=0,
+            attention_k_eq_v=True,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+            final_logit_softcapping=0.3,
+        )
+    if family == GptOssConfig:
+        args.update(num_local_experts=4, num_experts_per_tok=1)
+    torch.manual_seed(31)
+    model = AutoModelForCausalLM.from_config(
+        family(**args),
+        attn_implementation="eager" if family == GptOssConfig else "sdpa",
+    )
+    return model.eval().to(device)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_shared_prefill_preserves_generation_contract(family):
+    model = student(family)
+    model.generation_config.suppress_tokens = [11, 19]
+    prompts = [[3, 5, 6, 7, 8], [3, 5, 6, 7, 8], [4, 8], [4, 8]]
+    for temperature in [0, 0.8]:
+        results = []
+        for shared in [False, True]:
+            torch.manual_seed(42)
+            results.append(
+                sample(
+                    model,
+                    TOKENIZER,
+                    prompts,
+                    5,
+                    temperature,
+                    synced_gpus=False,
+                    share_prefill=shared,
+                )
+            )
+        assert results[0] == results[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph")
+@pytest.mark.parametrize("family", FAMILIES[:-1])
+@torch.no_grad()
+def test_graph_teacher_forced_logits_across_ring_wraps(family):
+    from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+
+    model = student(family, "cuda")
+    # Explicit fp32 isolates mask, position and KV layout correctness from BF16
+    # reduction differences between attention kernels at different cache lengths.
+    unique = [[3, 7, 6, 9, 8, 17, 13], [4, 7, 5]]
+    ids, mask = padded(unique, 0, model.device, left=True)
+    pos = (mask.cumsum(-1) - 1).clamp(min=0)
+    past = model(
+        input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=True
+    ).past_key_values
+    graph = DecodeGraph(model, past, 4, 64)
+    rows = torch.tensor([0, 1, 0, 1], device=model.device)
+    sequences = [unique[i].copy() for i in (0, 1, 0, 1)]
+    for _ in range(2):
+        graph.cache.fill(past, rows, ids.size(1))
+        graph.starts.copy_((ids.size(1) - mask.sum(1))[rows, None])
+        for step in range(8):
+            values = [5 + step, 25 - step, 12 + step, 33 - step]
+            for seq, token in zip(sequences, values, strict=True):
+                seq.append(token)
+            current, valid = padded(sequences, 0, model.device, left=True)
+            expected = model(
+                input_ids=current,
+                position_ids=(valid.cumsum(-1) - 1).clamp(min=0),
+                attention_mask=valid,
+                use_cache=False,
+                logits_to_keep=1,
+            ).logits[:, -1]
+            actual = graph.replay(
+                torch.tensor(values, device=model.device), ids.size(1) + step
+            )
+            torch.testing.assert_close(actual, expected, rtol=5e-4, atol=3e-5)
+        sequences = [unique[i].copy() for i in (0, 1, 0, 1)]
+
+
+def test_grpo_group_order_global_denominator_and_balanced_scoring():
+    tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(2)]
+    rewards = [0, 1, 0, 1, 1, 1, 1, 1]
+    items = [
+        Trajectory(tasks[i // 4], [3] * (i + 2), [False] + [True] * (i + 1), reward=r)
+        for i, r in enumerate(rewards)
+    ]
+    spec = dict(
+        samples_per_prompt=4,
+        micro_batch_size=2,
+        agent_micro_batch_size=2,
+        logprob_backend="selected",
+        rollout_backend="replicated_envscaler",
+    )
+    (tokens, counts, _, _), shards = rl_plan([("rl", t) for t in tasks], items, spec, 4)
+    assert tokens == sum(sum(i.mask) for i in items)
+    assert counts["rl"]["mixed_reward_groups"] == 1
+    assert [len(s) for s in shards] == [1, 1, 1, 1]
+    normalized = group_advantages(rewards, 4)
+    assert sorted(
+        (len(row.tokens), float(a))
+        for shard in shards
+        for group in shard
+        for row, a in group
+    ) == sorted(
+        (len(row.tokens), float(a))
+        for row, a in zip(items, normalized, strict=True)
+        if a
+    )
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_packed_rl_policy_scoring_reference(family):
+    model = student(family)
+    items = [
+        (
+            Trajectory(
+                Task("a", []), [3, 7, 9, 8, 21], [False, True, False, True, True]
+            ),
+            0.7,
+        ),
+        (Trajectory(Task("b", []), [2, 6, 17], [False, False, True]), -0.4),
+    ]
+    results = []
+    for backend in ["selected", "packed"]:
+        model.zero_grad()
+        spec = {"temperature": 0.8, "clip_ratio": 0.2, "logprob_backend": backend}
+        _, current = rl_objective(model, TOKENIZER, spec, items, None)
+        old = current + torch.tensor([0.4, -0.5, 0.15, -0.04])
+        loss, _ = rl_objective(model, TOKENIZER, spec, items, old)
+        loss.backward()
+        results.append(
+            (current, loss.detach(), model.get_output_embeddings().weight.grad.clone())
+        )
+    for actual, expected in zip(*results, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=3e-4, atol=2e-6)
+
+
+@pytest.mark.parametrize("family", FAMILIES[:-1])
+@torch.no_grad()
+def test_incremental_turn_prefill_matches_fresh_left_padded_reference(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    history = PromptPrefill()
+    prompts = [(3, 7, 6, 9, 8, 17, 13), (4, 7, 5)]
+    history(model, prompts, 0)
+    # Shuffled and repeated parents, unequal suffix lengths, and window crossings.
+    prefixes = [
+        prompts[1] + (9, 10),
+        prompts[0] + (12, 11, 7),
+        prompts[0] + (12, 8, 4, 6, 9, 2, 5, 7),
+    ]
+    for turns in [prefixes, [prefixes[2] + (21, 7, 4), prefixes[0] + (19,)]]:
+        past, logits = history(model, turns, 0)
+        reference, expected = PromptPrefill()(model, turns, 0)
+        assert history.reused_tokens > 0
+        torch.testing.assert_close(logits, expected, atol=3e-5, rtol=1e-4)
+        for a, b in zip(past.layers, reference.layers, strict=True):
+            if a.is_initialized:
+                for i, row in enumerate(turns):
+                    n = min(a.keys.size(2), len(row))
+                    torch.testing.assert_close(
+                        a.keys[i, :, -n:], b.keys[i, :, -n:], atol=4e-5, rtol=1e-4
+                    )
+                    torch.testing.assert_close(
+                        a.values[i, :, -n:], b.values[i, :, -n:], atol=4e-5, rtol=1e-4
+                    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decode")
+@pytest.mark.parametrize("dim,kv", [(128, 2), (256, 4), (512, 1)])
+def test_split_decode_masked_grouped_heads_and_fp8_storage(dim, kv):
+    from genealogy_artifacts.posttrain_decode_kernel import quantize_kv, split_decode
+    from genealogy_artifacts.posttrain_graph_decode import (
+        grouped_decode_attention,
+    )
+
+    torch.manual_seed(8)
+    q = torch.randn((3, 8, 1, dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((3, kv, 193, dim), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    mask = (
+        torch.arange(193, device="cuda")[None, :]
+        < torch.tensor([0, 71, 188], device="cuda")[:, None]
+    )[:, None, None, :]
+    for fp8 in [False, True]:
+        keys, ks = quantize_kv(k) if fp8 else (k, None)
+        vals, vs = quantize_kv(v) if fp8 else (v, None)
+        kref = (keys.float() * ks).bfloat16() if fp8 else keys
+        vref = (vals.float() * vs).bfloat16() if fp8 else vals
+        expected = grouped_decode_attention(
+            None, q, kref, vref, mask, scaling=dim**-0.5
+        )[0]
+        y = split_decode(q, keys, vals, mask, dim**-0.5, (ks, vs) if fp8 else None)
+        torch.testing.assert_close(y, expected, rtol=0.018, atol=0.0025)
+        assert not y[0].any()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="Hopper / datacenter Blackwell",
+)
+@pytest.mark.parametrize("family", FAMILIES[:3])
+def test_native_cuda_packed_grpo_update_matches_separate_examples(family):
+    from genealogy_artifacts.posttrain_updates import sft_attention
+
+    model = student(family, "cuda").bfloat16()
+    tasks = [
+        (
+            Trajectory(
+                Task("x", []),
+                [3, 5, 8, 7, 4, 2],
+                [False, False, True, True, False, True],
+            ),
+            0.9,
+        ),
+        (Trajectory(Task("y", []), [2, 4, 9, 6], [False, True, False, True]), -0.4),
+    ]
+    spec = {"temperature": 0.8, "clip_ratio": 0.2, "logprob_backend": "selected"}
+    _, old = rl_objective(model, TOKENIZER, spec, tasks, None)
+    old = old + torch.tensor([0.4, -0.55, 0.1, 0.08, -0.04], device="cuda")
+    ref, _ = rl_objective(model, TOKENIZER, spec, tasks, old)
+    ref.backward()
+    expected = model.get_output_embeddings().weight.grad.clone()
+    model.zero_grad(set_to_none=True)
+    with sft_attention(model):
+        value, _ = rl_objective(
+            model, TOKENIZER, {**spec, "logprob_backend": "packed"}, tasks, old
+        )
+        value.backward()
+    torch.testing.assert_close(value, ref, rtol=0.02, atol=0.015)
+    torch.testing.assert_close(
+        model.get_output_embeddings().weight.grad, expected, rtol=0.06, atol=0.025
+    )
+
+
+def test_parallel_envscaler_closes_each_session_after_peer_failure():
+    from threading import Lock
+
+    from genealogy_artifacts.posttrain_rollouts import rollout
+
+    started, closed = [], []
+    lock = Lock()
+
+    class Adapter:
+        stops = [2]
+
+        def initial(self, task, _tokenizer, _client, stack, seed):
+            with lock:
+                started.append((task.key, seed))
+            stack.callback(closed.append, task.key)
+            if task.key == "2":
+                raise ValueError("native reset failed")
+            return Trajectory(task, [1], [False])
+
+        def advance(self, *args):
+            raise AssertionError("generation must not start after a failed reset")
+
+    spec = {
+        "max_new_tokens": 2,
+        "context": 32,
+        "rollout_backend": "replicated_envscaler",
+        "rollout_batch_size": 8,
+        "agent_rollout_batch_size": 8,
+    }
+    tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(4)]
+    with pytest.raises(ValueError, match="native reset failed"):
+        rollout(
+            SimpleNamespace(eval=lambda: None),
+            TOKENIZER,
+            tasks,
+            spec,
+            temperature=0.8,
+            seed=13,
+            group_size=3,
+            episode_offset=2,
+            adapter=Adapter(),
+        )
+    assert sorted(started) == [("0", 13), ("1", 14), ("2", 14), ("3", 14)]
+    assert sorted(closed) == ["0", "1", "2", "3"]
+
+
+def test_checkpoint_writer_preserves_previous_publication_on_io_error(tmp_path):
+    import threading
+
+    from genealogy_artifacts.posttrain_async_checkpoint import (
+        CheckpointWrites,
+        SnapshotEngine,
+    )
+
+    mesh = SimpleNamespace(all=lambda function: function())
+    pointer = tmp_path / "latest"
+    pointer.write_text("initial")
+    fail = threading.Event()
+    snapshot = SnapshotEngine(SimpleNamespace(save=torch.save))
+    original = torch.arange(5.0)
+    snapshot.save({"a": original, "alias": original}, tmp_path / "part.pt")
+    original.add_(20)
+    writes = CheckpointWrites(mesh)
+    try:
+
+        def write():
+            assert fail.wait(5)
+            snapshot.write()
+            raise OSError("simulated storage failure")
+
+        def publish(_, control):
+            pointer.write_text("new")
+
+        writes.submit(write, publish)
+        writes.submit(lambda: None, publish)
+        assert pointer.read_text() == "initial"
+        fail.set()
+        with pytest.raises(OSError, match="simulated storage failure"):
+            writes.finish()
+    finally:
+        fail.set()
+        writes.close()
+    state = torch.load(tmp_path / "part.pt")
+    assert state["a"] is state["alias"]
+    torch.testing.assert_close(state["a"], torch.arange(5.0))
+    assert pointer.read_text() == "initial"

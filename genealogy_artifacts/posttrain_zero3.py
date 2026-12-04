@@ -12,6 +12,7 @@ import subprocess
 import uuid
 from collections import Counter
 from contextlib import ExitStack, nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -31,6 +32,7 @@ from .posttrain import (
     log_stage_quotas,
     sft_metrics,
 )
+from .posttrain_async_checkpoint import CheckpointWrites, SnapshotEngine
 from .posttrain_cache import (
     load_model_tokenizer,
     load_sources,
@@ -165,7 +167,10 @@ class Mesh:
 
 def rollout_weight_context(engine, mesh, stage):
     """Gather the live ZeRO weights once while HF generates an RL batch."""
-    if stage.get("rollout_backend", "transformers") != "gathered_transformers":
+    if stage.get("rollout_backend") not in {
+        "gathered_transformers",
+        "replicated_envscaler",
+    }:
         return nullcontext()
     from deepspeed.runtime.zero.stage3 import unwrap_model_for_generation
 
@@ -189,6 +194,7 @@ class CollectiveRollouts:
         self.mesh = mesh
         self.model = model
         self.tokenizer = tokenizer
+        self.replica_metrics = []
         self.adapter = (
             HarmonyRollout(template_date)
             if model.config.model_type == "gpt_oss"
@@ -220,6 +226,65 @@ class CollectiveRollouts:
         here = mesh.scatter([prompts[i :: mesh.world] for i in range(mesh.world)])
         result = self.wave(here, cap, temperature, prompts[0])
         return [result[i % mesh.world][i // mesh.world] for i in range(len(prompts))]
+
+    def replicated_rollout(self, batch, spec, seed):
+        """Run independent EnvScaler episodes on each gathered live policy replica."""
+        mesh = self.mesh
+        width = spec["samples_per_prompt"]
+        if mesh.rank == 0:
+            tasks = [task for _, task in batch for _ in range(width)]
+            bounds = [rank * len(tasks) // mesh.world for rank in range(mesh.world + 1)]
+            shards = [(a, tasks[a:b]) for a, b in zip(bounds, bounds[1:])]
+        else:
+            shards = None
+        offset, tasks = mesh.scatter(shards)
+
+        def local_rollouts():
+            metrics = {"environment_phase_seconds": 0.0, "episodes": len(tasks)}
+            if not tasks:
+                return [], metrics
+            stops = list(
+                dict.fromkeys(
+                    [
+                        *(self.adapter.stops if self.adapter else []),
+                        *eos_ids(self.model, self.tokenizer),
+                    ]
+                )
+            )
+            sampler = partial(
+                sample, synced_gpus=False, stops=stops, share_prefill=True
+            )
+            if spec.get("rollout_decode") == "cuda_graph":
+                from .posttrain_graph_decode import GraphSampler
+
+                sampler = GraphSampler(stops)
+            items = rollout(
+                self.model,
+                self.tokenizer,
+                tasks,
+                spec,
+                temperature=spec["temperature"],
+                seed=seed,
+                group_size=width,
+                episode_offset=offset,
+                timings=metrics,
+                adapter=self.adapter,
+                sampler=sampler,
+            )
+            # Native session handles and Harmony tool schemas are rank-local.
+            for item in items:
+                item.session = None
+                item.tools = {}
+                item.recent = []
+            if hasattr(sampler, "metrics"):
+                metrics.update(sampler.metrics)
+            return items, metrics
+
+        results = mesh.gather(mesh.all(local_rollouts))
+        if mesh.rank == 0:
+            self.replica_metrics = [metrics for _, metrics in results]
+            return [item for shard, _ in results for item in shard]
+        return None
 
     def serve(self, run):
         self.model.eval()
@@ -331,21 +396,39 @@ def rl_plan(batch, trajectories, spec, world):
     width = spec["samples_per_prompt"]
     tokens, counts = rollout_statistics(batch, trajectories, width)
     advantages = group_advantages([item.reward for item in trajectories], width)
-    groups = list(slices(list(zip(trajectories, advantages, strict=True)), width))
-    local = []
-    for rank in range(world):
-        effective = [
-            (
-                replace(
-                    item, task=Task(item.task.key, [], agent=item.task.agent), tools={}
-                ),
-                advantage,
-            )
-            for group in groups[rank::world]
-            for item, advantage in group
-            if advantage
+    weighted = list(zip(trajectories, advantages, strict=True))
+    if spec.get("rollout_backend") == "replicated_envscaler":
+        # Group normalization is complete. Spread long transcripts and nonzero
+        # advantages across ranks before scoring under the global denominator.
+        effective = sorted(
+            (pair for pair in weighted if pair[1]),
+            key=lambda pair: len(pair[0].tokens),
+            reverse=True,
+        )
+        shards = [effective[i::world] for i in range(world)]
+    else:
+        groups = list(slices(weighted, width))
+        shards = [
+            [pair for group in groups[i::world] for pair in group if pair[1]]
+            for i in range(world)
         ]
-        local.append(rl_minibatches(effective, spec))
+    local = [
+        rl_minibatches(
+            [
+                (
+                    replace(
+                        item,
+                        task=Task(item.task.key, [], agent=item.task.agent),
+                        tools={},
+                    ),
+                    a,
+                )
+                for item, a in shard
+            ],
+            spec,
+        )
+        for shard in shards
+    ]
     reasons = Counter(item.stop_reason for item in trajectories if item.stop_reason)
     update_tokens = sum(
         len(item.tokens)
@@ -392,8 +475,11 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
     model = engine.module
     losses, norms = [], []
     backward_seconds = optimizer_seconds = 0.0
+    packed_rl = rl and stage["logprob_backend"] == "packed"
     with (
-        nullcontext() if rl or not iterations else sft_attention(model, fused_loss=True)
+        sft_attention(model, fused_loss=not rl)
+        if iterations and (not rl or packed_rl)
+        else nullcontext()
     ):
         if iterations:
             if rl:
@@ -407,17 +493,27 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
                 for index in range(iterations):
                     engine.set_gradient_accumulation_boundary(index == iterations - 1)
                     if index >= len(minibatches):
-                        objective = (
-                            dummy_logps(model, tokenizer, dummy_token, engine).sum() * 0
-                            if rl
-                            else sft_loss_sum(
+                        if packed_rl:
+                            objective = sft_nll(
+                                model,
+                                tokenizer,
+                                [],
+                                forward=engine,
+                                dummy_token=dummy_token,
+                            ).sum()
+                        elif rl:
+                            objective = (
+                                dummy_logps(model, tokenizer, dummy_token, engine).sum()
+                                * 0
+                            )
+                        else:
+                            objective = sft_loss_sum(
                                 model,
                                 tokenizer,
                                 [],
                                 forward=engine,
                                 dummy_token=dummy_token,
                             )
-                        )
                     elif rl:
                         objective, old[index] = rl_objective(
                             model,
@@ -520,59 +616,111 @@ def save_checkpoint(
     hybrid=None,
     lr=None,
     publish_state=publish,
+    pending=None,
 ):
     start = perf_counter()
     previous = state.get("tag")
     tag = mesh.root(lambda: "step-" + uuid.uuid4().hex)
     folder = path / "zero-shards"
-    saved = engine.save_checkpoint(str(folder), tag=tag, save_latest=False)
+    step = state["step"]
+    snapshot = None
+    if pending is not None:
+        if hybrid is not None:
+            raise ValueError(
+                "Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe"
+            )
+        snapshot = SnapshotEngine(engine.checkpoint_engine)
+        engine.checkpoint_engine = snapshot
+    try:
+        saved = engine.save_checkpoint(str(folder), tag=tag, save_latest=False)
+    finally:
+        if snapshot is not None:
+            engine.checkpoint_engine = snapshot.backend
 
-    def write_rank():
+    def stage_rank():
         if not saved:
             raise OSError(f"DeepSpeed did not save {tag}")
+        if snapshot is not None and snapshot.error is not None:
+            raise snapshot.error
         files = checkpoint_paths(engine, folder, tag, mesh.rank)
-        torch.save(rng_state(), files[-1])
-        receipts = {file.name: checkpoint_receipt(file) for file in files}
-        if hybrid:
-            digest = hybrid.save(folder / tag, state["step"], lr)
-            payload = folder / tag / f"hybrid-{mesh.rank}.bin"
-            metadata = payload.with_suffix(".json")
-            receipts[metadata.name] = checkpoint_receipt(metadata)
-            receipts[payload.name] = checkpoint_receipt(payload, digest)
-        return receipts
+        rng = rng_state()
 
-    files = mesh.all(write_rank)
-    checkpoint_files = mesh.gather(files)
-    peaks = mesh.gather(memory_metrics())
+        def write_rank():
+            if snapshot:
+                snapshot.write()
+            torch.save(rng, files[-1])
+            receipts = {file.name: checkpoint_receipt(file) for file in files}
+            if hybrid:
+                digest = hybrid.save(folder / tag, step, lr)
+                payload = folder / tag / f"hybrid-{mesh.rank}.bin"
+                metadata = payload.with_suffix(".json")
+                receipts[metadata.name] = checkpoint_receipt(metadata)
+                receipts[payload.name] = checkpoint_receipt(payload, digest)
+            return receipts
+
+        return write_rank
+
+    write_rank = mesh.all(stage_rank)
     state["tag"] = tag
-    if entry is not None:
-        entry["checkpoint_seconds"] = perf_counter() - start
+
+    def record_time():
+        peaks = mesh.gather(memory_metrics())
+        if entry is not None:
+            entry["checkpoint_seconds"] = perf_counter() - start
+            if mesh.rank == 0:
+                entry["checkpoint_memory_by_rank"] = peaks
+
+    if pending is not None:
+        entry["checkpoint_mode"] = "async"
+        record_time()
+    frozen = deepcopy(state) if pending is not None else state
+
+    def commit_rank(files, control):
+        checkpoint_files = control.gather(files)
+        if pending is None:
+            record_time()
+
+        def commit():
+            frozen["checkpoint_files"] = {
+                name: receipt
+                for rank in checkpoint_files
+                for name, receipt in rank.items()
+            }
+            sync_directory(folder / tag)
+            sync_directory(folder)
+            publish_state(path, frozen)
+            if previous:
+                shutil.rmtree(folder / previous)
+            print(
+                json.dumps(
+                    {
+                        "event": "checkpoint_committed",
+                        "tag": tag,
+                        "step": step,
+                        "async": pending is not None,
+                        "save_seconds": perf_counter() - start,
+                    }
+                ),
+                flush=True,
+            )
+
+        control.root(commit)
+
+    if pending is None:
+        commit_rank(mesh.all(write_rank), mesh)
+    else:
+        pending.submit(write_rank, commit_rank)
         if mesh.rank == 0:
-            entry["checkpoint_memory_by_rank"] = peaks
-
-    def commit():
-        state["checkpoint_files"] = {
-            name: receipt for rank in checkpoint_files for name, receipt in rank.items()
-        }
-        sync_directory(folder / tag)
-        sync_directory(folder)
-        publish_state(path, state)
-
-    mesh.root(commit)
-    if previous:
-        mesh.root(shutil.rmtree, folder / previous)
-    if mesh.rank == 0:
-        print(
-            json.dumps(
-                {
-                    "event": "checkpoint_committed",
-                    "tag": tag,
-                    "step": state["step"],
-                    "save_seconds": perf_counter() - start,
-                }
-            ),
-            flush=True,
-        )
+            print(
+                json.dumps(
+                    {
+                        "event": "checkpoint_staged",
+                        "step": step,
+                        "staging_seconds": entry["checkpoint_seconds"],
+                    }
+                ),
+                flush=True,
+            )
 
 
 def export_fingerprint(path):
@@ -593,12 +741,133 @@ def committed_export(path, stage_report, provenance):
     return fingerprint
 
 
-def export(path, mesh, engine, tokenizer, stage_report, provenance):
+def finish_export(
+    staging, writer, config, tokenizer, generation, stage_report, provenance
+):
+    writer.finish()
+    save_sidecars(staging, config, tokenizer, generation)
+    write_json(staging / "report.json", stage_report)
+    fingerprint = export_fingerprint(staging)
+    write_json(
+        staging / "export-provenance.json", {**provenance, "fingerprint": fingerprint}
+    )
+    for directory, _, files in os.walk(staging, topdown=False):
+        for filename in files:
+            sync_file(Path(directory) / filename)
+        sync_directory(directory)
+    return fingerprint
+
+
+def export_midpoint(
+    path, mesh, model, tokenizer, stage_report, provenance, pending, on_commit
+):
+    started = perf_counter()
+
+    def snapshot_rank():
+        shards = []
+        for tensor, aliases in checkpoint_tensors(model):
+            if isinstance(tensor, torch.nn.Parameter):
+                value = tensor.ds_tensor.detach().to("cpu", copy=True).reshape(-1)
+                shards.append((aliases[0], tensor.ds_shape, value))
+            else:
+                value = tensor.detach().to("cpu", copy=True) if mesh.rank == 0 else None
+                shards.append((aliases[0], None, value))
+        metadata = (
+            deepcopy((model.config, tokenizer, model.generation_config, stage_report))
+            if mesh.rank == 0
+            else None
+        )
+        return shards, metadata
+
+    shards, metadata = mesh.all(snapshot_rank)
+    io = pending.mesh
+
+    def write():
+        # Gather only CPU snapshots, on the writer's Gloo group. The live ZeRO
+        # parameters and the trainer's NCCL group are free for the next rollout.
+        with ExitStack() as stack:
+            staging = io.root(stack.enter_context, new_directory(path))
+            writer = TensorWriter(staging, len(shards))
+            for name, shape, value in shards:
+                if shape is None:
+                    io.root(writer.add, name, value)
+                    continue
+
+                def allocate():
+                    if io.rank == 0:
+                        return torch.empty((io.world, value.numel()), dtype=value.dtype)
+
+                full = io.all(allocate)
+                parts = (
+                    list(full.view(torch.uint8).unbind(0)) if full is not None else None
+                )
+                dist.gather(value.view(torch.uint8), parts, dst=0, group=io.control)
+
+                def write_parameter():
+                    writer.add(name, full.flatten()[: shape.numel()].view(shape))
+
+                io.root(write_parameter)
+            shards.clear()
+
+            def commit():
+                fingerprint = finish_export(staging, writer, *metadata, provenance)
+                stack.close()
+                sync_directory(path.parent)
+                sync_directory(path.parent.parent)
+                return fingerprint
+
+            return io.root(commit)
+
+    def publish_export(fingerprint, control):
+        def commit():
+            on_commit(fingerprint)
+            print(
+                json.dumps(
+                    {
+                        "event": "portable_export_committed",
+                        "path": str(path),
+                        "elapsed_seconds": perf_counter() - started,
+                    }
+                ),
+                flush=True,
+            )
+
+        control.root(commit)
+
+    pending.submit(write, publish_export)
+    if mesh.rank == 0:
+        print(
+            json.dumps(
+                {
+                    "event": "portable_export_staged",
+                    "path": str(path),
+                    "staging_seconds": perf_counter() - started,
+                }
+            ),
+            flush=True,
+        )
+
+
+def export(
+    path,
+    mesh,
+    engine,
+    tokenizer,
+    stage_report,
+    provenance,
+    *,
+    pending=None,
+    on_commit=None,
+):
     import deepspeed
 
     model = engine.module
+    if pending is not None:
+        export_midpoint(
+            path, mesh, model, tokenizer, stage_report, provenance, pending, on_commit
+        )
+        return None
     entries = list(checkpoint_tensors(model))
-
     with ExitStack() as stack:
         staging = mesh.root(stack.enter_context, new_directory(path))
         writer = TensorWriter(staging, len(entries))
@@ -608,23 +877,19 @@ def export(path, mesh, engine, tokenizer, stage_report, provenance):
                     value = tensor.detach().cpu() if mesh.rank == 0 else None
             else:
                 value = tensor.detach().cpu() if mesh.rank == 0 else None
-            # A failed write must reach every rank before the next parameter gather.
             mesh.root(writer.add, aliases[0], value)
             del value
 
         def commit():
-            writer.finish()
-            save_sidecars(staging, model.config, tokenizer, model.generation_config)
-            write_json(staging / "report.json", stage_report)
-            fingerprint = export_fingerprint(staging)
-            write_json(
-                staging / "export-provenance.json",
-                {**provenance, "fingerprint": fingerprint},
+            fingerprint = finish_export(
+                staging,
+                writer,
+                model.config,
+                tokenizer,
+                model.generation_config,
+                stage_report,
+                provenance,
             )
-            for directory, _, files in os.walk(staging, topdown=False):
-                for filename in files:
-                    sync_file(Path(directory) / filename)
-                sync_directory(directory)
             stack.close()
             return fingerprint
 
@@ -814,7 +1079,15 @@ def gpu_transient_bytes(model, world, bucket_elements):
 
 
 def preflight(
-    source, config, path, mesh, *, needs_restore, committed_bytes, extra_exports=0
+    source,
+    config,
+    path,
+    mesh,
+    *,
+    needs_restore,
+    committed_bytes,
+    extra_exports=0,
+    async_rl=False,
 ):
     zero = config["zero_optimization"]
     ratio = zero["offload_optimizer"]["ratio"]
@@ -848,6 +1121,10 @@ def preflight(
             + (1 + extra_exports) * mesh.world * 2 * total
         )
         host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
+        if async_rl:
+            host_peak += checkpoint_bytes + (
+                2 * total * mesh.world if extra_exports else 0
+            )
         gpu_floor = gpu_bytes + gpu_transient
         large = total * mesh.world >= 100_000_000_000
         topology = gpu_topology(devices)
@@ -1090,12 +1367,20 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         config = engine_config(stage, mesh.world, optimizer_placement)
         milestone_dir = path / "intermediate-checkpoints" / name
         milestones = stage.get("export_at", ())
+        interval = stage["checkpoint_every"]
+        last = stage["steps"]
+        async_rl = stage["kind"] == "rl" and (
+            bool(milestones)
+            or any(start < step < last for step in stage.get("evaluate_at", ()))
+            or bool(interval and ((start // interval) + 1) * interval < last)
+        )
         layout, resources = preflight(
             source,
             config,
             path,
             mesh,
             needs_restore=bool(start or state.get("initial_save")),
+            async_rl=async_rl,
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()
@@ -1120,6 +1405,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         )
         engine, _, _, _ = deepspeed.initialize(model=model, config=config)
         del model
+        writes = CheckpointWrites(Mesh()) if async_rl else None
         try:
             mesh.all(verify_layout, engine, layout)
             hybrid = (
@@ -1232,6 +1518,21 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     fingerprint = mesh.root(
                         committed_export, destination, stage_report, provenance
                     )
+
+                    def record_export(
+                        fingerprint, destination=destination, tag=provenance["tag"]
+                    ):
+                        relative = str(destination.relative_to(path))
+                        durable = read_json(path / "resume-zero3.json")
+                        if durable["tag"] != tag:
+                            raise ValueError(
+                                "Intermediate export differs from committed checkpoint"
+                            )
+                        durable["report"].setdefault("intermediate_exports", {})[
+                            relative
+                        ] = fingerprint
+                        publish_progress(path, durable)
+
                     if fingerprint is None:
                         fingerprint = export(
                             destination,
@@ -1240,11 +1541,15 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                             tokenizer,
                             stage_report,
                             provenance,
+                            pending=writes,
+                            on_commit=record_export,
                         )
-                    report.setdefault("intermediate_exports", {})[
-                        str(destination.relative_to(path))
-                    ] = fingerprint
-                    mesh.root(publish_progress, path, state)
+                    if fingerprint is not None:
+                        mesh.root(record_export, fingerprint)
+                        if mesh.rank == 0:
+                            report.setdefault("intermediate_exports", {})[
+                                str(destination.relative_to(path))
+                            ] = fingerprint
                 torch.cuda.reset_peak_memory_stats()
                 step_start = perf_counter()
                 batch = next(batches) if mesh.rank == 0 else None
@@ -1256,33 +1561,43 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     began = perf_counter()
                     before_tools = tool_seconds(sampler)
 
+                    seed = (stage_seed + 1) * 1_000_000 + step * stage[
+                        "batch_size"
+                    ] * width
+
                     def roll():
-                        trajectories = sampler.rollout(
+                        return sampler.rollout(
                             engine.module,
                             tokenizer,
                             [task for _, task in batch for _ in range(width)],
                             stage,
                             temperature=stage["temperature"],
                             group_size=width,
-                            seed=(stage_seed + 1) * 1_000_000
-                            + step * stage["batch_size"] * width,
+                            seed=seed,
                         )
-                        return rl_plan(batch, trajectories, stage, mesh.world)
-
-                    planned = None
-
-                    def plan_on_root():
-                        nonlocal planned
-                        planned = roll()
 
                     with rollout_weight_context(engine, mesh, stage):
-                        sampler.serve(plan_on_root)
-                    planner = lambda: planned  # noqa: E731
+                        if stage.get("rollout_backend") == "replicated_envscaler":
+                            trajectories = sampler.replicated_rollout(
+                                batch, stage, seed
+                            )
+                        else:
+                            # Keep root-local task graders off the control wire.
+                            trajectories = None
+
+                            def roll_on_root():
+                                nonlocal trajectories
+                                trajectories = roll()
+
+                            sampler.serve(roll_on_root)
+                    planner = partial(rl_plan, batch, trajectories, stage, mesh.world)
                     elapsed = perf_counter() - began
-                    metrics.update(
-                        generation_seconds=elapsed,
-                        tool_seconds=tool_seconds(sampler) - before_tools,
-                    )
+                    metrics["generation_seconds"] = elapsed
+                    if stage.get("rollout_backend") == "replicated_envscaler":
+                        if mesh.rank == 0:
+                            metrics["rollout_by_rank"] = sampler.replica_metrics
+                    else:
+                        metrics["tool_seconds"] = tool_seconds(sampler) - before_tools
                 else:
                     planner = partial(sft_plan, batch, stage, mesh.world)
                 minibatches, plan = distribute_plan(mesh, planner, lambda: 0)
@@ -1314,6 +1629,18 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     evaluations[str(step + 1)] = sampler.evaluate(
                         recipe, sources, f"{name}/{step + 1}"
                     )
+                if writes is not None and writes.finish():
+
+                    def read_committed_midpoint():
+                        durable = read_json(path / "resume-zero3.json")
+                        if durable["tag"] != state["tag"]:
+                            raise ValueError("Asynchronous checkpoint tag changed")
+                        state["checkpoint_files"] = durable["checkpoint_files"]
+                        report.setdefault("intermediate_exports", {}).update(
+                            durable["report"].get("intermediate_exports", {})
+                        )
+
+                    mesh.root(read_committed_midpoint)
                 interval = stage["checkpoint_every"]
                 record["step_seconds_before_checkpoint"] = perf_counter() - step_start
                 if (
@@ -1329,6 +1656,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         engine,
                         state,
                         record,
+                        pending=writes if step + 1 < stage["steps"] else None,
                         hybrid=hybrid,
                         lr=lr,
                         publish_state=publish_progress,
@@ -1377,6 +1705,9 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             )
             finish_stage(i, name, fingerprint)
         finally:
+            if writes is not None:
+                writes.close()
+                dist.destroy_process_group(writes.mesh.control)
             engine.destroy()
             sampler = engine = hybrid = None
             validated = None

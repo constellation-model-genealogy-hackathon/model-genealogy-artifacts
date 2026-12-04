@@ -91,6 +91,7 @@ RL = {
     "agent_micro_batch_size": 1,
     "logprob_backend": "dense",
     "rollout_backend": "transformers",
+    "rollout_decode": "transformers",
 }
 
 
@@ -212,12 +213,23 @@ def validate_stage(step, datasets):
             integer(step[key], key)
         number(step["temperature"], "temperature", exclusive=True)
         number(step["clip_ratio"], "clip_ratio", exclusive=True)
-        if step["logprob_backend"] not in ("dense", "selected"):
-            raise ValueError("logprob_backend must be dense or selected")
+        if step["rollout_decode"] not in {"transformers", "cuda_graph"}:
+            raise ValueError("Unknown rollout_decode")
+        if (
+            step["rollout_decode"] == "cuda_graph"
+            and step["rollout_backend"] != "replicated_envscaler"
+        ):
+            raise ValueError("CUDA graph decoding requires replicated_envscaler")
+        # Preserve the recipe digest for existing decoding settings.
+        if step["rollout_decode"] == "transformers":
+            del step["rollout_decode"]
+        if step["logprob_backend"] not in ("dense", "selected", "packed"):
+            raise ValueError("logprob_backend must be dense, selected or packed")
         if step["rollout_backend"] not in (
             "transformers",
             "cached",
             "gathered_transformers",
+            "replicated_envscaler",
         ):
             raise ValueError("Unknown rollout_backend")
         if step["clip_ratio"] >= 1 or step["max_new_tokens"] >= step["context"]:
@@ -429,11 +441,16 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
     if backend == "single":
+        if any(stage.get("logprob_backend") == "packed" for stage in recipe.stages):
+            raise ValueError("Packed GRPO scoring requires the ZeRO-3 backend")
         if any(
-            stage.get("rollout_backend") == "gathered_transformers"
+            stage.get("rollout_backend")
+            in {"gathered_transformers", "replicated_envscaler"}
             for stage in recipe.stages
         ):
-            raise ValueError("gathered_transformers requires the ZeRO-3 backend")
+            raise ValueError(
+                "Gathering live rollout replicas requires the ZeRO-3 backend"
+            )
         return
     if backend != "zero3":
         raise ValueError(f"Unknown post-training backend: {backend}")
@@ -445,9 +462,12 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
         if stage.get("rollout_backend", "transformers") not in (
             "transformers",
             "gathered_transformers",
+            "replicated_envscaler",
         ):
-            raise ValueError(
-                "ZeRO-3 requires rollout_backend: transformers or gathered_transformers"
-            )
+            raise ValueError("Unsupported rollout_backend for ZeRO-3")
+        if stage.get("rollout_backend") == "replicated_envscaler" and any(
+            recipe.datasets[source]["kind"] != "envscaler" for source in stage["mix"]
+        ):
+            raise ValueError("replicated_envscaler requires EnvScaler training tasks")
         if stage["name"] == "zero-shards":
             raise ValueError("zero-shards is reserved for DeepSpeed checkpoints")

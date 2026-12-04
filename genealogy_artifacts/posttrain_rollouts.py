@@ -2,8 +2,10 @@
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from time import perf_counter
 
 import requests
 import torch
@@ -76,6 +78,8 @@ def sample(
     *,
     synced_gpus=None,
     stops=None,
+    share_prefill=False,
+    custom_generate=None,
 ):
     ids, attention = padded(prompts, tokenizer.pad_token_id, model.device, left=True)
     stops = stops if stops is not None else eos_ids(model, tokenizer)
@@ -87,6 +91,25 @@ def sample(
     with torch.autocast(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
+        kwargs = {}
+        if share_prefill and min(map(len, prompts)) > 1:
+            unique = {}
+            indices = [unique.setdefault(tuple(row), len(unique)) for row in prompts]
+            if len(unique) < len(prompts):
+                prefix, mask = padded(
+                    unique, tokenizer.pad_token_id, model.device, left=True
+                )
+                mask = mask[:, :-1]
+                positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
+                cache = model(
+                    input_ids=prefix[:, :-1],
+                    attention_mask=mask,
+                    position_ids=positions,
+                    logits_to_keep=1,
+                    use_cache=True,
+                ).past_key_values
+                cache.batch_select_indices(torch.tensor(indices, device=model.device))
+                kwargs["past_key_values"] = cache
         output = model.generate(
             ids,
             attention_mask=attention,
@@ -98,7 +121,9 @@ def sample(
             repetition_penalty=1.0,
             num_beams=1,
             return_dict_in_generate=False,
+            custom_generate=custom_generate,
             **sampling,
+            **kwargs,
         )[:, ids.shape[1] :].tolist()
     return trim_responses(output, stops)
 
@@ -304,6 +329,8 @@ def rollout(
     temperature,
     seed,
     group_size=1,
+    episode_offset=0,
+    timings=None,
     sampler=None,
     adapter=None,
 ):
@@ -320,12 +347,51 @@ def rollout(
         client.trust_env = False
         for indices in rollout_batches(tasks, spec):
             with ExitStack() as stack:
-                batch = [
-                    initialize(
-                        tasks[i], tokenizer, client, stack, seed + i // group_size
+                parallel = spec.get("rollout_backend") == "replicated_envscaler"
+                pool = (
+                    stack.enter_context(ThreadPoolExecutor(min(len(indices), 8)))
+                    if parallel and len(indices) > 1
+                    else None
+                )
+
+                def ordered(function, values):
+                    start = perf_counter()
+                    try:
+                        if pool is None:
+                            return [function(value) for value in values]
+                        futures = [pool.submit(function, value) for value in values]
+                        wait(futures)
+                        return [future.result() for future in futures]
+                    finally:
+                        if timings is not None:
+                            timings["environment_phase_seconds"] += (
+                                perf_counter() - start
+                            )
+
+                # Each remote session may advance on a different thread from the
+                # preceding turn. Only one operation per episode is ever in flight.
+                episode_stacks = {i: ExitStack() for i in indices}
+                stack.callback(
+                    ordered, lambda item: item.close(), episode_stacks.values()
+                )
+
+                def begin(i):
+                    local = client
+                    if pool:
+                        local = episode_stacks[i].enter_context(requests.Session())
+                        local.trust_env = False
+                    item = initialize(
+                        tasks[i],
+                        tokenizer,
+                        local,
+                        episode_stacks[i],
+                        seed + (episode_offset + i) // group_size,
                     )
-                    for i in indices
-                ]
+                    return item, local
+
+                initialized = ordered(begin, indices)
+                batch = [item for item, _ in initialized]
+                clients = {id(item): local for item, local in initialized}
                 if any(not 0 < len(item.tokens) < context for item in batch):
                     raise ValueError(
                         "A rollout prompt leaves no room within the configured context"
@@ -349,21 +415,25 @@ def rollout(
                             cap,
                             temperature,
                         )
-                        active.extend(
-                            item
-                            for item, (tokens, truncated) in zip(
-                                group, samples, strict=True
-                            )
-                            if not advance(
+
+                        def advance_one(pair):
+                            item, (tokens, truncated) = pair
+                            return advance(
                                 item,
                                 tokenizer,
-                                client,
+                                clients[id(item)],
                                 tokens,
                                 truncated,
                                 turn,
                                 context,
                                 stops,
                             )
+
+                        done = ordered(advance_one, zip(group, samples, strict=True))
+                        active.extend(
+                            item
+                            for item, ended in zip(group, done, strict=True)
+                            if not ended
                         )
     if any(not 0 <= item.reward <= 1 for item in result):
         raise ValueError("Verifier rewards must be finite numbers in [0, 1]")

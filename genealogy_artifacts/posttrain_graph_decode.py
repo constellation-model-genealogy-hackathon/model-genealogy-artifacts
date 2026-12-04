@@ -1,0 +1,288 @@
+"""CUDA graph replay of one-token forwards on a gathered BF16 text policy."""
+
+from time import perf_counter
+
+import torch
+import torch.nn.functional as F
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from .posttrain_prefill import PromptPrefill
+from .posttrain_rollouts import sample
+from .posttrain_weights import GEMMA_TEXT
+
+
+def grouped_decode_attention(
+    module, query, key, value, attention_mask, *, scaling, dropout=0, **kwargs
+):
+    """Use query heads in one KV group as the rows of a single small SDPA problem."""
+    batch, heads, steps, dim = query.shape
+    kv_heads, length = key.shape[1:3]
+    if (
+        steps != 1
+        or dropout
+        or heads % kv_heads
+        or attention_mask.shape != (batch, 1, 1, length)
+    ):
+        raise ValueError(
+            "Grouped decode requires one query and a shared per-row KV mask"
+        )
+    # The native masked SDPA adapter repeats each KV head to match the Q heads.
+    # Each query is at the same position here and attends to the same KV rows.
+    q = query.reshape(batch * kv_heads, 1, heads // kv_heads, dim)
+    k = key.reshape(batch * kv_heads, 1, length, dim)
+    v = value.reshape(batch * kv_heads, 1, length, dim)
+    mask = attention_mask.expand(batch, kv_heads, 1, length).reshape(
+        batch * kv_heads, 1, 1, length
+    )
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, scale=scaling, dropout_p=0.0
+    )
+    return out.reshape(batch, 1, heads, dim), None
+
+
+class DecodeCache:
+    """Fixed addresses for each native KV geometry. Sliding layers use a ring."""
+
+    def __init__(self, past, batch, capacity, device):
+        if isinstance(past, DecodeCache):
+            self.slot = past.slot
+            self.layers = [
+                tuple(t[:batch] for t in layer) if layer else None
+                for layer in past.layers
+            ]
+            return
+        self.slot = torch.zeros(1, dtype=torch.long, device=device)
+        self.layers = []
+        for layer in past.layers:
+            if not layer.is_initialized:
+                self.layers.append(None)
+                continue
+            length = min(getattr(layer, "sliding_window", capacity), capacity)
+            shape = (batch, layer.keys.size(1), length)
+            self.layers.append(
+                tuple(
+                    t.new_zeros((*shape, t.size(3))) for t in (layer.keys, layer.values)
+                )
+            )
+
+    def fill(self, past, indices, prompt_width):
+        for target, layer in zip(self.layers, past.layers, strict=True):
+            if target is None:
+                continue
+            n = layer.keys.size(2)
+            slots = torch.arange(
+                prompt_width - n, prompt_width, device=indices.device
+            ).remainder(target[0].size(2))
+            for dest, source in zip(target, (layer.keys, layer.values), strict=True):
+                dest.index_copy_(2, slots, source.index_select(0, indices))
+
+    def compact(self, indices):
+        for group in self.layers:
+            for buffer in group or ():
+                buffer[: indices.numel()].copy_(buffer.index_select(0, indices))
+
+    def update(self, keys, values, layer_idx):
+        k, v = self.layers[layer_idx]
+        slot = self.slot.remainder(k.size(2))
+        k.index_copy_(2, slot, keys)
+        v.index_copy_(2, slot, values)
+        return k, v
+
+
+class DecodeGraph:
+    def __init__(self, model, past, batch, capacity):
+        self.cache = DecodeCache(past, batch, capacity, model.device)
+        self.ids = torch.zeros((batch, 1), dtype=torch.long, device=model.device)
+        self.starts = torch.zeros_like(self.ids)
+        self.columns = {
+            width: torch.arange(width, device=model.device)
+            for width in {layer[0].size(2) for layer in self.cache.layers if layer}
+        }
+        config = model.config
+
+        def forward():
+            slot = self.cache.slot
+            masks = {}
+            for width, columns in self.columns.items():
+                # The latest logical position stored at each physical KV column.
+                logical = slot - (slot - columns).remainder(width)
+                masks[width] = (logical >= self.starts)[:, None, None, :]
+            mask = masks[capacity]
+            if config.model_type in GEMMA_TEXT:
+                mask = {
+                    "full_attention": mask,
+                    "sliding_attention": masks[min(config.sliding_window, capacity)],
+                }
+            return model(
+                input_ids=self.ids,
+                position_ids=slot - self.starts,
+                attention_mask=mask,
+                past_key_values=self.cache,
+                use_cache=True,
+                logits_to_keep=1,
+            ).logits[:, -1]
+
+        previous = model.config._attn_implementation
+
+        def decode_attention(
+            module, query, key, value, attention_mask, *, scaling, dropout=0, **kwargs
+        ):
+            if query.dtype == torch.bfloat16 and key.size(-1) == 512:
+                from .posttrain_decode_kernel import split_decode
+
+                return split_decode(query, key, value, attention_mask, scaling), None
+            return grouped_decode_attention(
+                module,
+                query,
+                key,
+                value,
+                attention_mask,
+                scaling=scaling,
+                dropout=dropout,
+            )
+
+        ALL_ATTENTION_FUNCTIONS.register("genealogy_grouped_decode", decode_attention)
+        try:
+            model.config._attn_implementation = "genealogy_grouped_decode"
+            stream = torch.cuda.Stream(device=model.device)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                forward()
+                forward()
+            torch.cuda.current_stream().wait_stream(stream)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=stream):
+                self.logits = forward()
+        finally:
+            model.config._attn_implementation = previous
+            ALL_ATTENTION_FUNCTIONS.register(
+                "genealogy_grouped_decode", grouped_decode_attention
+            )
+
+    def replay(self, tokens, slot):
+        self.ids[: tokens.size(0), 0].copy_(tokens)
+        self.cache.slot.fill_(slot)
+        self.graph.replay()
+        return self.logits[: tokens.size(0)]
+
+
+class GraphSampler:
+    """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
+
+    def __init__(self, stops):
+        self.stops = stops
+        self.graph = None
+        self.smaller = {}
+        self.history = PromptPrefill()
+        self.metrics = {
+            "prefill_tokens_computed": 0,
+            "prefix_tokens_reused": 0,
+            "decode_token_slots": 0,
+            "decode_graph_captures": 0,
+            "decode_graph_capture_seconds": 0.0,
+        }
+        self.shape = None
+
+    def __call__(self, model, tokenizer, prompts, cap, temperature):
+        if model.device.type != "cuda" or model.config._attn_implementation != "sdpa":
+            raise ValueError("Graph rollout requires a gathered CUDA SDPA policy")
+        if model.config.model_type not in {"apertus1p5_text", "llama", *GEMMA_TEXT}:
+            raise ValueError(
+                f"Unqualified graph rollout model: {model.config.model_type}"
+            )
+        unique = {}
+        inverse = [unique.setdefault(tuple(row), len(unique)) for row in prompts]
+        self.unique = list(unique)
+        self.indices = inverse
+        return sample(
+            model,
+            tokenizer,
+            prompts,
+            cap,
+            temperature,
+            synced_gpus=False,
+            stops=self.stops,
+            custom_generate=self.decode,
+        )
+
+    def decode(
+        self,
+        model,
+        input_ids,
+        logits_processor,
+        stopping_criteria,
+        generation_config,
+        **kwargs,
+    ):
+        pad = generation_config.pad_token_id
+        width = input_ids.size(1)
+        past, unique_logits = self.history(model, self.unique, pad)
+        self.metrics["prefix_tokens_reused"] += self.history.reused_tokens
+        self.metrics["prefill_tokens_computed"] += (
+            sum(map(len, self.unique)) - self.history.reused_tokens
+        )
+        indices = torch.tensor(self.indices, device=model.device)
+        logits = unique_logits.index_select(0, indices)
+        unique_lengths = torch.tensor(list(map(len, self.unique)), device=model.device)
+        active = torch.ones(input_ids.size(0), dtype=torch.bool, device=model.device)
+        end = generation_config.max_length
+        live_rows = torch.arange(input_ids.size(0), device=model.device)
+        sequences = input_ids.new_empty((input_ids.size(0), end))
+        sequences[:, :width].copy_(input_ids)
+        for slot in range(width, end):
+            scores = logits_processor(sequences[:, :slot], logits.float())
+            if generation_config.do_sample:
+                chosen = torch.multinomial(scores.softmax(-1), 1).squeeze(1)
+            else:
+                chosen = scores.argmax(-1)
+            chosen = torch.where(active, chosen, pad)
+            sequences[:, slot].copy_(chosen)
+            active = active & ~stopping_criteria(sequences[:, : slot + 1], None)
+            if not active.any() or slot + 1 == end:
+                break
+            if slot == width:
+                batch = 1 << (input_ids.size(0) - 1).bit_length()
+                capacity = (end + 1023) // 1024 * 1024
+                if self.shape is not None and self.shape[0] == batch:
+                    capacity = max(capacity, self.shape[1])
+                if self.shape != (batch, capacity):
+                    self.smaller.clear()
+                    self.graph = None
+                    self.graph = self.capture(model, past, batch, capacity)
+                    self.shape = (batch, capacity)
+                expanded = self.indices + [self.indices[0]] * (
+                    batch - len(self.indices)
+                )
+                rows = torch.tensor(expanded, device=model.device)
+                self.graph.cache.fill(past, rows, width)
+                self.graph.starts.copy_((width - unique_lengths)[rows, None])
+                graph = self.graph
+                self.history.park(model.device)
+                del past
+            if (slot - width) % 16 == 0 and graph.ids.size(0) > 1:
+                keep = active.index_select(0, live_rows).nonzero().flatten()
+                smaller = 1 << (keep.numel() - 1).bit_length()
+                if smaller < graph.ids.size(0):
+                    live_rows = live_rows.index_select(0, keep)
+                    indices = torch.cat((keep, keep[:1].expand(smaller - keep.numel())))
+                    graph.cache.compact(indices)
+                    starts = graph.starts.index_select(0, indices)
+                    graph.cache.slot.fill_(slot)
+                    if smaller not in self.smaller:
+                        self.smaller[smaller] = self.capture(
+                            model, graph.cache, smaller, capacity
+                        )
+                    graph = self.smaller[smaller]
+                    graph.starts.copy_(starts)
+            self.metrics["decode_token_slots"] += graph.ids.size(0)
+            current = graph.replay(chosen.index_select(0, live_rows), slot)
+            logits.index_copy_(0, live_rows, current)
+
+        return sequences[:, : slot + 1]
+
+    def capture(self, model, past, batch, capacity):
+        started = perf_counter()
+        graph = DecodeGraph(model, past, batch, capacity)
+        self.metrics["decode_graph_captures"] += 1
+        self.metrics["decode_graph_capture_seconds"] += perf_counter() - started
+        return graph

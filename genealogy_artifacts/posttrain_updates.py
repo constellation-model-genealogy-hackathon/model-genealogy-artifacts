@@ -16,6 +16,7 @@ from .attention import (
 )
 from .fused_loss import patch_fused_loss
 from .packing import collate
+from .posttrain_data import Example
 from .posttrain_rollouts import padded, rollout
 from .posttrain_weights import GEMMA_TEXT
 from .tokenization import IGNORE
@@ -65,7 +66,8 @@ def token_logps(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
         if backend == "selected" and (
-            model.config.model_type in {"gpt_oss", "apertus1p5_text", *GEMMA_TEXT}
+            model.config.model_type
+            in {"llama", "gpt_oss", "apertus1p5_text", *GEMMA_TEXT}
         ):
             positions = mask.any(dim=0).nonzero().flatten()
             logits = forward(
@@ -224,13 +226,23 @@ def packed_sft_batch(model, rows, dummy_token):
     )
 
 
-def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None, dummy_token=0):
+def sft_nll(
+    model,
+    tokenizer,
+    rows,
+    *,
+    backend="dense",
+    forward=None,
+    dummy_token=0,
+    temperature=1,
+):
     if model.device.type != "cuda":
         return -token_logps(
             model,
             [row.tokens for row in rows],
             [[label != IGNORE for label in row.labels] for row in rows],
             tokenizer.pad_token_id,
+            temperature,
             backend=backend,
             forward=forward,
         )
@@ -247,7 +259,10 @@ def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None, dummy_toke
                 positions.start, positions.stop, device=model.device
             )
         logits = forward(**batch, use_cache=False, logits_to_keep=positions).logits
-    return F.cross_entropy(logits[0].float(), targets, reduction="none")
+    scores = logits[0].float()
+    if temperature != 1:
+        scores = scores / temperature
+    return F.cross_entropy(scores, targets, reduction="none")
 
 
 def sft_loss_sum(model, tokenizer, rows, *, forward=None, dummy_token=0):
@@ -400,6 +415,17 @@ def rollout_statistics(batch, generated, width):
 def rl_minibatches(effective, spec):
     text = [pair for pair in effective if not pair[0].task.agent]
     agentic = [pair for pair in effective if pair[0].task.agent]
+    if spec.get("logprob_backend") == "packed":
+        return [
+            pack
+            for group, width in (
+                (text, spec["micro_batch_size"]),
+                (agentic, spec.get("agent_micro_batch_size", 1)),
+            )
+            for pack in sft_minibatches(
+                group, width, spec["context"], example=lambda pair: pair[0]
+            )
+        ]
     return [
         *slices(text, spec["micro_batch_size"]),
         *slices(agentic, spec.get("agent_micro_batch_size", 1)),
@@ -421,15 +447,31 @@ def set_policy_scoring_mode(model):
 
 def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
     items = [item for item, _ in minibatch]
-    logps = token_logps(
-        model,
-        [item.tokens for item in items],
-        [item.mask for item in items],
-        tokenizer.pad_token_id,
-        spec["temperature"],
-        backend=spec["logprob_backend"],
-        forward=forward,
-    )
+    if spec["logprob_backend"] == "packed":
+        rows = [
+            Example(
+                item.task.key,
+                item.tokens,
+                [
+                    token if target else IGNORE
+                    for token, target in zip(item.tokens, item.mask, strict=True)
+                ],
+            )
+            for item in items
+        ]
+        logps = -sft_nll(
+            model, tokenizer, rows, temperature=spec["temperature"], forward=forward
+        )
+    else:
+        logps = token_logps(
+            model,
+            [item.tokens for item in items],
+            [item.mask for item in items],
+            tokenizer.pad_token_id,
+            spec["temperature"],
+            backend=spec["logprob_backend"],
+            forward=forward,
+        )
     if old is None:
         old = logps.detach()
     repeats = torch.tensor([sum(item.mask) for item in items], device=model.device)
