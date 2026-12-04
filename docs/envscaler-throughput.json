@@ -6,16 +6,58 @@
   "precision": "BF16 model, rollout weights and KV",
   "node_usd_per_hour": 21.803947368421053,
   "gate": {
-    "baseline_seconds": 571.8,
     "required_time_headroom": 0.2,
-    "cutoff_seconds": 457.44,
     "consecutive_updates": 3,
     "prompts": 32,
     "samples_per_prompt": 8,
     "max_turns": 24,
     "max_new_tokens_per_turn": 1024,
     "context": 16384,
-    "pinned_apertus_passed": false
+    "pinned_apertus_passed": false,
+    "production_budget_usd": 4000,
+    "production_updates_per_run": 64,
+    "students": {
+      "apertus-8b": {
+        "nominal_parameter_billions": 8,
+        "h200_count": 4,
+        "rl_runs": 3,
+        "assumed_node_hourly_usd": 22.130372807,
+        "budget_seconds": 273.2727058349364,
+        "cutoff_seconds": 218.61816466794915
+      },
+      "gemma-12b": {
+        "nominal_parameter_billions": 12,
+        "h200_count": 4,
+        "rl_runs": 8,
+        "assumed_node_hourly_usd": 22.130372807,
+        "budget_seconds": 409.9090587524046,
+        "cutoff_seconds": 327.92724700192366
+      },
+      "gemma-31b": {
+        "nominal_parameter_billions": 31,
+        "h200_count": 4,
+        "rl_runs": 3,
+        "assumed_node_hourly_usd": 22.130372807,
+        "budget_seconds": 1058.9317351103787,
+        "cutoff_seconds": 847.145388088303
+      },
+      "gpt-oss-20b": {
+        "nominal_parameter_billions": 20,
+        "h200_count": 4,
+        "rl_runs": 1,
+        "assumed_node_hourly_usd": 22.130372807,
+        "budget_seconds": 683.181764587341,
+        "cutoff_seconds": 546.5454116698728
+      },
+      "llama-70b": {
+        "nominal_parameter_billions": 70,
+        "h200_count": 8,
+        "rl_runs": 1,
+        "assumed_node_hourly_usd": 40.87,
+        "budget_seconds": 1195.5680880278467,
+        "cutoff_seconds": 956.4544704222774
+      }
+    }
   },
   "apertus_full_updates": [
     {

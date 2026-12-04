@@ -368,3 +368,17 @@ def test_checkpoint_writer_preserves_previous_publication_on_io_error(tmp_path):
     assert state["a"] is state["alias"]
     torch.testing.assert_close(state["a"], torch.arange(5.0))
     assert pointer.read_text() == "initial"
+
+
+def test_size_weighted_rl_targets_preserve_campaign_budget():
+    from scripts.benchmark_envscaler import COHORT, cohort_targets
+
+    targets = cohort_targets()
+    assert targets["gemma-12b"] == pytest.approx(1.5 * targets["apertus-8b"])
+    assert targets["gemma-31b"] == pytest.approx(31 / 8 * targets["apertus-8b"])
+    projected_cost = sum(
+        64 * runs * targets[model] * hourly / 3600
+        for model, (_, _, runs, hourly) in COHORT.items()
+    )
+    assert projected_cost == pytest.approx(4000)
+    assert projected_cost * 0.8 == pytest.approx(3200)

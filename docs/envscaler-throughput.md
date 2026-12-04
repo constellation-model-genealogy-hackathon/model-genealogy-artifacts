@@ -4,7 +4,22 @@ The production unit is one 256-episode GRPO update. The approved recipe draws 32
 
 Per-update counts and memory are available in the measurement file. [Machine-readable results](envscaler-throughput.json)
 
-The qualification target is three consecutive live optimizer updates in at most **457.44 seconds each**. This gives 20% time headroom against the 571.8-second budget. Each update must complete all 256 resets and closes, execute native tool steps, include a prompt group with reward variance, and have a finite positive gradient norm. The benchmark checks the approved task and worker fingerprints. The 299-task held-out evaluation and production collection remain separate.
+Each student must complete three consecutive live updates with at least 20% time headroom against its size-weighted production budget. Each update must complete 256 native resets and closes, execute tool steps, include a group with reward variance and produce a finite positive gradient norm. The fixture checks the task and worker fingerprints.
+
+## Model-specific RL targets
+
+The production plan allocates $4,000 to 16 RL continuations across five students, each with 64 updates. The 20% margin puts the projected cost of those updates at $3,200. The 4-H200 price is $22.13/hour including qualification disk. The 8-H200 planning price is $40.87/hour. Initialization, exports, transfers and the 299-task held-out evaluation have separate overhead allowances.
+
+| Student | RL runs | H200s | Size-based time relative to Apertus on this node | Budget s/update | 20%-under ceiling s/update |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apertus 1.5 8B | 3 | 4 | 1.00× | 273.27 | 218.62 |
+| Gemma 4 12B IT | 8 | 4 | 1.50× | 409.91 | 327.93 |
+| Gemma 4 31B IT | 3 | 4 | 3.875× | 1,058.93 | 847.15 |
+| GPT-OSS 20B | 1 | 4 | 2.50× | 683.18 | 546.55 |
+| Llama 3.1 70B | 1 | 8 | 4.375× | 1,195.57 | 956.45 |
+
+For dense models, the speed comparison uses nominal parameter count at matched token work. The budget weights also account for GPU count and node price. The Llama planning row assumes ideal doubling from four to eight H200s. GPT-OSS uses its nominal size for the spending allocation. Routed expert work and memory traffic require separate measurements. Multiply the observed Apertus time by the applicable size ratio for a same-work speed reference. Natural episode lengths, prefill tokens, generated tokens and scored tokens can differ substantially by student. The earlier 571.8-second figure came from splitting a six-model cost allocation evenly by update time. GPT-OSS 120B is deferred.
+
 
 ## Four-H200 Apertus measurements
 
@@ -53,8 +68,8 @@ For the repaired-worker GPU gate, tunnel the trainer’s port 18869 to this work
 | Apertus 1.5 8B | Full 256-episode updates from released weights, native rewards and distributed AdamW | Open. The pinned tool failed at update 2 in two runs. |
 | Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Waiting for Apertus. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
-| Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for 31B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
-| GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Llama. |
+| GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
+| Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
 
 GPT-OSS 120B is deferred. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
 

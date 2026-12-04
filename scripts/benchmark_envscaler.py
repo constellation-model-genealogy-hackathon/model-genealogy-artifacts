@@ -11,6 +11,44 @@ from time import perf_counter
 
 import yaml
 
+# Fixed production planning inputs. Llama's eight-H200 time ratio assumes
+# ideal scaling from four GPUs. Use measured node-hours for actual cost.
+COHORT = {
+    # Nominal billions of parameters, H200s, RL continuations, USD/node-hour.
+    "apertus-8b": (8, 4, 3, 22.130372807),
+    "gemma-12b": (12, 4, 8, 22.130372807),
+    "gemma-31b": (31, 4, 3, 22.130372807),
+    "gpt-oss-20b": (20, 4, 1, 22.130372807),
+    "llama-70b": (70, 8, 1, 40.87),
+}
+
+
+def cohort_targets(budget=4000.0, steps=64):
+    ratios = {
+        model: size / 8 * 4 / gpus for model, (size, gpus, _, _) in COHORT.items()
+    }
+    hourly = sum(
+        ratios[model] * runs * rate for model, (_, _, runs, rate) in COHORT.items()
+    )
+    base_seconds = 3600 * budget / (steps * hourly)
+    return {model: base_seconds * ratio for model, ratio in ratios.items()}
+
+
+def checkpoint_student(path):
+    config = json.loads((Path(path) / "config.json").read_text())
+    text = config.get("text_config", config)
+    shape = (text["model_type"], text["hidden_size"], text["num_hidden_layers"])
+    students = {
+        ("apertus1p5_text", 4096, 32): "apertus-8b",
+        ("gemma4_unified_text", 3840, 48): "gemma-12b",
+        ("gemma4_text", 5376, 60): "gemma-31b",
+        ("gpt_oss", 2880, 24): "gpt-oss-20b",
+        ("llama", 8192, 80): "llama-70b",
+    }
+    if shape not in students:
+        raise ValueError(f"No cohort target for the checkpoint geometry {shape}")
+    return students[shape]
+
 
 def fixture(args):
     recipe = yaml.safe_load(args.template.read_text())
@@ -209,18 +247,29 @@ def verify(args):
     for key in (set(source) | set(original_source)) - {"url", "path"}:
         if source.get(key) != original_source.get(key):
             raise ValueError(f"Gate source differs from the approved worker at {key}")
-    if (
-        not math.isfinite(args.target_seconds)
-        or args.target_seconds <= 0
-        or not 0 <= args.margin < 1
-    ):
+    student = args.student
+    if args.target_seconds is None:
+        model_path = Path(recipe["model"]["checkpoint"])
+        if (model_path / "config.json").is_file():
+            detected = checkpoint_student(model_path)
+            if student is not None and student != detected:
+                raise ValueError("Qualification student differs from the checkpoint")
+            student = detected
+        if student is None:
+            raise ValueError(
+                "Supply --student when verifying receipts without the checkpoint"
+            )
+        target = cohort_targets()[student]
+    else:
+        target = args.target_seconds
+    if not math.isfinite(target) or target <= 0 or not 0 <= args.margin < 1:
         raise ValueError("The time target must be positive and the margin in [0, 1)")
     if stage["steps"] < 3:
         raise ValueError(
             "The repeatability gate needs at least three successive updates"
         )
     expected_episodes = stage["batch_size"] * stage["samples_per_prompt"]
-    cutoff = args.target_seconds * (1 - args.margin)
+    cutoff = target * (1 - args.margin)
     rows = []
     for i in range(1, stage["steps"] + 1):
         step = json.loads((args.run / f"step-{i:03d}.json").read_text())
@@ -268,7 +317,8 @@ def verify(args):
     passed = all(row["valid_update"] and row["within_margin"] for row in rows)
     result = {
         "passed": passed,
-        "target_seconds": args.target_seconds,
+        "student": student,
+        "target_seconds": target,
         "margin": args.margin,
         "cutoff_seconds": cutoff,
         "steps": rows,
@@ -480,7 +530,10 @@ def main():
     check.add_argument(
         "--template", type=Path, default=Path("configs/distillation/rl/envscaler.yaml")
     )
-    check.add_argument("--target-seconds", type=float, default=9.53 * 60)
+    check.add_argument("--student", choices=COHORT)
+    check.add_argument(
+        "--target-seconds", type=float, help="Override the size-weighted cohort target"
+    )
     check.add_argument("--margin", type=float, default=0.20)
     check.add_argument("--hourly", type=float)
     mid = sub.add_parser("check-midpoint")
