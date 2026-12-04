@@ -5,6 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from threading import Lock, local
 from time import perf_counter
 
@@ -33,6 +34,8 @@ class Trajectory:
     recent: list = field(default_factory=list)
     stop_reason: str | None = None
     tools: dict = field(default_factory=dict)
+    invalid_actions: int = 0
+    native_envelope_actions: int = 0
 
 
 def padded(rows, pad_id, device, *, left=False):
@@ -260,8 +263,63 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
     return closing + through[len(prefix) :]
 
 
+class GemmaToolAction:
+    """Decode one complete released Gemma tool-call envelope."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.open, self.close = tokenizer.convert_tokens_to_ids(
+            ["<|tool_call>", "<tool_call|>"]
+        )
+        if not tokenizer.response_template or self.open == self.close:
+            raise ValueError(
+                "Gemma native actions require the released response template"
+            )
+
+    def __call__(self, generated, stops):
+        ids = (
+            generated[:-1]
+            if generated[-1] in stops and generated[-1] != self.close
+            else generated
+        )
+        if ids.count(self.open) != 1 or ids.count(self.close) != 1:
+            raise ValueError("Expected one complete Gemma tool-call envelope")
+        raw = self.tokenizer.decode(ids, skip_special_tokens=False).strip()
+        if not (raw.startswith("<|tool_call>") and raw.endswith("<tool_call|>")):
+            raise ValueError("Expected an isolated Gemma tool call")
+        parsed = self.tokenizer.parse_response(raw, prefix="")
+        if not isinstance(parsed, dict):
+            raise ValueError("Malformed Gemma response")
+        calls = parsed.get("tool_calls", [])
+        if (
+            not isinstance(calls, list)
+            or len(calls) != 1
+            or not isinstance(calls[0], dict)
+            or parsed.get("content")
+            or calls[0].get("type") != "function"
+        ):
+            raise ValueError("Expected a single Gemma function call")
+        action = calls[0].get("function", {})
+        if (
+            not isinstance(action, dict)
+            or not isinstance(action.get("name"), str)
+            or not isinstance(action.get("arguments"), dict)
+        ):
+            raise ValueError("Invalid Gemma function arguments")
+        return {"name": action["name"], "arguments": action["arguments"]}
+
+
 def stop_or_advance(
-    trajectory, tokenizer, client, generated, truncated, turn, context, stops
+    trajectory,
+    tokenizer,
+    client,
+    generated,
+    truncated,
+    turn,
+    context,
+    stops,
+    *,
+    native_parser=None,
 ):
     trajectory.tokens.extend(generated)
     trajectory.mask.extend([True] * len(generated))
@@ -272,6 +330,7 @@ def stop_or_advance(
         trajectory.reward = trajectory.task.score(text)
         return True
     agent = trajectory.task.agent
+    action = None
     try:
         fenced = re.fullmatch(
             r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
@@ -284,6 +343,16 @@ def stop_or_advance(
         ):
             raise ValueError("Expected an action object")
     except ValueError:
+        action = None
+        if native_parser is not None:
+            try:
+                action = native_parser(generated, stops)
+            except (ValueError, KeyError, TypeError):
+                pass
+            else:
+                trajectory.native_envelope_actions += 1
+    if action is None:
+        trajectory.invalid_actions += 1
         result = {
             "done": False,
             "observation": "Invalid action. Emit a single JSON object.",
@@ -403,6 +472,12 @@ def rollout(
     stops = adapter.stops if adapter else eos_ids(model, tokenizer)
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
+    if spec.get("rollout_action_format") == "gemma_native_or_json":
+        from .posttrain_weights import GEMMA_TEXT
+
+        if model.config.model_type not in GEMMA_TEXT or adapter is not None:
+            raise ValueError("Gemma native actions require a Gemma text policy")
+        advance = partial(stop_or_advance, native_parser=GemmaToolAction(tokenizer))
     context = spec["context"]
     result = [None] * len(tasks)
     if episode_indices is None:

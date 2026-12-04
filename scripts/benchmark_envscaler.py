@@ -99,6 +99,8 @@ def fixture(args):
         stage["score_pack_tokens"] = args.score_pack_tokens
     if args.lookup_tokens is not None:
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
+    if args.action_format is not None:
+        stage["rollout_action_format"] = args.action_format
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
 
 
@@ -280,6 +282,7 @@ def verify(args):
         "rollout_session_batch_size",
         "score_pack_tokens",
         "rollout_prompt_lookup_tokens",
+        "rollout_action_format",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -289,6 +292,13 @@ def verify(args):
         if stage.get(key) != expected.get(key):
             raise ValueError(f"Gate stage differs from training at {key}")
     original_source = approved["datasets"]["rl"]
+    action_format = stage.get("rollout_action_format", "json")
+    if action_format != (
+        args.action_format or expected.get("rollout_action_format", "json")
+    ):
+        raise ValueError(
+            "Qualification action format differs from the requested interface"
+        )
     for key in (set(source) | set(original_source)) - {"url", "path", "replica_urls"}:
         if source.get(key) != original_source.get(key):
             raise ValueError(f"Gate source differs from the approved worker at {key}")
@@ -403,6 +413,7 @@ def verify(args):
     result = {
         "passed": passed,
         "student": student,
+        "action_format": action_format,
         "target_seconds": target,
         "margin": args.margin,
         "cutoff_seconds": cutoff,
@@ -609,6 +620,7 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument("--action-format", choices=("json", "gemma_native_or_json"))
     f.add_argument(
         "--lookup-tokens",
         type=int,
@@ -655,6 +667,7 @@ def main():
         help="Stop the next rollout once both midpoint artifacts are durable",
     )
     check = sub.add_parser("verify")
+    check.add_argument("--action-format", choices=("json", "gemma_native_or_json"))
     check.add_argument(
         "--bf16-tflops-per-gpu",
         type=float,

@@ -883,3 +883,49 @@ def test_prompt_lookup_tail_verifies_tokens_and_preserves_the_generation_cap():
     assert out == [([7] * 224, True)]
     assert sampler.metrics["prompt_lookup_responses"] == 1
     assert sampler.metrics["prompt_lookup_tokens"] == 96
+
+
+def test_gemma_tool_envelope_submits_exactly_one_native_action(monkeypatch):
+    from genealogy_artifacts import posttrain_rollouts as roll
+
+    pieces = {
+        11: "<|tool_call>",
+        12: "<tool_call|>",
+        13: "call:check{limit:3}",
+        14: "explanation",
+        2: "<turn|>",
+    }
+    action = {"name": "check", "arguments": {"limit": 3}}
+    tokenizer = SimpleNamespace(
+        response_template={"type": "object"},
+        convert_tokens_to_ids=lambda names: [11, 12],
+        decode=lambda ids, skip_special_tokens: "".join(
+            pieces[i] for i in ids if not skip_special_tokens or i not in (11, 12, 2)
+        ),
+        parse_response=lambda raw, prefix: {
+            "tool_calls": [{"type": "function", "function": action}]
+        },
+    )
+    parser = roll.GemmaToolAction(tokenizer)
+    calls = []
+
+    def step(client, source, method, *, session, action):
+        calls.append((session, action))
+        return {"done": True, "reward": 0.75}
+
+    monkeypatch.setattr(roll, "request_worker", step)
+    task = Task("native", [], agent={"max_turns": 1})
+    for tokens, accepted in (
+        ([11, 13, 12, 2], True),
+        ([11, 13, 2], False),
+        ([11, 13, 12, 11, 13, 12, 2], False),
+        ([14, 11, 13, 12, 2], False),
+    ):
+        item = Trajectory(task, [3], [False], session="one")
+        assert roll.stop_or_advance(
+            item, tokenizer, None, tokens, False, 1, 64, [2], native_parser=parser
+        )
+        assert item.native_envelope_actions == int(accepted)
+        assert item.invalid_actions == int(not accepted)
+        assert item.reward == (0.75 if accepted else 0.0)
+    assert calls == [("one", action)]
