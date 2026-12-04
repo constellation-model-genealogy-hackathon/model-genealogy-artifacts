@@ -110,6 +110,8 @@ def fixture(args):
         stage["rollout_vllm_url"] = args.vllm_url
     if getattr(args, "vllm_tp_size", None) is not None:
         stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
+    if getattr(args, "native_tp_size", None) is not None:
+        stage["rollout_tensor_parallel_size"] = args.native_tp_size
     if args.group_shard is not None:
         stage["rollout_group_shard_size"] = args.group_shard
     if args.gemma_sliding is not None:
@@ -481,6 +483,7 @@ def verify(args):
         "rollout_action_format",
         "rollout_vllm_url",
         "rollout_vllm_tensor_parallel_size",
+        "rollout_tensor_parallel_size",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -812,6 +815,9 @@ def main():
             "vllm_envscaler",
         ),
         default="replicated_envscaler",
+    )
+    f.add_argument(
+        "--native-tp-size", type=int, help="GPUs per host-local native Gemma TP replica"
     )
     f.add_argument(
         "--decode",

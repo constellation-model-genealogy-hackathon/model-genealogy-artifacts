@@ -9,11 +9,12 @@ import torch.distributed as dist
 from .posttrain_weights import GEMMA_TEXT
 
 
-def tensor_partitions(model, rank, world):
+def tensor_partitions(model, rank, world, *, shard_world=None):
     if model.config.model_type not in GEMMA_TEXT or world < 2:
         raise ValueError(
             "Tensor-parallel rollout requires a distributed Gemma text policy"
         )
+    trainer_world = world if shard_world is None else shard_world
     heads = model.config.num_attention_heads
     if heads % world:
         raise ValueError("Gemma query heads must divide evenly across rollout ranks")
@@ -48,11 +49,12 @@ def tensor_partitions(model, rank, world):
         rows, cols = p.ds_shape
         if (
             linear.bias is not None
+            or rows % trainer_world
             or rows % world
             or (axis == 1 and cols % world)
             or p.ds_tensor.dtype != torch.bfloat16
-            or not p.ds_tensor.is_cuda
-            or p.ds_tensor.numel() * world != rows * cols
+            or (shard_world is None and not p.ds_tensor.is_cuda)
+            or p.ds_tensor.numel() * trainer_world != rows * cols
             or not p.ds_tensor.is_contiguous()
         ):
             raise ValueError(
@@ -72,14 +74,55 @@ def column_partition(local_rows, world, group):
     return receive.view(rows * world, cols // world)
 
 
+def replica_matrix_partition(local_rows, axis, rank, trainer_world, width):
+    """Send each global ZeRO row fragment directly to its node-local TP owners."""
+    replicas = trainer_world // width
+    rows, cols = local_rows.shape
+    if axis == 1:
+        # Each destination needs its input columns from every source rank.
+        columns = local_rows.view(rows, width, cols // width).transpose(0, 1)
+        send = columns.repeat(replicas, 1, 1).contiguous()
+        receive = torch.empty_like(send)
+        dist.all_to_all_single(receive, send)
+        return receive.view(rows * trainer_world, cols // width)
+    if replicas == 1:
+        return local_rows
+    elements = local_rows.numel()
+    owner = rank // replicas
+    send_sizes = [
+        elements if dest % width == owner else 0 for dest in range(trainer_world)
+    ]
+    recv_sizes = [
+        elements if src // replicas == rank % width else 0
+        for src in range(trainer_world)
+    ]
+    send = local_rows.flatten().repeat(replicas)
+    receive = torch.empty_like(send)
+    dist.all_to_all_single(receive, send, recv_sizes, send_sizes)
+    return receive.view(rows * replicas, cols)
+
+
 @contextmanager
-def tensor_views(matrices, shared_kv, groups, world, group=None):
+def tensor_views(
+    matrices,
+    shared_kv,
+    groups,
+    world,
+    group=None,
+    *,
+    trainer_rank=None,
+    trainer_world=None,
+    device=None,
+):
     def reduced(module, x):
         # Match the released BF16 GEMM's FP32 accumulation. Round the result
         # only after all input-column contributions have been added.
-        y = torch.mm(
-            x.reshape(-1, x.shape[-1]), module.weight.t(), out_dtype=torch.float32
-        )
+        inputs = x.reshape(-1, x.shape[-1])
+        if inputs.is_cuda:
+            y = torch.mm(inputs, module.weight.t(), out_dtype=torch.float32)
+        else:
+            # CPU reference runs emulate CUDA's BF16-input, FP32-output GEMM.
+            y = torch.mm(inputs.float(), module.weight.t().float())
         dist.all_reduce(y, group=group)
         return y.to(x.dtype).view(*x.shape[:-1], y.size(-1))
 
@@ -87,10 +130,18 @@ def tensor_views(matrices, shared_kv, groups, world, group=None):
         for linear, axis in matrices:
             p = linear.weight
             rows, cols = p.ds_shape
-            local = p.ds_tensor.view(rows // world, cols)
+            if trainer_world is None:
+                local = p.ds_tensor.view(rows // world, cols)
+                if axis == 1:
+                    local = column_partition(local, world, group)
+            else:
+                fragment = p.ds_tensor.view(rows // trainer_world, cols).to(device)
+                local = replica_matrix_partition(
+                    fragment, axis, trainer_rank, trainer_world, world
+                )
+                del fragment
             restore.callback(setattr, p, "data", p.data)
             if axis == 1:
-                local = column_partition(local, world, group)
                 if "forward" in vars(linear):
                     restore.callback(setattr, linear, "forward", linear.forward)
                 else:

@@ -103,7 +103,9 @@ def expert_views(modules, first_expert):
 
 
 class ModelParallelSampler(GraphSampler):
-    def __init__(self, mesh, stops, spec):
+    def __init__(self, mesh, stops, spec, *, replicas=None, data_group=None):
+        self.replicas = replicas
+        self.source = 0 if replicas is None else mesh.rank - replicas.local_rank
         super().__init__(
             stops,
             pipeline_tools=spec.get("rollout_decode") == "cuda_graph_pipelined",
@@ -114,23 +116,34 @@ class ModelParallelSampler(GraphSampler):
             bucket_prefill=spec.get("rollout_bucket_prefill", False),
             prefill_chunk_tokens=spec.get("rollout_prefill_chunk_tokens", 512),
             split_sliding=spec.get("rollout_sliding_attention") == "split",
-            synchronize_draws=partial(dist.broadcast, src=0),
+            synchronize_draws=partial(
+                dist.broadcast, src=self.source, group=data_group
+            ),
             rollout_context=spec.get("context"),
         )
         self.mesh = mesh
 
+    def broadcast_wave(self, wave=None):
+        if self.replicas is None:
+            return self.mesh.broadcast(wave)
+        payload = [wave]
+        dist.broadcast_object_list(
+            payload, src=self.source, group=self.replicas.host_control
+        )
+        return payload[0]
+
     def __call__(self, model, tokenizer, prompts, cap, temperature):
-        self.mesh.broadcast((prompts, cap, temperature, self.resuming_lookup))
+        self.broadcast_wave((prompts, cap, temperature, self.resuming_lookup))
         return super().__call__(model, tokenizer, prompts, cap, temperature)
 
     def participate(self, model, tokenizer):
-        while (wave := self.mesh.broadcast()) is not None:
+        while (wave := self.broadcast_wave()) is not None:
             prompts, cap, temperature, self.resuming_lookup = wave
             super().__call__(model, tokenizer, prompts, cap, temperature)
 
 
 def sharded_rollout(controller, batch, spec, seed):
-    from .posttrain_zero3 import task_on_replica
+    from .posttrain_zero3 import episode_shards, task_on_replica
 
     mesh, model, tokenizer = controller.mesh, controller.model, controller.tokenizer
     stops = list(
@@ -141,17 +154,39 @@ def sharded_rollout(controller, batch, spec, seed):
             ]
         )
     )
-    sampler = ModelParallelSampler(mesh, stops, spec)
+    width = spec["samples_per_prompt"]
+    tp_size = spec.get("rollout_tensor_parallel_size")
+    replicas, data_group = (
+        mesh.native_tensor_group(tp_size) if tp_size else (None, None)
+    )
+    local_rank = replicas.local_rank if replicas is not None else mesh.rank
+    sampler = ModelParallelSampler(
+        mesh, stops, spec, replicas=replicas, data_group=data_group
+    )
+    if mesh.rank == 0:
+        tasks = [task for _, task in batch for _ in range(width)]
+        ids = list(range(len(tasks)))
+    if replicas is not None:
+        shards = None
+        if mesh.rank == 0:
+            per_replica = episode_shards(
+                len(tasks), replicas.host_count, spec.get("rollout_group_shard_size")
+            )
+            shards = [(index, [tasks[i] for i in index]) for index in per_replica]
+        local = replicas.scatter_hosts(shards)
+        if local_rank == 0:
+            ids, tasks = local
     model.eval()
 
-    def run():
-        if mesh.rank:
+    def run(check_cancelled=None):
+        if local_rank:
             sampler.participate(model, tokenizer)
             return None
         try:
-            width = spec["samples_per_prompt"]
-            tasks = [task for _, task in batch for _ in range(width)]
-            tasks = [task_on_replica(task, i // width) for i, task in enumerate(tasks)]
+            assigned = [
+                task_on_replica(task, i // width)
+                for i, task in zip(ids, tasks, strict=True)
+            ]
             metrics = {
                 "environment_phase_seconds": 0.0,
                 "episodes": len(tasks),
@@ -164,27 +199,46 @@ def sharded_rollout(controller, batch, spec, seed):
                 )
             else:
                 metrics.update(
-                    tensor_parallel_world=mesh.world,
+                    tensor_parallel_world=tp_size or mesh.world,
                     tensor_parallel_reduction="fp32_nccl",
                 )
             started = perf_counter()
             items = rollout(
                 model,
                 tokenizer,
-                tasks,
+                assigned,
                 spec,
                 temperature=spec["temperature"],
                 seed=seed,
                 group_size=width,
+                episode_indices=ids,
+                check_cancelled=check_cancelled,
                 timings=metrics,
                 adapter=controller.adapter,
                 sampler=sampler,
             )
             metrics["local_rollout_seconds"] = perf_counter() - started
             metrics.update(sampler.metrics)
-            controller.replica_metrics = [metrics]
-            return items
+            if replicas is None:
+                controller.replica_metrics = [metrics]
+                return items
+            for item in items:
+                item.session = None
+                item.tools = {}
+                item.recent = []
+            return ids, items, metrics
         finally:
-            mesh.broadcast(None)
+            sampler.broadcast_wave(None)
 
-    return mesh.all(run)
+    if replicas is None:
+        return mesh.all(run)
+    results = replicas.gather_hosts(mesh.live_rollouts(run))
+    if mesh.rank:
+        return None
+    ordered = [None] * (len(batch) * width)
+    controller.replica_metrics = []
+    for indices, items, metrics in results:
+        controller.replica_metrics.append(metrics)
+        for i, item in zip(indices, items, strict=True):
+            ordered[i] = item
+    return ordered

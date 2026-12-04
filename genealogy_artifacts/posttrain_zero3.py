@@ -138,6 +138,7 @@ class Mesh:
         self.host_control = None
         self.leader_control = None
         self.rollout_groups = {}
+        self.tensor_groups = {}
         if host_groups:
             self.initialize_hosts()
 
@@ -155,6 +156,20 @@ class Mesh:
             replica.initialize_hosts()
             self.rollout_groups[width] = replica
         return self.rollout_groups[width]
+
+    def native_tensor_group(self, width):
+        replicas = self.rollout_replicas(width)
+        if width == self.world:
+            return replicas, dist.group.WORLD
+        if width not in self.tensor_groups:
+            first = self.rank - replicas.local_rank
+            self.tensor_groups[width] = dist.new_group(
+                list(range(first, first + width)),
+                backend=dist.get_backend(),
+                timeout=timedelta(hours=2),
+                use_local_synchronization=True,
+            )
+        return replicas, self.tensor_groups[width]
 
     def initialize_hosts(self):
         layouts = [None] * self.world
@@ -359,17 +374,26 @@ def rollout_weight_context(engine, mesh, stage):
         from .posttrain_graph_decode import gemma_rollout_pointwise
         from .posttrain_tensor_rollout import tensor_partitions, tensor_views
 
+        width = stage.get("rollout_tensor_parallel_size")
+        if width is None:
+            rank, size, data_group = mesh.rank, mesh.world, None
+        else:
+            replicas, data_group = mesh.native_tensor_group(width)
+            rank, size = replicas.local_rank, width
+
         def tensor_plan():
             matrices, kv, groups, shared = tensor_partitions(
-                engine.module, mesh.rank, mesh.world
+                engine.module, rank, size, shard_world=mesh.world if width else None
             )
-            columns = [
-                linear.weight.ds_tensor.nbytes for linear, axis in matrices if axis == 1
+            allocated = [
+                linear.weight.ds_numel * linear.weight.element_size() // size
+                for linear, axis in matrices
+                if width is not None or axis == 1
             ]
             required = (
                 sum(p.ds_numel * p.element_size() for p in shared)
-                + sum(columns)
-                + 2 * max(columns)
+                + sum(allocated)
+                + (3 if width else 2) * max(allocated)
             )
             if torch.cuda.mem_get_info()[0] < required:
                 raise ValueError(
@@ -388,7 +412,16 @@ def rollout_weight_context(engine, mesh, stage):
             )
             with (
                 gathered_rollout(engine, shared),
-                tensor_views(matrices, kv, groups, mesh.world),
+                tensor_views(
+                    matrices,
+                    kv,
+                    groups,
+                    size,
+                    data_group,
+                    trainer_rank=mesh.rank if width else None,
+                    trainer_world=mesh.world if width else None,
+                    device=engine.module.device,
+                ),
                 fused,
             ):
                 yield engine

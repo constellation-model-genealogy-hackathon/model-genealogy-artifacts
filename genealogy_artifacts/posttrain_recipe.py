@@ -161,6 +161,7 @@ def validate_stage(step, datasets):
                 "rollout_action_format",
                 "rollout_vllm_url",
                 "rollout_vllm_tensor_parallel_size",
+                "rollout_tensor_parallel_size",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -255,6 +256,16 @@ def validate_stage(step, datasets):
             raise ValueError(
                 "Colocated vLLM rollout requires its backend, decoder and URL together"
             )
+        if "rollout_tensor_parallel_size" in step:
+            integer(
+                step["rollout_tensor_parallel_size"],
+                "rollout_tensor_parallel_size",
+                minimum=2,
+            )
+            if step["rollout_backend"] != "tensor_parallel_envscaler":
+                raise ValueError(
+                    "Native TP replica size requires tensor_parallel_envscaler"
+                )
         if "rollout_vllm_tensor_parallel_size" in step:
             integer(
                 step["rollout_vllm_tensor_parallel_size"],
@@ -316,8 +327,8 @@ def validate_stage(step, datasets):
             integer(shard_size, "rollout_group_shard_size")
             if (
                 step["rollout_backend"] != "replicated_envscaler"
-                or step["samples_per_prompt"] % shard_size
-            ):
+                and "rollout_tensor_parallel_size" not in step
+            ) or step["samples_per_prompt"] % shard_size:
                 raise ValueError(
                     "Rollout group shard size must divide replicated samples per prompt"
                 )
@@ -353,10 +364,12 @@ def validate_stage(step, datasets):
         if "zero3_cpu_parameter_shards" in step:
             if type(step["zero3_cpu_parameter_shards"]) is not bool:
                 raise ValueError("zero3_cpu_parameter_shards must be a boolean")
-            if step["zero3_cpu_parameter_shards"] and step["rollout_backend"] in {
-                "expert_parallel_envscaler",
-                "tensor_parallel_envscaler",
-            }:
+            if (
+                step["zero3_cpu_parameter_shards"]
+                and step["rollout_backend"]
+                in {"expert_parallel_envscaler", "tensor_parallel_envscaler"}
+                and "rollout_tensor_parallel_size" not in step
+            ):
                 raise ValueError(
                     "Sharded rollout requires device-resident parameter partitions"
                 )

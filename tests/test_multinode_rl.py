@@ -173,6 +173,72 @@ def exercise_hosts(rank, rendezvous, tmp):
                     )
                     assert calls[-1] == "/sleep"
 
+        # Global ZeRO shards are contiguous rows. DP replicas on separate
+        # hosts need the same local TP rows/columns at their next weight version.
+        from genealogy_artifacts import posttrain_expert_rollout as native
+        from genealogy_artifacts.posttrain_tensor_rollout import (
+            replica_matrix_partition,
+        )
+
+        replica, tp_group = mesh.native_tensor_group(2)
+        for version in (1, 2):
+            full = (torch.arange(128).view(16, 8) + version).to(torch.bfloat16)
+            local = full.chunk(4, dim=0)[rank].contiguous()
+            for axis in (0, 1):
+                actual = replica_matrix_partition(local, axis, rank, 4, 2)
+                expected = full.chunk(2, dim=axis)[replica.local_rank]
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                if axis == 1:
+                    inputs = torch.arange(8, dtype=torch.float32) + replica.host_index
+                    result = inputs.chunk(2)[replica.local_rank] @ actual.float().t()
+                    dist.all_reduce(result, group=tp_group)
+                    torch.testing.assert_close(result, inputs @ full.float().t())
+
+        def graph_wave(sampler, model, tokenizer, prompts, cap, temp):
+            value = torch.tensor([rank if not replica.local_rank else -1])
+            sampler.synchronize_draws(value)
+            assert value.item() == rank - replica.local_rank
+            assert cap == 3 and prompts == [[replica.host_index]]
+            return []
+
+        def native_rows(model, tokenizer, tasks, spec, **kwargs):
+            sampler = kwargs["sampler"]
+            if tasks:
+                sampler(model, tokenizer, [[replica.host_index]], 3, 0)
+            return [
+                Trajectory(task, [index], [True], reward=index % 2)
+                for index, task in zip(kwargs["episode_indices"], tasks, strict=True)
+            ]
+
+        controller.adapter = None
+        model.eval = lambda: None
+        with (
+            patch.object(native, "eos_ids", return_value=[2]),
+            patch.object(native.GraphSampler, "__call__", graph_wave),
+            patch.object(native, "rollout", native_rows),
+        ):
+            for batch, samples in ((tasks, 2), (tasks[:1], 1)):
+                spec = dict(
+                    samples_per_prompt=samples,
+                    temperature=0.8,
+                    rollout_backend="tensor_parallel_envscaler",
+                    rollout_tensor_parallel_size=2,
+                    rollout_group_shard_size=1,
+                )
+                output = native.sharded_rollout(
+                    controller, batch if rank == 0 else None, spec, 123
+                )
+                if rank == 0:
+                    assert [row.tokens[0] for row in output] == list(
+                        range(len(batch) * samples)
+                    )
+                    assert [row.task.key for row in output] == [
+                        task.key for _, task in batch for _ in range(samples)
+                    ]
+                    assert sum(
+                        r["episodes"] for r in controller.replica_metrics
+                    ) == len(output)
+
         state = {"step": 1}
         engine = CheckpointEngine(rank)
         io = zero.Mesh(host_groups=False, node_local_output=True)

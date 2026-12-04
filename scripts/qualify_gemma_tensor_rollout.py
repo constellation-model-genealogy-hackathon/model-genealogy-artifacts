@@ -1,5 +1,6 @@
 """Physical multi-GPU reference check of the released Gemma projection conventions."""
 
+import argparse
 import json
 import os
 from datetime import timedelta
@@ -10,14 +11,37 @@ from transformers import AutoModelForCausalLM, Gemma4TextConfig
 
 from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
 from genealogy_artifacts.posttrain_tensor_rollout import tensor_partitions, tensor_views
+from genealogy_artifacts.posttrain_zero3 import Mesh
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-tp-size", type=int)
+    parser.add_argument("--cpu-parameter-shards", action="store_true")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(rank)
-    dev = torch.device("cuda", rank)
-    dist.init_process_group("nccl", timeout=timedelta(seconds=60))
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if args.device == "cuda":
+        torch.cuda.set_device(local_rank)
+    dev = (
+        torch.device("cuda", local_rank)
+        if args.device == "cuda"
+        else torch.device("cpu")
+    )
+    dist.init_process_group(
+        "nccl" if dev.type == "cuda" else "gloo", timeout=timedelta(seconds=60)
+    )
+    mesh = Mesh()
+    grouped = (
+        args.native_tp_size is not None
+        or dev.type == "cpu"
+        or args.cpu_parameter_shards
+    )
+    size = args.native_tp_size or world
+    replicas, data_group = mesh.native_tensor_group(size) if grouped else (None, None)
+    tensor_rank = replicas.local_rank if grouped else rank
     torch.manual_seed(8102)
     config = Gemma4TextConfig(
         vocab_size=192,
@@ -50,13 +74,28 @@ def main():
             p.ds_numel = n
             flat = torch.nn.functional.pad(p.flatten(), (0, width * world - n))
             p.ds_tensor = flat.narrow(0, rank * width, width).clone()
+            if args.cpu_parameter_shards:
+                p.ds_tensor = p.ds_tensor.cpu()
         before = [(tuple(p.shape), p.data_ptr()) for p in model.parameters()]
         ids = torch.tensor([[5, 9, 7, 6, 11], [17, 3, 8, 9, 12]], device=dev)
+        ids = ids + rank // size
         forced = [torch.tensor([42 + i, 33 - i], device=dev) for i in range(8)]
 
         def forward():
             out = model(ids, use_cache=True, logits_to_keep=1)
             past = out.past_key_values
+            if dev.type == "cpu":
+                values = [out.logits[:, -1].clone()]
+                for token in forced:
+                    out = model(
+                        token[:, None],
+                        past_key_values=past,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    past = out.past_key_values
+                    values.append(out.logits[:, -1].clone())
+                return torch.stack(values), past
             graph = DecodeGraph(model, past, 2, 32)
             graph.starts.zero_()
             graph.cache.fill(past, None, ids.shape[1])
@@ -66,15 +105,30 @@ def main():
             return torch.stack(values), past
 
         ref, ref_past = forward()
-        matrices, shared_kv, groups, shared = tensor_partitions(model, rank, world)
-        with tensor_views(matrices, shared_kv, groups, world):
+        matrices, shared_kv, groups, shared = tensor_partitions(
+            model, tensor_rank, size, shard_world=world if grouped else None
+        )
+        with tensor_views(
+            matrices,
+            shared_kv,
+            groups,
+            size,
+            data_group,
+            trainer_rank=rank if grouped else None,
+            trainer_world=world if grouped else None,
+            device=dev,
+        ):
             y, past = forward()
             torch.testing.assert_close(y.float(), ref.float(), rtol=0.04, atol=0.015)
             kv_error = 0.0
             for a, r in zip(past.layers, ref_past.layers, strict=True):
                 kvheads = r.keys.size(1)
-                local = max(1, kvheads // world)
-                lo = rank * local if kvheads >= world else rank // (world // kvheads)
+                local = max(1, kvheads // size)
+                lo = (
+                    tensor_rank * local
+                    if kvheads >= size
+                    else tensor_rank // (size // kvheads)
+                )
                 for t, u in ((a.keys, r.keys), (a.values, r.values)):
                     expected = u[:, lo : lo + local]
                     torch.testing.assert_close(t, expected, atol=0.04, rtol=0.04)
@@ -83,11 +137,31 @@ def main():
                     )
         assert before == [(tuple(p.shape), p.data_ptr()) for p in model.parameters()]
         diff = ref.float() - y.float()
+        expected_lp = torch.log_softmax(ref.float() / 0.8, dim=-1)
+        served_lp = torch.log_softmax(y.float() / 0.8, dim=-1)
+        total_variation = (expected_lp.exp() - served_lp.exp()).abs().sum(dim=-1) / 2
+        kl = (expected_lp.exp() * (expected_lp - served_lp)).sum(dim=-1)
+        by_rank = mesh.gather(
+            {
+                "rank": rank,
+                "max_sampling_tv": total_variation.max().item(),
+                "max_sampling_kl_nats": kl.max().item(),
+                "cache_max_abs": kv_error,
+                "logits_max_abs": diff.abs().max().item(),
+                "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),
+                "matching_argmax": int((y.argmax(-1) == ref.argmax(-1)).sum()),
+            }
+        )
         if rank == 0:
             print(
                 json.dumps(
                     {
                         "world": world,
+                        "device": dev.type,
+                        "tensor_parallel_size": size,
+                        "rollout_replicas": world // size,
+                        "cpu_parameter_shards": args.cpu_parameter_shards,
+                        "by_rank": by_rank,
                         "native_K_equals_V": True,
                         "sliding_kv_heads": 4,
                         "global_kv_heads": 2,
