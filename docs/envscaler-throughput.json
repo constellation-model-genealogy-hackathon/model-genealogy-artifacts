@@ -1221,7 +1221,43 @@
     "prior_rl_posted_usd": 25.948,
     "current_rl_posted_usd": 61.01,
     "free_engaging_usd": 0,
-    "previous_separate_gemma_qualification_usd": 40.544
+    "previous_separate_gemma_qualification_usd": 40.544,
+    "reconciled_campaign": {
+      "as_of_utc": "2026-12-04T11:01:50.972715+00:00",
+      "charges": {
+        "64027241": {
+          "posted_usd": 25.948,
+          "posted_or_metered_estimate_usd": 25.948,
+          "posted_by_type": {
+            "instance": 25.948
+          }
+        },
+        "64038604": {
+          "posted_usd": 35.062,
+          "posted_or_metered_estimate_usd": 35.062,
+          "posted_by_type": {
+            "instance": 35.062
+          }
+        },
+        "64053255": {
+          "posted_usd": 9.714,
+          "posted_or_metered_estimate_usd": 9.714,
+          "posted_by_type": {
+            "instance": 9.714
+          }
+        },
+        "64057461": {
+          "posted_usd": 0.0,
+          "posted_or_metered_estimate_usd": 0.0237,
+          "posted_by_type": {}
+        }
+      },
+      "posted_usd": 70.724,
+      "posted_or_metered_estimate_usd": 70.7477,
+      "approved_rl_usd": 200,
+      "free_engaging_usd": 0,
+      "previous_separate_gemma_qualification_usd": 40.544
+    }
   },
   "fixed_work_h200_bf16_decode": {
     "trace": "1024 initial tokens, 128 forced tokens per row, KV capacity 4096, median of three timed replays. One H200 per measurement.",
@@ -1920,6 +1956,58 @@
           }
         }
       }
-    ]
+    ],
+    "interrupted_update": {
+      "step": 2,
+      "optimizer_update_completed": false,
+      "reason": "Two ranks received HTTP 500 from strict native verification with missing UUID keys. The remote errors did not record task IDs.",
+      "partial_generation_by_rank": [
+        {
+          "rank": 0,
+          "last_generation_seconds_since_first_update": 524.315,
+          "observed_action_tokens": 83426,
+          "prefix_kv_offload_bytes": 336347660288
+        },
+        {
+          "rank": 1,
+          "last_generation_seconds_since_first_update": 391.173,
+          "observed_action_tokens": 61222,
+          "prefix_kv_offload_bytes": 252363046912
+        },
+        {
+          "rank": 2,
+          "last_generation_seconds_since_first_update": 175.988,
+          "observed_action_tokens": 51239,
+          "prefix_kv_offload_bytes": 0
+        },
+        {
+          "rank": 3,
+          "last_generation_seconds_since_first_update": 238.217,
+          "observed_action_tokens": 48577,
+          "prefix_kv_offload_bytes": 130772434944
+        }
+      ],
+      "private_cpu_reproduction": {
+        "environment": "TelemedicineDermatologyPlatform",
+        "native_check_index": 10,
+        "fixture_position_in_second_batch": 4,
+        "baseline": {
+          "http": 200,
+          "done": true,
+          "native_reward": 0.1818,
+          "generated_id_in_verifier_error": false,
+          "native_uuid_error": false,
+          "uploaded": false
+        },
+        "mutated": {
+          "http": 500,
+          "done": null,
+          "native_reward": null,
+          "generated_id_in_verifier_error": true,
+          "native_uuid_error": true,
+          "uploaded": true
+        }
+      }
+    }
   }
 }
