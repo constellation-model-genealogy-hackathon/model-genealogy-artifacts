@@ -5859,5 +5859,64 @@
         "required_rollout_actions_per_s": 1303.206866948098
       }
     ]
+  },
+  "gemma31_four_private_vpc_h200s": {
+    "hardware": "Four on-demand hosts, one H200 SXM each, private Ethernet NCCL sockets",
+    "trainer_revision": "559e33992758f587bf4fcfd885f1c3663e9096b5",
+    "loss_repair_revision": "47e47a435fcf532d6542f5d478d4819f03dbd260",
+    "wall_gate_s": 417.6791888,
+    "full_updates": 0,
+    "end_to_end_actions_per_s": null,
+    "full_update_mfu": null,
+    "workload": {
+      "prompt_groups": 32,
+      "samples_per_group": 8,
+      "temperature": 0.8,
+      "max_turns": 24,
+      "response_limit": 1024,
+      "context": 16384
+    },
+    "split_siblings": {
+      "sessions_per_gpu": 64,
+      "samples_per_prompt_per_replica": 2,
+      "returned_actions": 107309,
+      "native_tool_calls": 1648,
+      "returned_prompt_cache_hit_fraction": 0.22477313778573926,
+      "observed_time_to_100k_returned_actions_s": 426.0736221930001
+    },
+    "colocated_siblings": {
+      "sessions_per_gpu": 24,
+      "samples_per_prompt_per_replica": 8,
+      "completed_episodes": 256,
+      "reward_sum": 124.8723,
+      "mixed_reward_groups": 20,
+      "rollout_and_planning_s": 553.9130839010004,
+      "action_tokens": 485493,
+      "native_tool_calls": 3467,
+      "responses": 3948,
+      "total_prompt_tokens": 24643506,
+      "fresh_prompt_tokens": 1200690,
+      "rollout_and_planning_actions_per_s": 876.4786644519324,
+      "observed_time_to_100k_returned_actions_s": 163.85124158899998,
+      "planned_score_tokens": 1257091,
+      "score_pack_tokens": 32768,
+      "scoring_weight_cache_gib": 32,
+      "sampled_peak_gpu_gib": 138.6337890625,
+      "failure": "First scoring backward. Rank 0 requested 22.46 GiB with 22.37 GiB free."
+    },
+    "released_head_comparison": {
+      "selected_action_positions": 23000,
+      "vocabulary": 262144,
+      "hidden_size": 5376,
+      "softcap": 30.0,
+      "eager_peak_gib": 103.9612808227539,
+      "bounded_peak_gib": 59.039405822753906,
+      "per_action_loss_equal": true,
+      "bf16_weight_and_hidden_gradients_equal": true,
+      "allocator_limit_gib": 69.9,
+      "bounded_passed_under_limit": true,
+      "eager_passed_under_limit": false,
+      "private_receipt_sha256": "6b32a5d2b43300f260120bfc9c2df917bd5d30af11cd60a7c14fa5fe3f411712"
+    }
   }
 }
