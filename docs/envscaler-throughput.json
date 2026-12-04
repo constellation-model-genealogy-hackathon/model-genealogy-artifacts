@@ -3488,7 +3488,7 @@
     "supervised_sft_targets": 5896227146,
     "sft_runs": 18,
     "rl_continuations": 16,
-    "fully_bound_sft_runs": 4,
+    "fully_bound_sft_runs": 5,
     "rl_updates": 1024,
     "rl_episodes": 262144,
     "students": {
@@ -3533,7 +3533,7 @@
         "supervised_sft_targets": 1600000000,
         "sft_runs": 3,
         "rl_continuations": 3,
-        "fully_bound_sft_runs": 0,
+        "fully_bound_sft_runs": 1,
         "initial_render_progress": {
           "observed_utc": "2026-12-04T17:46:31.102071+00:00",
           "production_dose_supervised_tokens": 200000000,
@@ -3560,6 +3560,21 @@
           "planned_shards": 23,
           "eligible_if_rows_in_fresh_shards": 126822,
           "eligible_if_tokens_in_fresh_shards": 258642839
+        },
+        "bound_200m": {
+          "draws": 261507,
+          "packed_input_tokens": 803886388,
+          "supervised_tokens": 200000000,
+          "optimizer_updates": 385,
+          "warmup_updates": 12,
+          "yaml_sha256": "2831dee33d3973b89998d6f3c4edb6b7f1860c867a5dc65a8ca9f51057ca477d"
+        },
+        "agentic_1b": {
+          "agentic_dose": 250000000,
+          "one_pass_native_targets": 118933337,
+          "max_exposures": 2,
+          "upper_bound_supervised_tokens": 237866674,
+          "minimum_shortfall": 12133326
         }
       },
       "gpt-oss-20b": {
@@ -3582,7 +3597,8 @@
       }
     },
     "production_owner_report": "outputs/sft-mfu-dec04/deadline/STATUS.md",
-    "production_queue_report": "outputs/apertus-prod-dec04/production-timing.md"
+    "production_queue_report": "outputs/apertus-prod-dec04/production-timing.md",
+    "input_bindings_as_of_utc": "2026-12-04T18:52:00Z"
   },
   "gemma31_b200_pointwise_activation_reference": {
     "gpu": "NVIDIA B200",
