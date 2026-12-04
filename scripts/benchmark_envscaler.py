@@ -114,6 +114,8 @@ def fixture(args):
         stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
     if getattr(args, "native_tp_size", None) is not None:
         stage["rollout_tensor_parallel_size"] = args.native_tp_size
+    if getattr(args, "native_ep_size", None) is not None:
+        stage["rollout_expert_parallel_size"] = args.native_ep_size
     if getattr(args, "hierarchical_weights", False):
         stage["rollout_hierarchical_weights"] = True
     if args.group_shard is not None:
@@ -624,6 +626,7 @@ def verify(args):
         "rollout_vllm_url",
         "rollout_vllm_tensor_parallel_size",
         "rollout_tensor_parallel_size",
+        "rollout_expert_parallel_size",
         "rollout_hierarchical_weights",
         "micro_batch_size",
         "agent_micro_batch_size",
@@ -958,7 +961,10 @@ def main():
         default="replicated_envscaler",
     )
     f.add_argument(
-        "--native-tp-size", type=int, help="GPUs per host-local native Gemma TP replica"
+        "--native-tp-size", type=int, help="GPUs per host-local native TP replica"
+    )
+    f.add_argument(
+        "--native-ep-size", type=int, help="GPUs per host-local GPT-OSS expert replica"
     )
     f.add_argument(
         "--hierarchical-weights",

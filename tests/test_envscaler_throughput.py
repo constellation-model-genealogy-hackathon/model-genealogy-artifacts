@@ -139,6 +139,81 @@ def test_native_failure_stops_other_ranks_and_clears_between_updates(tmp_path):
     )
 
 
+@torch.no_grad()
+def _expert_replica_rank(rank, rendezvous):
+    import os
+
+    import torch.distributed as dist
+    from transformers.integrations.moe import grouped_mm_experts_forward
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM
+
+    from genealogy_artifacts.posttrain_expert_rollout import (
+        expert_partitions,
+        expert_views,
+    )
+    from genealogy_artifacts.posttrain_zero3 import Mesh
+
+    os.environ.update(LOCAL_WORLD_SIZE="2", LOCAL_RANK=str(rank % 2))
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        mesh = Mesh()
+        replica, group = mesh.native_tensor_group(2)
+        for count in (32, 128):
+            torch.manual_seed(count)
+            config = GptOssConfig(
+                hidden_size=64,
+                intermediate_size=64,
+                num_local_experts=count,
+                num_experts_per_tok=4,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=32,
+            )
+            model = GptOssForCausalLM(config).to(torch.bfloat16)
+            experts = model.model.layers[0].mlp.experts
+            params = list(experts.parameters(recurse=False))
+            for param in params:
+                param.normal_(std=0.08)
+            pointers = [p.data_ptr() for p in params]
+            for version in (1, 2):
+                for param in params:
+                    param.add_(1 / 256)
+                    param.ds_shape, param.ds_numel = param.shape, param.numel()
+                    param.ds_tensor = param.flatten().chunk(4)[rank].clone()
+                modules, _, first = expert_partitions(
+                    model, replica.local_rank, 2, trainer_world=4
+                )
+                expected = [p.chunk(2)[replica.local_rank].clone() for p in params]
+                # Different inputs on each replica detect an unintended full-world reduction.
+                torch.manual_seed(91 + rank // 2 + version)
+                x = torch.randn(21, 64).bfloat16()
+                scores, ids = torch.randn(21, count).topk(4)
+                scores = scores.softmax(-1).bfloat16()
+                reference = grouped_mm_experts_forward(experts, x, ids, scores)
+                with expert_views(
+                    modules, first, group=group, replica_size=2, device=x.device
+                ):
+                    for p, shard in zip(params, expected, strict=True):
+                        torch.testing.assert_close(p, shard, atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        experts(x, ids, scores), reference, atol=0, rtol=0
+                    )
+                assert [p.data_ptr() for p in params] == pointers
+    finally:
+        dist.destroy_process_group()
+
+
+def test_host_local_expert_replicas_refresh_live_shards_and_reduce_independent_routes(
+    tmp_path,
+):
+    torch.multiprocessing.spawn(
+        _expert_replica_rank,
+        args=((tmp_path / "expert-rendezvous").as_uri(),),
+        nprocs=4,
+    )
+
+
 @pytest.mark.parametrize("width", [4, 8, 12])
 @pytest.mark.parametrize("indices", [None, [2, 0, 2, 1]])
 def test_graph_prefill_copies_contiguous_ring_segments(width, indices):

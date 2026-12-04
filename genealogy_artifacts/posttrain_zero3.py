@@ -456,20 +456,45 @@ def rollout_weight_context(engine, mesh, stage):
     if stage.get("rollout_backend") == "expert_parallel_envscaler":
         from .posttrain_expert_rollout import expert_partitions, expert_views
 
+        width = stage.get("rollout_expert_parallel_size")
+        replicas, group = mesh.native_tensor_group(width) if width else (None, None)
+
         def partition():
             modules, shared, first = expert_partitions(
-                engine.module, mesh.rank, mesh.world
+                engine.module,
+                replicas.local_rank if replicas else mesh.rank,
+                width or mesh.world,
+                trainer_world=mesh.world if width else None,
             )
             required = sum(p.ds_numel * p.element_size() for p in shared)
+            if width:
+                sizes = [
+                    p.ds_numel * p.element_size() // width
+                    for _, views in modules
+                    for p, shard in views
+                    if mesh.world != width or not shard.is_cuda
+                ]
+                # Each rebuilt expert shard persists through rollout. The largest
+                # redistribution also needs a send buffer and a source fragment.
+                required += sum(sizes) + 2 * max(sizes, default=0)
             if torch.cuda.mem_get_info()[0] < required:
-                raise ValueError("Insufficient free VRAM for shared GPT-OSS weights")
+                raise ValueError("Insufficient free VRAM for GPT-OSS rollout weights")
             return modules, shared, first
 
         modules, shared, first = mesh.all(partition)
 
         @contextmanager
         def distributed_weights():
-            with gathered_rollout(engine, shared), expert_views(modules, first):
+            with (
+                gathered_rollout(engine, shared),
+                expert_views(
+                    modules,
+                    first,
+                    group=group,
+                    replica_size=width,
+                    device=engine.module.device,
+                ),
+            ):
                 yield engine
 
         return distributed_weights()

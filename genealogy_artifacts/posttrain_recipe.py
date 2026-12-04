@@ -164,6 +164,7 @@ def validate_stage(step, datasets):
                 "rollout_vllm_url",
                 "rollout_vllm_tensor_parallel_size",
                 "rollout_tensor_parallel_size",
+                "rollout_expert_parallel_size",
                 "rollout_hierarchical_weights",
             }
             if rl
@@ -259,6 +260,16 @@ def validate_stage(step, datasets):
             raise ValueError(
                 "Colocated vLLM rollout requires its backend, decoder and URL together"
             )
+        if "rollout_expert_parallel_size" in step:
+            integer(
+                step["rollout_expert_parallel_size"],
+                "rollout_expert_parallel_size",
+                minimum=2,
+            )
+            if step["rollout_backend"] != "expert_parallel_envscaler":
+                raise ValueError(
+                    "Native EP replica size requires expert_parallel_envscaler"
+                )
         if "rollout_tensor_parallel_size" in step:
             integer(
                 step["rollout_tensor_parallel_size"],
@@ -340,6 +351,7 @@ def validate_stage(step, datasets):
                 step["rollout_backend"] != "replicated_envscaler"
                 and not paged
                 and "rollout_tensor_parallel_size" not in step
+                and "rollout_expert_parallel_size" not in step
             ) or step["samples_per_prompt"] % shard_size:
                 raise ValueError(
                     "Rollout group shard size must divide replicated samples per prompt"
@@ -386,6 +398,7 @@ def validate_stage(step, datasets):
                 and step["rollout_backend"]
                 in {"expert_parallel_envscaler", "tensor_parallel_envscaler"}
                 and "rollout_tensor_parallel_size" not in step
+                and "rollout_expert_parallel_size" not in step
             ):
                 raise ValueError(
                     "Sharded rollout requires device-resident parameter partitions"

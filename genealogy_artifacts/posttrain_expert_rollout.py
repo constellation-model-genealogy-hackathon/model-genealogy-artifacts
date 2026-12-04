@@ -1,4 +1,4 @@
-"""Single-node BF16 EnvScaler decoding on live ZeRO expert partitions."""
+"""BF16 EnvScaler decoding on live ZeRO expert partitions."""
 
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -12,16 +12,17 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 from .posttrain_decode_experts import routed_outputs
 from .posttrain_graph_decode import GraphSampler
 from .posttrain_rollouts import eos_ids, rollout
+from .posttrain_tensor_rollout import replica_matrix_partition
 
 
-def expert_partitions(model, rank, world):
+def expert_partitions(model, rank, world, *, trainer_world=None):
     """A ZeRO flat partition is an exact contiguous range of expert IDs."""
     if model.config.model_type != "gpt_oss" or world < 2:
         raise ValueError("Expert-parallel rollout requires distributed GPT-OSS")
     experts = model.config.num_local_experts
-    if experts % world:
+    shards = world if trainer_world is None else trainer_world
+    if experts % shards or shards % world:
         raise ValueError("The expert count must divide evenly across rollout ranks")
-    local = experts // world
     modules = []
     for layer in model.model.layers:
         module = layer.mlp.experts
@@ -34,18 +35,18 @@ def expert_partitions(model, rank, world):
             if (
                 shape[0] != experts
                 or shard.dtype != torch.bfloat16
-                or not shard.is_cuda
+                or (trainer_world is None and not shard.is_cuda)
                 or not shard.is_contiguous()
-                or shard.numel() * world != param.ds_numel
+                or shard.numel() * shards != param.ds_numel
             ):
                 raise ValueError("Expected a contiguous BF16 ZeRO expert partition")
-            views.append((param, shard.view(local, *shape[1:])))
+            views.append((param, shard.view(experts // shards, *shape[1:])))
         if len(views) != 4:
             raise ValueError("Expected both GPT-OSS expert projections and biases")
         modules.append((module, views))
     expert_ids = {id(param) for _, views in modules for param, _ in views}
     shared = [p for p in model.parameters() if id(p) not in expert_ids]
-    return modules, shared, rank * local
+    return modules, shared, rank * (experts // world)
 
 
 def prefill_routes(module, hidden, indices, scores, first_expert):
@@ -72,7 +73,9 @@ def prefill_routes(module, hidden, indices, scores, first_expert):
     return routes.view(hidden.size(0), top_k, hidden.size(-1))
 
 
-def parallel_forward(module, hidden, router_indices, routing_weights, first_expert):
+def parallel_forward(
+    module, hidden, router_indices, routing_weights, first_expert, group=None
+):
     dispatch = (
         routed_outputs
         if module.config._experts_implementation == "genealogy_graph_experts"
@@ -81,23 +84,34 @@ def parallel_forward(module, hidden, router_indices, routing_weights, first_expe
     routes = dispatch(module, hidden, router_indices, routing_weights, first_expert)
     # Each slot has exactly one owner. Sum the four restored slots in native
     # router order on every rank, including when some experts have no tokens.
-    dist.all_reduce(routes)
+    dist.all_reduce(routes, group=group)
     return routes.sum(1).to(hidden.dtype)
 
 
 @contextmanager
-def expert_views(modules, first_expert):
+def expert_views(modules, first_expert, *, group=None, replica_size=None, device=None):
     with ExitStack() as restore, torch.no_grad():
         for module, views in modules:
             for param, view in views:
                 restore.callback(setattr, param, "data", param.data)
+                if replica_size is not None:
+                    fragment = view.reshape(view.shape[0], -1).to(device)
+                    merged = replica_matrix_partition(
+                        fragment,
+                        0,
+                        dist.get_rank(),
+                        dist.get_world_size(),
+                        replica_size,
+                    )
+                    view = merged.reshape(-1, *view.shape[1:])
                 param.data = view
             if "forward" in vars(module):
                 restore.callback(setattr, module, "forward", vars(module)["forward"])
             else:
                 restore.callback(delattr, module, "forward")
             module.forward = MethodType(
-                partial(parallel_forward, first_expert=first_expert), module
+                partial(parallel_forward, first_expert=first_expert, group=group),
+                module,
             )
         yield
 
@@ -155,9 +169,11 @@ def sharded_rollout(controller, batch, spec, seed):
         )
     )
     width = spec["samples_per_prompt"]
-    tp_size = spec.get("rollout_tensor_parallel_size")
+    replica_size = spec.get("rollout_tensor_parallel_size") or spec.get(
+        "rollout_expert_parallel_size"
+    )
     replicas, data_group = (
-        mesh.native_tensor_group(tp_size) if tp_size else (None, None)
+        mesh.native_tensor_group(replica_size) if replica_size else (None, None)
     )
     local_rank = replicas.local_rank if replicas is not None else mesh.rank
     sampler = ModelParallelSampler(
@@ -193,13 +209,13 @@ def sharded_rollout(controller, batch, spec, seed):
             }
             if spec["rollout_backend"] == "expert_parallel_envscaler":
                 metrics.update(
-                    expert_parallel_world=mesh.world,
+                    expert_parallel_world=replica_size or mesh.world,
                     expert_prefill_backend="torch_grouped_mm",
                     expert_decode_backend="triton_cuda_graph",
                 )
             else:
                 metrics.update(
-                    tensor_parallel_world=tp_size or mesh.world,
+                    tensor_parallel_world=replica_size or mesh.world,
                     tensor_parallel_reduction="fp32_nccl",
                 )
             started = perf_counter()
