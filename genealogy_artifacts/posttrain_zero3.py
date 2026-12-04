@@ -1,4 +1,4 @@
-"""Single-node ZeRO-3 stage runner with a rank-zero rollout coordinator."""
+"""ZeRO-3 stage runner with global updates and host-local rollout engines."""
 
 import fcntl
 import gc
@@ -12,7 +12,7 @@ import subprocess
 import uuid
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 
 from .lora import base_identity
+from .packing import best_fit_packs
 from .posttrain import (
     aggregate,
     evaluate_cases,
@@ -123,12 +124,122 @@ def engine_config(stage, world, placement="cpu"):
 
 
 class Mesh:
-    def __init__(self):
+    def __init__(self, *, host_groups=True, node_local_output=False):
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
         self.rollout_sequence = 0
         # The coordinator may spend time grading or writing a large artifact.
         self.control = dist.new_group(backend="gloo", timeout=timedelta(hours=2))
+
+        self.local_world = int(os.environ.get("LOCAL_WORLD_SIZE", self.world))
+        self.local_rank = int(os.environ.get("LOCAL_RANK", self.rank))
+        self.node_local_output = node_local_output
+        self.host_index = self.rank // max(1, self.local_world)
+        self.host_control = None
+        self.leader_control = None
+        self.rollout_groups = {}
+        if host_groups:
+            self.initialize_hosts()
+
+    def rollout_replicas(self, width):
+        if width < 1 or self.local_world % width:
+            raise ValueError(
+                "Serving TP size must divide the number of local trainer GPUs"
+            )
+        if width == self.local_world:
+            return self
+        if width not in self.rollout_groups:
+            replica = copy(self)
+            replica.local_world = width
+            replica.local_rank = self.rank % width
+            replica.initialize_hosts()
+            self.rollout_groups[width] = replica
+        return self.rollout_groups[width]
+
+    def initialize_hosts(self):
+        layouts = [None] * self.world
+        dist.all_gather_object(
+            layouts, (self.local_world, self.local_rank), group=self.control
+        )
+        if (
+            self.local_world < 1
+            or self.world % self.local_world
+            or layouts
+            != [(self.local_world, i % self.local_world) for i in range(self.world)]
+        ):
+            raise ValueError(
+                "ZeRO-3 requires equal, contiguous torchrun ranks per host"
+            )
+        self.host_count = self.world // self.local_world
+        self.host_index = self.rank // self.local_world
+        self.host_control = self.control
+        if self.host_count > 1:
+            leaders = list(range(0, self.world, self.local_world))
+            for first in leaders:
+                ranks = list(range(first, first + self.local_world))
+                group = dist.new_group(
+                    ranks, backend="gloo", timeout=timedelta(hours=2)
+                )
+                if first <= self.rank < first + self.local_world:
+                    self.host_control = group
+            self.leader_control = dist.new_group(
+                leaders, backend="gloo", timeout=timedelta(hours=2)
+            )
+
+    def host_gather(self, row):
+        result = [None] * self.local_world if self.local_rank == 0 else None
+        dist.gather_object(
+            row, result, dst=self.rank - self.local_rank, group=self.host_control
+        )
+        return result
+
+    def on_hosts(self, function, *args, **kwargs):
+        return self.all(
+            lambda: function(*args, **kwargs) if self.local_rank == 0 else None
+        )
+
+    def gather_hosts(self, value):
+        if self.local_rank:
+            return None
+        if self.host_count == 1:
+            return [value]
+        result = [None] * self.host_count if self.rank == 0 else None
+        dist.gather_object(value, result, dst=0, group=self.leader_control)
+        return result
+
+    def scatter_hosts(self, shards):
+        if self.local_rank:
+            return None
+        if self.host_count == 1:
+            return shards[0]
+        result = [None]
+        dist.scatter_object_list(result, shards, src=0, group=self.leader_control)
+        return result[0]
+
+    def shard_root(self, path):
+        if self.node_local_output and self.host_index:
+            return path.with_name(f"{path.name}.zero3-host-{self.host_index}")
+        return path
+
+    def verify_shared_output(self, path):
+        if self.host_count == 1:
+            return
+        nonce = self.root(lambda: uuid.uuid4().hex)
+        markers = [path / f".zero3-{nonce}-{i}" for i in range(self.host_count)]
+
+        def check():
+            if any(marker.read_text() != nonce for marker in markers):
+                raise ValueError("Inconsistent ZeRO-3 shared output")
+
+        try:
+            self.on_hosts(lambda: markers[self.host_index].write_text(nonce))
+            self.on_hosts(check)
+        except Exception as error:
+            raise ValueError(
+                f"ZeRO-3 requires output visible and writable across all hosts: {error}"
+            ) from error
+        finally:
+            self.on_hosts(lambda: markers[self.host_index].unlink(missing_ok=True))
 
     def broadcast(self, value=None):
         data = [value]
@@ -578,31 +689,46 @@ def rl_plan(batch, trajectories, spec, world):
             [pair for group in groups[i::world] for pair in group if pair[1]]
             for i in range(world)
         ]
-    local = [
-        rl_minibatches(
-            [
-                (
-                    replace(
-                        item,
-                        task=Task(item.task.key, [], agent=item.task.agent),
-                        tools={},
-                    ),
-                    a,
+
+    def scoring_row(pair):
+        item, advantage = pair
+        task = Task(item.task.key, [], agent=item.task.agent)
+        return replace(item, task=task, tools={}, session=None, recent=[]), advantage
+
+    if spec.get("score_best_fit"):
+        # Pack globally before rank assignment so spare capacity on one rank
+        # can absorb a shorter transcript originally generated on another.
+        pairs = [scoring_row(pair) for pair in weighted if pair[1]]
+        packs = []
+        for agentic, width_limit in (
+            (False, spec["micro_batch_size"]),
+            (True, spec.get("agent_micro_batch_size", 1)),
+        ):
+            rows = [pair for pair in pairs if bool(pair[0].task.agent) == agentic]
+            lengths = [len(item.tokens) for item, _ in rows]
+            if any(n > spec["context"] for n in lengths):
+                raise ValueError("GRPO transcript exceeds configured context")
+            packs.extend(
+                [rows[i] for i in indices]
+                for indices in best_fit_packs(
+                    lengths,
+                    spec.get("score_pack_tokens", spec["context"]),
+                    window=max(1, len(rows)),
+                    max_examples=width_limit,
                 )
-                for item, a in shard
-            ],
-            spec,
-        )
-        for shard in shards
-    ]
-    if (
+            )
+        local = [packs]
+    else:
+        local = [
+            rl_minibatches([scoring_row(pair) for pair in shard], spec)
+            for shard in shards
+        ]
+    if spec.get("score_best_fit") or (
         world > 1
         and spec["logprob_backend"] == "packed"
         and spec.get("rollout_backend")
         in {"tensor_parallel_envscaler", "vllm_envscaler"}
     ):
-        # ZeRO synchronizes each scoring round. Put similarly sized packs in
-        # the same round and leave any dummy work to the final round.
         packs = sorted(
             (pack for shard in local for pack in shard),
             key=lambda pack: sum(len(item.tokens) for item, _ in pack),
@@ -779,6 +905,33 @@ def checkpoint_paths(engine, folder, tag, rank):
     ]
 
 
+@contextmanager
+def node_local_restore(engine, mesh, receipts):
+    """Supply the committed global filename inventory to rigid ZeRO-3 restore."""
+    if not mesh.node_local_output:
+        yield
+        return
+    from unittest.mock import patch
+
+    def names(load_dir, tag, bf16_mode):
+        if (
+            engine.loaded_checkpoint_dp_world_size != mesh.world
+            or engine.zero_elastic_checkpoint()
+        ):
+            raise ValueError(
+                "Node-local optimizer restore requires its original ZeRO world"
+            )
+        paths = engine._get_mp_rank_zero_checkpoint_names(
+            load_dir, tag, engine.checkpoint_mp_rank, mesh.world, bf16_mode
+        )
+        return paths if all(Path(p).name in receipts for p in paths) else None
+
+    # DeepSpeed checks existence of all world shards, then reads only the local
+    # rank. All owners have already validated their actual files and digests.
+    with patch.object(engine, "_get_all_zero_checkpoint_names", names):
+        yield
+
+
 def checkpoint_receipt(path, digest=None):
     return {"bytes": sync_file(path), "sha256": digest or checksum(path)}
 
@@ -805,7 +958,7 @@ def save_checkpoint(
     start = perf_counter()
     previous = state.get("tag")
     tag = mesh.root(lambda: "step-" + uuid.uuid4().hex)
-    folder = path / "zero-shards"
+    folder = mesh.shard_root(path) / "zero-shards"
     step = state["step"]
     snapshot = None
     if pending is not None:
@@ -867,7 +1020,23 @@ def save_checkpoint(
         if pending is None:
             record_time()
 
+        def sync_shards():
+            sync_directory(folder / tag)
+            sync_directory(folder)
+
+        if mesh.node_local_output:
+            control.on_hosts(sync_shards)
+
         def commit():
+            if mesh.node_local_output:
+                frozen["checkpoint_files_by_host"] = [
+                    [
+                        name
+                        for row in checkpoint_files[start : start + mesh.local_world]
+                        for name in row
+                    ]
+                    for start in range(0, mesh.world, mesh.local_world)
+                ]
             frozen["checkpoint_files"] = {
                 name: receipt
                 for rank in checkpoint_files
@@ -876,8 +1045,6 @@ def save_checkpoint(
             sync_directory(folder / tag)
             sync_directory(folder)
             publish_state(path, frozen)
-            if previous:
-                shutil.rmtree(folder / previous)
             print(
                 json.dumps(
                     {
@@ -892,6 +1059,11 @@ def save_checkpoint(
             )
 
         control.root(commit)
+        if previous:
+            if mesh.node_local_output:
+                control.on_hosts(shutil.rmtree, folder / previous)
+            else:
+                control.root(shutil.rmtree, folder / previous)
 
     if pending is None:
         commit_rank(mesh.all(write_rank), mesh)
@@ -1307,10 +1479,10 @@ def preflight(
         return layout, largest, transient
 
     layout, largest, gpu_transient = mesh.root(inspect_layout)
-    devices = mesh.gather(mesh.all(device_resources))
+    devices = mesh.host_gather(mesh.all(device_resources))
 
     def check():
-        host = host_resources(path)
+        host = host_resources(mesh.shard_root(path))
         cpu = sum(group["elements"] for group in layout if group["placement"] == "cpu")
         gpu = sum(group["elements"] for group in layout if group["placement"] == "gpu")
         if ratio < 1 and (not cpu or not gpu):
@@ -1318,35 +1490,43 @@ def preflight(
         total = cpu + gpu
         if share_cpu_grad and (ratio != 1 or gpu):
             raise ValueError("Shared gradients require full CPU optimizer offload")
-        host_bytes = mesh.world * (4 * total + (12 if share_cpu_grad else 16) * cpu)
+        host_bytes = mesh.local_world * (
+            4 * total + (12 if share_cpu_grad else 16) * cpu
+        )
         gpu_bytes = 2 * total + 16 * gpu
         cpu_shards = zero.get("offload_param", {}).get("device") == "cpu"
         if cpu_shards:
-            host_bytes += mesh.world * 2 * total
+            host_bytes += mesh.local_world * 2 * total
             gpu_bytes -= 2 * total
-        checkpoint_bytes = mesh.world * 12 * total
+        storage_ranks = mesh.local_world if mesh.node_local_output else mesh.world
+        checkpoint_bytes = storage_ranks * 12 * total
         # New checkpoint coexists with the committed one. Include the portable export
         # and room for serial native restore and CPU-side tensor/gather buffers.
-        scratch = (
-            max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes)
-            + (1 + extra_exports) * mesh.world * 2 * total
+        scratch = max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes) + (
+            (1 + extra_exports) * mesh.world * 2 * total
+            if not mesh.node_local_output or mesh.host_index == 0
+            else 0
         )
-        host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
+        simultaneous_restores = mesh.local_world if mesh.host_count > 1 else 1
+        host_peak = host_bytes + max(
+            2 * largest, 12 * total * simultaneous_restores if needs_restore else 0
+        )
         if async_rl and writes_checkpoints and not share_cpu_grad:
-            host_peak += checkpoint_bytes + (
-                2 * total * mesh.world if extra_exports else 0
+            host_peak += 12 * total * mesh.local_world + (
+                2 * total * mesh.local_world if extra_exports else 0
             )
         gpu_floor = gpu_bytes + gpu_transient
         large = total * mesh.world >= 100_000_000_000
         topology = gpu_topology(devices)
-        if len(topology) != mesh.world:
+        if len(topology) != mesh.local_world:
             raise ValueError("ZeRO-3 ranks must use distinct GPUs")
-        if large and not committed_bytes:
+        if large and not committed_bytes and not mesh.node_local_output:
             scratch = max(scratch, 4_000_000_000_000)
         if not writes_checkpoints:
             scratch = 0
         report = {
             **host,
+            "node_rank": mesh.host_index,
             "devices": devices,
             "gpu_topology": topology,
             "subgroups": len(layout),
@@ -1372,6 +1552,7 @@ def preflight(
             and ratio < 1
             and (
                 mesh.world != 8
+                or mesh.local_world != 8
                 or not all("B200" in item["name"] for item in devices)
                 or any(
                     not link.startswith("NV")
@@ -1396,7 +1577,19 @@ def preflight(
             )
         return report
 
-    return layout, mesh.root(check)
+    reports = mesh.gather_hosts(mesh.on_hosts(check))
+
+    def summary():
+        uuids = [gpu.get("uuid") for report in reports for gpu in report["devices"]]
+        if mesh.host_count > 1 and len(set(uuids)) != mesh.world:
+            raise ValueError("ZeRO-3 hosts must own distinct GPUs")
+        return (
+            reports[0]
+            if mesh.host_count == 1
+            else {"hosts": reports, "world_size": mesh.world}
+        )
+
+    return layout, mesh.root(summary)
 
 
 def clear_uncommitted(path, state, recipe):
@@ -1429,8 +1622,10 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     ) or any(recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations):
         from transformers import AutoConfig
 
-        config = AutoConfig.from_pretrained(
-            recipe.model["checkpoint"], local_files_only=True
+        config = mesh.root(
+            AutoConfig.from_pretrained,
+            recipe.model["checkpoint"],
+            local_files_only=True,
         )
         device = torch.device("cuda", torch.cuda.current_device())
         attention_runtime = packed_attention_runtime(config, device)
@@ -1476,7 +1671,9 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     ):
         recorded_workers = state["contract"]["environment_workers"]
     tokenizer_directory = tokenizer_path(recipe)
-    tokenizer = mesh.all(load_model_tokenizer, recipe.model)
+    tokenizer = (mesh.root if mesh.node_local_output else mesh.all)(
+        load_model_tokenizer, recipe.model
+    )
     cached = None
 
     def resolve_cache():
@@ -1488,6 +1685,21 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
 
     cache = mesh.root(resolve_cache)
     contract = mesh.root(run_contract, recipe, mesh.world, recorded_workers)
+    if mesh.host_count > 1:
+        contract["ranks_per_host"] = mesh.local_world
+        contract["node_local_output"] = mesh.node_local_output
+
+        def verify_workers():
+            if (
+                mesh.host_index
+                and environment_contracts(recipe.datasets, recorded_workers)
+                != contract["environment_workers"]
+            ):
+                raise ValueError(
+                    "Host-local EnvScaler workers differ from the bound contract"
+                )
+
+        mesh.on_hosts(verify_workers)
     contract.update(
         tokenizer=mesh.root(tokenizer_identity, tokenizer_directory, tokenizer),
         sft_cache=None if cache is None else identity(cache),
@@ -1497,7 +1709,16 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         if state["contract"] != contract:
             raise ValueError("ZeRO-3 resume contract differs")
     else:
-        mesh.root(write_json, owner, {"recipe": recipe.digest})
+
+        def mark_run():
+            marker = {"recipe": recipe.digest}
+            if mesh.node_local_output:
+                marker["run_id"] = (
+                    read_json(owner)["run_id"] if owner.is_file() else uuid.uuid4().hex
+                )
+            write_json(owner, marker)
+
+        mesh.root(mark_run)
         state = {
             "stage": 0,
             "step": 0,
@@ -1517,12 +1738,45 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
 
     def check_committed_files():
         if state.get("tag"):
-            folder = path / "zero-shards" / state["tag"]
-            for name, receipt in state["checkpoint_files"].items():
-                verify_checkpoint_file(folder / name, receipt, verify_digest=False)
+            folder = mesh.shard_root(path) / "zero-shards" / state["tag"]
+            names = (
+                state["checkpoint_files_by_host"][mesh.host_index]
+                if mesh.node_local_output
+                else state["checkpoint_files"]
+            )
+            for name in names:
+                verify_checkpoint_file(
+                    folder / name, state["checkpoint_files"][name], verify_digest=False
+                )
 
-    mesh.root(check_committed_files)
-    mesh.root(clear_uncommitted, path, state, recipe)
+    if mesh.node_local_output:
+        run_id = mesh.root(lambda: read_json(owner)["run_id"])
+
+        def own_shards():
+            here = mesh.shard_root(path)
+            if mesh.host_index:
+                marker = here / ".zero3-run.json"
+                expected = {
+                    "recipe": recipe.digest,
+                    "run_id": run_id,
+                    "node_rank": mesh.host_index,
+                }
+                if marker.is_file():
+                    if read_json(marker) != expected:
+                        raise ValueError(
+                            "Node-local shards belong to a different training run"
+                        )
+                elif resume or any(f.name != ".lock" for f in here.iterdir()):
+                    raise ValueError("Missing node-local shard ownership record")
+                else:
+                    write_json(marker, expected)
+            check_committed_files()
+            clear_uncommitted(here, state, recipe)
+
+        mesh.on_hosts(own_shards)
+    else:
+        mesh.root(check_committed_files)
+        mesh.root(clear_uncommitted, path, state, recipe)
     report = state["report"]
     random.seed(recipe.seed + mesh.rank)
     np.random.seed((recipe.seed + mesh.rank) % 2**32)
@@ -1589,6 +1843,12 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     f"Stage export content differs from the resume pointer: {source}"
                 )
         config = engine_config(stage, mesh.world, optimizer_placement)
+        if mesh.host_count > 1:
+            # The pinned DeepSpeed serial restore sends past the last local rank
+            # on a multi-host world. Parallel rigid restore reads one shard per rank.
+            config["zero_optimization"]["pipeline_loading_checkpoint"] = False
+        if mesh.node_local_output:
+            config["checkpoint"] = {"use_node_local_storage": True}
         milestone_dir = path / "intermediate-checkpoints" / name
         milestones = stage.get("export_at", ())
         interval = stage["checkpoint_every"]
@@ -1612,10 +1872,21 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     for step in milestones
                 )
             ),
-            committed_bytes=mesh.root(
-                lambda: sum(
-                    receipt["bytes"]
-                    for receipt in state.get("checkpoint_files", {}).values()
+            committed_bytes=(
+                mesh.root(
+                    lambda: [
+                        sum(state["checkpoint_files"][name]["bytes"] for name in names)
+                        for names in state.get(
+                            "checkpoint_files_by_host", [[]] * mesh.host_count
+                        )
+                    ]
+                )[mesh.host_index]
+                if mesh.node_local_output
+                else mesh.root(
+                    lambda: sum(
+                        receipt["bytes"]
+                        for receipt in state.get("checkpoint_files", {}).values()
+                    )
                 )
             ),
         )
@@ -1632,7 +1903,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         del model
         writes = (
             CheckpointWrites(
-                Mesh(), borrow_optimizer=optimizer_placement == "cpu_shared_grad"
+                Mesh(host_groups=False),
+                borrow_optimizer=optimizer_placement == "cpu_shared_grad",
             )
             if async_rl
             else None
@@ -1651,7 +1923,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             sampler = CollectiveRollouts(mesh, engine.module, tokenizer, template_date)
             if state.get("tag"):
                 tag = state["tag"]
-                folder = path / "zero-shards"
+                folder = mesh.shard_root(path) / "zero-shards"
                 needs_restore = start or state.get("initial_save", False)
                 restore_start = perf_counter()
                 rank_dir = folder / tag
@@ -1687,7 +1959,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                             restored_lr,
                             receipts[f"hybrid-{mesh.rank}.bin"],
                         )
-                    loaded, _ = engine.load_checkpoint(str(folder), tag=tag)
+                    with node_local_restore(engine, mesh, receipts):
+                        loaded, _ = engine.load_checkpoint(str(folder), tag=tag)
                     if loaded is None:
                         raise OSError(f"Could not load ZeRO checkpoint {tag}")
                     if hybrid:
@@ -1991,13 +2264,18 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
 
 
 def run_zero3(
-    recipe, output, *, resume, device, optimizer_placement="cpu", sft_cache=None
+    recipe,
+    output,
+    *,
+    resume,
+    device,
+    optimizer_placement="cpu",
+    sft_cache=None,
+    node_local_output=False,
 ):
     if device != "cuda" or "LOCAL_RANK" not in os.environ:
         raise ValueError("ZeRO-3 requires torchrun with one process per CUDA GPU")
     local_rank = int(os.environ["LOCAL_RANK"])
-    if os.environ["WORLD_SIZE"] != os.environ["LOCAL_WORLD_SIZE"]:
-        raise ValueError("ZeRO-3 post-training requires a single node")
     torch.cuda.set_device(local_rank)
     dist.init_process_group(
         "nccl",
@@ -2005,16 +2283,33 @@ def run_zero3(
         device_id=torch.device("cuda", local_rank),
     )
     try:
-        mesh = Mesh()
+        mesh = Mesh(node_local_output=node_local_output)
+        launch = (recipe.digest, optimizer_placement, resume, node_local_output)
+        expected = mesh.broadcast(launch if mesh.rank == 0 else None)
+
+        def verify_launch():
+            if launch != expected:
+                raise ValueError(
+                    "Ranks must use identical recipe, placement and resume settings"
+                )
+
+        mesh.all(verify_launch)
+        if mesh.host_count == 1:
+            mesh.node_local_output = False
         path = Path(output).resolve()
         with ExitStack() as stack:
 
             def lock():
-                path.mkdir(parents=True, exist_ok=True)
-                file = stack.enter_context((path / ".lock").open("a"))
+                here = mesh.shard_root(path)
+                here.mkdir(parents=True, exist_ok=True)
+                file = stack.enter_context((here / ".lock").open("a"))
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-            mesh.root(lock)
+            if mesh.node_local_output:
+                mesh.on_hosts(lock)
+            else:
+                mesh.root(lock)
+                mesh.verify_shared_output(path)
             return run_locked(
                 recipe, path, mesh, resume, optimizer_placement, sft_cache
             )

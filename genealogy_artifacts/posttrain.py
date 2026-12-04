@@ -562,7 +562,10 @@ def run(
     backend="single",
     optimizer_placement="cpu",
     sft_cache=None,
+    node_local_output=False,
 ):
+    if node_local_output and backend != "zero3":
+        raise ValueError("Node-local shards require ZeRO-3")
     validate_backend(recipe, backend, optimizer_placement=optimizer_placement)
     if backend == "zero3":
         from .posttrain_zero3 import run_zero3
@@ -572,6 +575,7 @@ def run(
             output,
             resume=resume,
             device=str(device),
+            node_local_output=node_local_output,
             optimizer_placement=optimizer_placement,
             sft_cache=sft_cache,
         )
@@ -593,6 +597,11 @@ def main():
     parser.add_argument("recipe", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--node-local-output",
+        action="store_true",
+        help="Write ZeRO shards on owning hosts and portable exports on rank zero",
+    )
     parser.add_argument("--backend", choices=("single", "zero3"), default="single")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate", action="store_true")
@@ -630,6 +639,7 @@ def main():
             backend=args.backend,
             optimizer_placement=args.optimizer_placement,
             sft_cache=args.sft_cache,
+            node_local_output=args.node_local_output,
         )
     else:
         parser.error("--out is required unless using --validate")

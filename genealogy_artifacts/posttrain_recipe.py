@@ -145,6 +145,7 @@ def validate_stage(step, datasets):
                 "rollout_session_batch_size",
                 "rollout_response_quantum",
                 "score_pack_tokens",
+                "score_best_fit",
                 "compile_policy_loss",
                 "fused_global_backward",
                 "rollout_prompt_lookup_tokens",
@@ -158,6 +159,7 @@ def validate_stage(step, datasets):
                 "rollout_slice_to_shortest",
                 "rollout_action_format",
                 "rollout_vllm_url",
+                "rollout_vllm_tensor_parallel_size",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -252,6 +254,13 @@ def validate_stage(step, datasets):
             raise ValueError(
                 "Colocated vLLM rollout requires its backend, decoder and URL together"
             )
+        if "rollout_vllm_tensor_parallel_size" in step:
+            integer(
+                step["rollout_vllm_tensor_parallel_size"],
+                "rollout_vllm_tensor_parallel_size",
+            )
+            if not paged:
+                raise ValueError("Expected a positive TP size for colocated vLLM")
         if paged:
             url = urlsplit(step["rollout_vllm_url"])
             if (
@@ -430,6 +439,13 @@ def validate_stage(step, datasets):
             del step["rollout_decode"]
         if step["logprob_backend"] not in ("dense", "selected", "packed"):
             raise ValueError("logprob_backend must be dense, selected or packed")
+        if "score_best_fit" in step and (
+            type(step["score_best_fit"]) is not bool
+            or step["logprob_backend"] != "packed"
+        ):
+            raise ValueError(
+                "score_best_fit requires a boolean and packed GRPO scoring"
+            )
         if "score_pack_tokens" in step:
             integer(step["score_pack_tokens"], "score_pack_tokens", step["context"])
             if step["logprob_backend"] != "packed":

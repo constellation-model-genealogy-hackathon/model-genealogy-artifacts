@@ -1,0 +1,223 @@
+"""CPU distributed regression cases for host-local serving and ZeRO custody."""
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from genealogy_artifacts import posttrain_vllm_rollout as paged
+from genealogy_artifacts import posttrain_zero3 as zero
+from genealogy_artifacts.posttrain_async_checkpoint import CheckpointWrites
+from genealogy_artifacts.posttrain_data import Task
+from genealogy_artifacts.posttrain_rollouts import Trajectory
+from scripts.qualify_gemma_served_policy import probability_delta
+
+
+def test_independent_sampling_and_tv_are_different_statistics():
+    p = torch.tensor([0.5, 0.5] + [1e-10] * 6).log()
+    row = probability_delta(p, p)
+    assert row["sampling_tv"] == 0
+    assert row["independent_reference_disagreement"] == pytest.approx(0.5)
+    assert row["independent_cross_backend_disagreement"] == pytest.approx(0.5)
+
+
+def test_best_fit_reduces_synchronized_grpo_rounds_without_changing_targets():
+    lengths = [12] * 8 + [8] * 8
+    tasks = [Task(str(i), [], agent={"url": "local"}) for i in range(4)]
+    batch = [("rl", task) for task in tasks]
+    rows = [
+        Trajectory(tasks[i // 4], [i] * n, [False] + [True] * (n - 1), reward=i % 2)
+        for i, n in enumerate(lengths)
+    ]
+    spec = dict(
+        samples_per_prompt=4,
+        logprob_backend="packed",
+        context=16,
+        score_pack_tokens=20,
+        micro_batch_size=2,
+        agent_micro_batch_size=2,
+        rollout_backend="vllm_envscaler",
+    )
+    expected, previous = zero.rl_plan(batch, rows, spec, 4)
+    metrics, current = zero.rl_plan(batch, rows, dict(spec, score_best_fit=True), 4)
+    assert expected == metrics
+
+    def labels(shards):
+        return sorted(
+            (t.tokens[0], tuple(t.mask), a)
+            for rank in shards
+            for pack in rank
+            for t, a in pack
+        )
+
+    assert labels(previous) == labels(current)
+    assert max(map(len, previous)) == 3
+    assert max(map(len, current)) == 2
+    assert all(
+        sum(len(t.tokens) for t, _ in pack) == 20 for rank in current for pack in rank
+    )
+
+
+class CheckpointEngine:
+    def __init__(self, rank):
+        self.rank = rank
+        self.checkpoint_engine = SimpleNamespace(save=torch.save)
+        self.step = 0
+
+    def _get_ckpt_name(self, folder, tag):
+        return str(Path(folder) / tag / f"model-{self.rank}.pt")
+
+    def _get_zero_ckpt_name(self, folder, tag):
+        return str(Path(folder) / tag / f"adam-{self.rank}.pt")
+
+    def save_checkpoint(self, folder, tag, save_latest):
+        (Path(folder) / tag).mkdir(parents=True, exist_ok=True)
+        for key, name in (
+            ("model", self._get_ckpt_name),
+            ("adam", self._get_zero_ckpt_name),
+        ):
+            self.checkpoint_engine.save(
+                {key: torch.tensor([self.rank, self.step])}, name(folder, tag)
+            )
+        return True
+
+    checkpoint_mp_rank = 0
+    loaded_checkpoint_dp_world_size = 4
+
+    def zero_elastic_checkpoint(self):
+        return False
+
+    def _get_mp_rank_zero_checkpoint_names(
+        self, folder, tag, mp_rank, world, bf16_mode
+    ):
+        return [str(Path(folder) / tag / f"adam-{i}.pt") for i in range(world)]
+
+    def _get_all_zero_checkpoint_names(self, folder, tag, bf16_mode):
+        raise AssertionError("Tried to stat remote files")
+
+
+def exercise_hosts(rank, rendezvous, tmp):
+    os.environ.update(LOCAL_WORLD_SIZE="2", LOCAL_RANK=str(rank % 2))
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        mesh = zero.Mesh(node_local_output=True)
+        path = Path(tmp) / f"host-{rank // 2}"
+        mesh.on_hosts(path.mkdir, exist_ok=True)
+        mesh.verify_shared_output(Path(tmp))
+        with pytest.raises(ValueError, match="visible and writable"):
+            mesh.verify_shared_output(path)
+        assert not list(path.glob(".zero3-*"))
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="gemma4_text"),
+            generation_config=SimpleNamespace(),
+        )
+        controller = SimpleNamespace(mesh=mesh, model=model, tokenizer=None)
+        tasks = [
+            (i, Task(str(i), [], agent={"url": "http://127.0.0.1:1"})) for i in range(5)
+        ]
+        transfers, calls = [], []
+
+        def push(replicas, model, client, url, version):
+            local = replicas.host_gather(rank)
+            if replicas.local_rank == 0:
+                assert local == list(range(rank, rank + replicas.local_world))
+                transfers.append((url, version))
+
+        def request(client, url, route, **kwargs):
+            calls.append(route)
+            return {}
+
+        def run(controller, batch, spec, seed, url, *, first_group, check_cancelled):
+            check_cancelled()
+            assert all(i == j for i, (j, _) in enumerate(batch, first_group))
+            controller.replica_metrics = [{"episodes": len(batch) * 2}]
+            return [
+                Trajectory(t, [i, j], [False, True], reward=j)
+                for i, t in batch
+                for j in range(2)
+            ]
+
+        with (
+            patch.object(paged, "push_live_weights", push),
+            patch.object(paged, "request", request),
+            patch.object(paged, "concurrent_episodes", run),
+            patch.object(paged, "check_response_quantum"),
+            patch("torch.cuda.empty_cache"),
+        ):
+            for width in (2, 1):
+                spec = dict(
+                    rollout_action_format="gemma_native_dialogue",
+                    rollout_vllm_url="http://127.0.0.1:9870",
+                    rollout_vllm_tensor_parallel_size=width,
+                    samples_per_prompt=2,
+                )
+                items = paged.paged_rollout(
+                    controller, tasks if rank == 0 else None, spec, 50 + width
+                )
+                if rank == 0:
+                    assert [t.tokens for t in items] == [
+                        [i, j] for i in range(5) for j in range(2)
+                    ]
+                    assert len(controller.replica_metrics) == 4 // width
+                    assert sum(m["episodes"] for m in controller.replica_metrics) == 10
+                else:
+                    assert items is None
+                if rank % width == 0:
+                    assert transfers[-1] == (
+                        f"http://127.0.0.1:{9870 + (rank % 2) // width}",
+                        50 + width,
+                    )
+                    assert calls[-1] == "/sleep"
+
+        state = {"step": 1}
+        engine = CheckpointEngine(rank)
+        io = zero.Mesh(host_groups=False, node_local_output=True)
+        writes = CheckpointWrites(io)
+        try:
+            with (
+                patch.object(zero, "rng_state", lambda: {"rank": rank}),
+                patch.object(zero, "memory_metrics", dict),
+            ):
+                for step in (1, 2):
+                    engine.step = state["step"] = step
+                    zero.save_checkpoint(
+                        path, mesh, engine, state, entry={}, pending=writes
+                    )
+                    assert writes.finish()
+                    committed = mesh.root(zero.read_json, path / "resume-zero3.json")
+                    folder = mesh.shard_root(path) / "zero-shards"
+                    tag = committed["tag"]
+                    assert list(folder.iterdir()) == [folder / tag]
+                    files = committed["checkpoint_files"]
+                    assert len(files) == 12
+                    assert {p.name for p in (folder / tag).iterdir()} == set(
+                        committed["checkpoint_files_by_host"][mesh.host_index]
+                    )
+                    with zero.node_local_restore(engine, mesh, files):
+                        paths = engine._get_all_zero_checkpoint_names(
+                            str(folder), tag, True
+                        )
+                        assert torch.load(paths[rank], weights_only=True)[
+                            "adam"
+                        ].tolist() == [rank, step]
+                    for f in zero.checkpoint_paths(engine, folder, tag, rank):
+                        zero.verify_checkpoint_file(
+                            f, files[f.name], verify_digest=True
+                        )
+        finally:
+            writes.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_logical_hosts_rollout_checkpoint_and_rigid_restore(tmp_path):
+    torch.multiprocessing.start_processes(
+        exercise_hosts,
+        args=((tmp_path / "rdzv").as_uri(), str(tmp_path)),
+        nprocs=4,
+        start_method="fork",
+    )

@@ -108,6 +108,8 @@ def fixture(args):
     )
     if getattr(args, "vllm_url", None):
         stage["rollout_vllm_url"] = args.vllm_url
+    if getattr(args, "vllm_tp_size", None) is not None:
+        stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
     if args.group_shard is not None:
         stage["rollout_group_shard_size"] = args.group_shard
     if args.gemma_sliding is not None:
@@ -120,6 +122,8 @@ def fixture(args):
         )
     if args.session_batch is not None:
         stage["rollout_session_batch_size"] = args.session_batch
+    if getattr(args, "score_best_fit", False):
+        stage["score_best_fit"] = True
     if args.score_pack_tokens is not None:
         stage["score_pack_tokens"] = args.score_pack_tokens
     if args.response_quantum is not None:
@@ -165,17 +169,21 @@ def benchmark(args):
     recipe = read_posttrain_recipe(args.recipe)
     (stage,) = recipe.stages
     policy_checks = nullcontext()
-    if getattr(args, "check_served_policy", False):
+    if getattr(args, "check_served_policy", False) or getattr(
+        args, "observe_served_prefixes", None
+    ):
         if stage.get("rollout_backend") != "vllm_envscaler":
             raise ValueError("--check-served-policy requires colocated vLLM rollouts")
         from scripts.qualify_gemma_served_policy import checked_weight_updates
 
-        policy_checks = checked_weight_updates()
+        policy_checks = checked_weight_updates(
+            args.observe_served_prefixes, check_synthetic=args.check_served_policy
+        )
     cutoff = None
-    if args.stop_on_gate_miss:
-        student = checkpoint_student(Path(recipe.model["checkpoint"]))
+    if args.stop_on_gate_miss and int(os.environ["RANK"]) == 0:
         target = args.target_seconds
         if target is None:
+            student = checkpoint_student(Path(recipe.model["checkpoint"]))
             target = cohort_targets(exclude_120b=args.exclude_120b)[student]
         if not math.isfinite(target) or target <= 0:
             raise ValueError("Expected a positive finite target in seconds")
@@ -311,6 +319,8 @@ def benchmark(args):
                 "text_parameters": parameters,
                 "active_text_parameters": active_parameters,
                 "gpu_count": mesh.world,
+                "host_count": mesh.host_count,
+                "gpus_per_host": mesh.local_world,
                 "packed_scoring_attention": state["report"]["stages"][
                     stage["name"]
                 ].get("packed_attention"),
@@ -364,6 +374,7 @@ def benchmark(args):
                 device="cuda",
                 resume=False,
                 optimizer_placement=args.optimizer_placement,
+                node_local_output=args.node_local_output,
             )
     except Finished:
         return
@@ -445,6 +456,7 @@ def verify(args):
         "rollout_group_shard_size",
         "rollout_session_batch_size",
         "score_pack_tokens",
+        "score_best_fit",
         "rollout_prompt_lookup_tokens",
         "rollout_lookup_backend",
         "rollout_lookup_rows",
@@ -457,6 +469,7 @@ def verify(args):
         "rollout_response_quantum",
         "rollout_action_format",
         "rollout_vllm_url",
+        "rollout_vllm_tensor_parallel_size",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -794,6 +807,16 @@ def main():
         choices=("transformers", "cuda_graph", "cuda_graph_pipelined", "vllm"),
         default="transformers",
     )
+    f.add_argument(
+        "--score-best-fit",
+        action="store_true",
+        help="Pack transcripts globally before distributing scoring rounds",
+    )
+    f.add_argument(
+        "--vllm-tp-size",
+        type=int,
+        help="GPU ranks per colocated serving replica on each host",
+    )
     f.add_argument("--vllm-url", help="Colocated vLLM loopback endpoint")
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
@@ -888,6 +911,12 @@ def main():
     f.add_argument("--turns", type=int, default=24)
     f.add_argument("--tokens", type=int, default=1024)
     run = sub.add_parser("step")
+    run.add_argument("--node-local-output", action="store_true")
+    run.add_argument(
+        "--observe-served-prefixes",
+        type=Path,
+        help="Compare live sampling distributions on native prefix IDs",
+    )
     run.add_argument(
         "--check-served-policy",
         action="store_true",

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from threading import BoundedSemaphore, Event
 from time import perf_counter
+from urllib.parse import urlsplit
 
 import requests
 import torch
@@ -55,18 +56,18 @@ def push_live_weights(mesh, model, client, url, version):
     device = torch.device("cuda", torch.cuda.current_device())
     buf = mesh.all(lambda: torch.empty(capacity, dtype=torch.uint8, device=device))
     uuid = str(torch.cuda.get_device_properties(device).uuid)
-    handles = mesh.gather((uuid, reduce_tensor(buf)[1]))
+    handles = mesh.host_gather((uuid, reduce_tensor(buf)[1]))
     encoded = None
-    if mesh.rank == 0:
+    if mesh.local_rank == 0:
         encoded = base64.b64encode(pickle.dumps(dict(handles))).decode("ascii")
-    mesh.root(
+    mesh.on_hosts(
         request,
         client,
         url,
         "/init_weight_transfer_engine",
         json={"init_info": {"packed": True}},
     )
-    mesh.root(request, client, url, "/start_weight_update")
+    mesh.on_hosts(request, client, url, "/start_weight_update")
     for chunk in chunks:
         params = [tensor for _, tensor, _, _ in chunk if hasattr(tensor, "ds_id")]
 
@@ -92,15 +93,17 @@ def push_live_weights(mesh, model, client, url, version):
             "tensor_sizes": [row[3] for row in chunk],
             "ipc_handles_pickled": encoded,
         }
-        mesh.root(request, client, url, "/update_weights", json={"update_info": info})
-    mesh.root(
+        mesh.on_hosts(
+            request, client, url, "/update_weights", json={"update_info": info}
+        )
+    mesh.on_hosts(
         request,
         client,
         url,
         "/finish_weight_update",
         json={"weight_version": str(version)},
     )
-    mesh.root(request, client, url, "/shutdown_weight_transfer_engine")
+    mesh.on_hosts(request, client, url, "/shutdown_weight_transfer_engine")
 
 
 def complete(client, url, tokens, cap, stops, temperature, seed):
@@ -164,7 +167,9 @@ class NativeConnection:
             return self.session.post(*args, **kwargs)
 
 
-def concurrent_episodes(controller, batch, spec, seed, url):
+def concurrent_episodes(
+    controller, batch, spec, seed, url, *, first_group=0, check_cancelled=None
+):
     from .posttrain_zero3 import task_on_replica
 
     model, tokenizer = controller.model, controller.tokenizer
@@ -173,7 +178,7 @@ def concurrent_episodes(controller, batch, spec, seed, url):
     group = spec["samples_per_prompt"]
     tasks = [
         task_on_replica(task, i)
-        for i, (_, task) in enumerate(batch)
+        for i, (_, task) in enumerate(batch, start=first_group)
         for _ in range(group)
     ]
     cancelled = Event()
@@ -196,6 +201,8 @@ def concurrent_episodes(controller, batch, spec, seed, url):
                 )
                 fresh, known = 0, True
                 for turn in range(1, task.agent["max_turns"] + 1):
+                    if check_cancelled is not None:
+                        check_cancelled()
                     if cancelled.is_set():
                         raise RuntimeError("Another native episode failed")
                     cap = min(
@@ -246,8 +253,12 @@ def concurrent_episodes(controller, batch, spec, seed, url):
     sessions = min(
         len(tasks), spec["agent_rollout_batch_size"], spec["rollout_batch_size"]
     )
-    with ThreadPoolExecutor(max_workers=sessions) as pool:
-        results = list(pool.map(episode, enumerate(tasks)))
+    results = []
+    if sessions:
+        with ThreadPoolExecutor(max_workers=sessions) as pool:
+            results = list(
+                pool.map(episode, enumerate(tasks, start=first_group * group))
+            )
     metrics = dict(
         episodes=len(tasks),
         local_rollout_seconds=perf_counter() - started,
@@ -275,27 +286,65 @@ def paged_rollout(controller, batch, spec, seed):
         raise ValueError(
             "Colocated inference cannot apply this policy's suppression list"
         )
+    width = spec.get("rollout_vllm_tensor_parallel_size", mesh.local_world)
+    replicas = mesh.rollout_replicas(width)
+    port = urlsplit(url).port + mesh.local_rank // width
+    if urlsplit(url).port + mesh.local_world // width - 1 > 65535:
+        raise ValueError("Serving replica ports exceed 65535")
+    url = f"http://127.0.0.1:{port}"
+    shards = None
+    if mesh.rank == 0:
+        bounds = [
+            len(batch) * i // replicas.host_count
+            for i in range(replicas.host_count + 1)
+        ]
+        shards = [(start, batch[start:end]) for start, end in zip(bounds, bounds[1:])]
+    local = replicas.scatter_hosts(shards)
     with requests.Session() as client:
         client.trust_env = False
-        # The separate inference process cannot reuse idle blocks owned by the
-        # trainer's CUDA allocator after scoring the preceding update.
         mesh.all(torch.cuda.empty_cache)
-        mesh.root(request, client, url, "/wake_up", params={"tags": "weights"})
         try:
+            replicas.on_hosts(
+                request, client, url, "/wake_up", params={"tags": "weights"}
+            )
             started = perf_counter()
-            push_live_weights(mesh, model, client, url, seed)
+            push_live_weights(replicas, model, client, url, seed)
             sync_seconds = perf_counter() - started
             mesh.all(torch.cuda.empty_cache)
-            mesh.root(request, client, url, "/wake_up", params={"tags": "kv_cache"})
-            # Only rank zero owns native sessions. Trajectories retain task
-            # objects on that rank until the normal GRPO planner distributes them.
-            items = mesh.all(
-                lambda: concurrent_episodes(controller, batch, spec, seed, url)
-                if mesh.rank == 0
-                else None
+            replicas.on_hosts(
+                request, client, url, "/wake_up", params={"tags": "kv_cache"}
             )
+
+            def generate(check_cancelled):
+                if local is None:
+                    return None
+                start, prompts = local
+                items = concurrent_episodes(
+                    controller,
+                    prompts,
+                    spec,
+                    seed,
+                    url,
+                    first_group=start,
+                    check_cancelled=check_cancelled,
+                )
+                metrics = controller.replica_metrics[0]
+                metrics.update(
+                    weight_sync_seconds=sync_seconds,
+                    first_group=start,
+                    node_rank=mesh.host_index,
+                    tensor_parallel_size=width,
+                )
+                for item in items:
+                    item.session = None
+                    item.tools = {}
+                    item.recent = []
+                return items, metrics
+
+            result = replicas.gather_hosts(mesh.live_rollouts(generate))
             if mesh.rank == 0:
-                controller.replica_metrics[0]["weight_sync_seconds"] = sync_seconds
-            return items
+                controller.replica_metrics = [metrics for _, metrics in result]
+                return [item for items, _ in result for item in items]
+            return None
         finally:
-            mesh.root(request, client, url, "/sleep", params={"level": 2})
+            replicas.on_hosts(request, client, url, "/sleep", params={"level": 2})

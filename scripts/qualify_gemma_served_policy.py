@@ -27,16 +27,20 @@ with redirect_stdout(sys.stderr):
 
 
 @torch.no_grad()
-def reference(model):
+def reference(model, prefixes=None):
     training = model.training
     rows = []
     try:
         model.eval()
-        for index, length in enumerate((17, 89, 1027, 1283)):
-            prompt = [
-                (32 + 13 * i + 73 * index) % (model.config.vocab_size - 1)
-                for i in range(length)
+        if prefixes is None:
+            prefixes = [
+                [
+                    (32 + 13 * i + 73 * index) % (model.config.vocab_size - 1)
+                    for i in range(length)
+                ]
+                for index, length in enumerate((17, 89, 1027, 1283))
             ]
+        for prompt in prefixes:
             inputs = torch.tensor([prompt], device=model.device)
             logits = model(inputs, logits_to_keep=1, use_cache=False).logits[0, -1]
             rows.append((prompt, logits.float().log_softmax(-1).cpu()))
@@ -45,11 +49,13 @@ def reference(model):
     return rows
 
 
-def compare(client, url, rows, *, full_vocab=False):
+def compare(
+    client, url, rows, *, full_vocab=False, distributions=False, temperature=0.8
+):
     checks = []
     for index, (prompt, reference_scores) in enumerate(rows):
         ids = reference_scores.topk(8).indices
-        full = full_vocab and index in (0, 2)
+        full = distributions or (full_vocab and index in (0, 2))
         options = (
             {"logprobs": -1}
             if full
@@ -93,6 +99,14 @@ def compare(client, url, rows, *, full_vocab=False):
             )
             if not torch.isfinite(observed).all():
                 raise ValueError("Non-finite serving log probability")
+            if distributions:
+                if not torch.allclose(
+                    observed.double().logsumexp(0),
+                    torch.zeros((), dtype=torch.float64),
+                    atol=1e-4,
+                ):
+                    raise ValueError("Serving log probabilities do not sum to one")
+                row.update(probability_delta(reference_scores, observed, temperature))
             probabilities = reference_scores.exp()
             row.update(
                 full_vocab=observed.numel(),
@@ -112,6 +126,11 @@ def compare(client, url, rows, *, full_vocab=False):
         max_top8_logprob_error=maximum,
         checks=checks,
     )
+    if distributions:
+        result["sampling_temperature"] = temperature
+        result["max_sampling_tv"] = max(r["sampling_tv"] for r in checks)
+        result["max_sampling_kl"] = max(r["sampling_kl"] for r in checks)
+        return result
     if (
         not all(math.isfinite(r["max_logprob_error"]) for r in checks)
         or maximum > 0.2
@@ -122,23 +141,56 @@ def compare(client, url, rows, *, full_vocab=False):
 
 
 @contextmanager
-def checked_weight_updates():
+def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
     """Measure the sender and receiver inside each timed trainer update."""
     original_push, original_run = rollout.push_live_weights, rollout.concurrent_episodes
-    rows = None
+    rows = native_rows = None
 
     def push(mesh, model, client, url, version):
-        nonlocal rows
-        rows = mesh.all(lambda: reference(model))
+        nonlocal rows, native_rows
+        if check_synthetic:
+            rows = mesh.all(lambda: reference(model))
+        if prefix_file is not None:
+
+            def load_prefixes():
+                ids = json.loads(prefix_file.read_text())
+                if (
+                    not isinstance(ids, list)
+                    or not ids
+                    or any(
+                        not isinstance(row, list)
+                        or not row
+                        or any(
+                            type(i) is not int or not 0 <= i < model.config.vocab_size
+                            for i in row
+                        )
+                        for row in ids
+                    )
+                ):
+                    raise ValueError("Expected lists of bound native prefix token IDs")
+                return ids
+
+            prefixes = mesh.root(load_prefixes)
+            native_rows = mesh.all(lambda: reference(model, prefixes))
         original_push(mesh, model, client, url, version)
 
-    def run(controller, batch, spec, seed, url):
+    def run(controller, batch, spec, seed, url, **kwargs):
+        result = {}
         with requests.Session() as client:
             client.trust_env = False
-            result = compare(client, url, rows)
+            if native_rows is not None:
+                result["native_sampling_distributions"] = compare(
+                    client,
+                    url,
+                    native_rows,
+                    distributions=True,
+                    temperature=spec["temperature"],
+                )
+            if check_synthetic:
+                result.update(compare(client, url, rows))
         result["weight_version"] = str(seed)
         print(json.dumps({"event": "colocated_policy_reference", **result}), flush=True)
-        items = original_run(controller, batch, spec, seed, url)
+        items = original_run(controller, batch, spec, seed, url, **kwargs)
         controller.replica_metrics[0]["policy_reference"] = result
         return items
 
@@ -169,17 +221,19 @@ def released_model(checkpoint):
     return model.eval()
 
 
-def probability_delta(expected, actual):
+def probability_delta(expected, actual, temperature=0.8):
     top = expected.topk(8).indices
     ref, served = (
-        torch.log_softmax(x.double() / 0.8, dim=-1) for x in (expected, actual)
+        torch.log_softmax(x.double() / temperature, dim=-1) for x in (expected, actual)
     )
-    p = ref.exp()
+    p, q = ref.exp(), served.exp()
     return dict(
         argmax_match=actual.argmax().item() == top[0].item(),
         max_top8=(actual - expected)[top].abs().max().item(),
         tv=(actual.exp() - expected.exp()).abs().sum().item() / 2,
-        sampling_tv=(p - served.exp()).abs().sum().item() / 2,
+        sampling_tv=(p - q).abs().sum().item() / 2,
+        independent_reference_disagreement=1 - p.dot(p).item(),
+        independent_cross_backend_disagreement=1 - p.dot(q).item(),
         sampling_kl=(p * (ref - served)).sum().item(),
     )
 
@@ -431,6 +485,11 @@ def main():
     native.add_argument("bundle", type=Path)
     native.add_argument("template", type=Path)
     native.add_argument("out", type=Path)
+    native.add_argument(
+        "--prefix-ids",
+        type=Path,
+        help="Private token IDs for live multi-replica distribution checks",
+    )
     native.add_argument("--worker", default="http://127.0.0.1:18869")
     episodes = commands.add_parser("native-rollout")
     episodes.add_argument("checkpoint", type=Path)
@@ -452,10 +511,12 @@ def main():
     if args.command == "reference":
         torch.save(reference(released_model(args.checkpoint)), args.out)
     elif args.command == "native-reference":
-        torch.save(
-            native_references(args.checkpoint, args.bundle, args.template, args.worker),
-            args.out,
+        rows = native_references(
+            args.checkpoint, args.bundle, args.template, args.worker
         )
+        torch.save(rows, args.out)
+        if args.prefix_ids:
+            args.prefix_ids.write_text(json.dumps([ids for ids, _ in rows]))
     elif args.command == "native-rollout":
         print(
             json.dumps(

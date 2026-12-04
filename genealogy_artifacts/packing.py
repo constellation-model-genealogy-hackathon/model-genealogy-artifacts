@@ -112,7 +112,7 @@ def next_fit_packs(lengths, context):
     return packs
 
 
-def best_fit_packs(lengths, context, window=128):
+def best_fit_packs(lengths, context, window=128, *, max_examples=None):
     packs = []
     for start in range(0, len(lengths), window):
         end = min(len(lengths), start + window)
@@ -129,7 +129,8 @@ def best_fit_packs(lengths, context, window=128):
             else:
                 space, slot = remaining.pop(position)
             bins[slot].append(index)
-            insort(remaining, (space - length, slot))
+            if max_examples is None or len(bins[slot]) < max_examples:
+                insort(remaining, (space - length, slot))
         packs.extend(bins)
     return packs
 

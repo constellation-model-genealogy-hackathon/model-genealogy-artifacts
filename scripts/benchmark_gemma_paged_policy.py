@@ -104,6 +104,10 @@ def run(args):
                 tv=(actual.exp() - expected.exp()).abs().sum().item() / 2,
                 sampling_tv=(served.exp() - prior.exp()).abs().sum().item() / 2,
                 sampling_kl=(prior.exp() * (prior - served)).sum().item(),
+                independent_reference_disagreement=1
+                - prior.exp().dot(prior.exp()).item(),
+                independent_cross_backend_disagreement=1
+                - prior.exp().dot(served.exp()).item(),
             )
         )
     if args.scores:

@@ -2044,6 +2044,24 @@ def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_orde
         assert [t.task.key for t in trajectories] == ["11", "11", "15", "15"]
         assert all(t.reward == 0.5 for t in trajectories)
         assert controller.replica_metrics[0]["prefill_tokens_computed"] == 8
+    if not fails:
+        calls.clear()
+        full_draws = []
+
+        def capture_draw(client, url, tokens, cap, stops, temperature, seed):
+            full_draws.append((tokens[0], seed))
+            return [7, 2], False, 1
+
+        monkeypatch.setattr(backend, "complete", capture_draw)
+        backend.concurrent_episodes(controller, batch, spec, 71, "loopback")
+        expected = sorted(full_draws)
+        full_draws.clear()
+        calls.clear()
+        for group_index, pair in enumerate(batch):
+            backend.concurrent_episodes(
+                controller, [pair], spec, 71, "loopback", first_group=group_index
+            )
+        assert sorted(full_draws) == expected
     opened = Counter((k, s, url) for event, k, s, url in calls if event == "reset")
     closed = Counter((k, s, url) for event, k, s, url in calls if event == "close")
     assert opened == closed

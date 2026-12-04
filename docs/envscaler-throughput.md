@@ -132,39 +132,28 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 
 ### December 4 production deadline
 
-All jobs must start by **noon PST Friday, December 4** and finish by **midnight PST entering Saturday, December 5** (20:00 UTC and 08:00 UTC respectively). The user accepts **40% or higher measured MFU** for a production launch and requires multiple nodes for larger models. The campaign has 18 logical SFT runs, 5,896,227,146 supervised targets and 16 dependent RL continuations. Six SFT runs have complete bindings. The 16 continuations require 1,024 optimizer updates and 262,144 episodes. Over twelve hours these correspond to 136,487 supervised tokens/s and 21,845 episodes/hour across the fleet. Each RL continuation still requires its own trained SFT endpoint.
+RL must start by **6 pm PST Friday, December 4** and finish by **2 am PST Saturday, December 5**. SFT has a separate noon start and midnight finish. Large-model RL requires multiple physical hosts. Apertus may use its existing single-node queues.
 
-| Student | SFT runs / RL continuations | Supervised SFT targets | Fully bound SFT runs | Hardware and timing as of 11:03 am PST |
-| --- | ---: | ---: | ---: | --- |
-| Apertus 8B | 2 / 2 | 600M | 2 | Four H200/B200 SFT candidates and four dependent RL candidates were pending at 11 am. The 400M B200 candidate was forecast for 2:15 pm. Four-H200 SFT plus RL projects to 11.6–12.2 h for 200M and 19.0–20.3 h for 400M. |
-| Gemma 12B | 10 / 8 | 2.8B | 0 | Two 1B parents each project to 4.56 h on 32 H200s at a hypothetical 50% MFU, followed by four 100M branches per parent. The French pair is available for qualification. Eight RL endpoints await branch exports and GPU allocations. |
-| Gemma 31B | 3 / 3 | 1.6B | 2 | The French two-node, 16-H200 SXM allocation has verified inter-host GDRDMA. Approval for the 200M SFT launch depends on measured speed. The 400M and 1B parents and all three RL continuations have no assigned production GPUs. |
-| GPT-OSS 20B | 1 / 1 | 296,227,146 | 1 | Frozen curriculum. The SFT owner proposes 2 GPUs on each of two H200 hosts. At 40% sustained MFU the owner projects 3.65 h SFT, leaving at most 470 s/RL update after a noon start. Neither the second host pair nor RL capacity was booked at 11:03 am. |
-| GPT-OSS 120B | 1 / 1 | 300M | 0 | The first 100M agentic SFT stage projects to 9.97 h at 2,785 supervised tokens/s on four H200 SXMs. The full binding, multi-node production allocation and RL timing remain open. |
-| Llama 70B | 1 / 1 | 300M | 1 | Frozen curriculum. The SFT owner proposes 6 GPUs on each of the same two H200 hosts. At 40% sustained MFU the owner projects 9.23 h SFT, leaving at most 156 s/RL update after a noon start. Both two-host production timing and full RL timing are unmeasured. |
+| Gemma 31B at 436,900 actions/update | Seconds/update | End-to-end actions/s | Time for 64 | Time left in 8 h |
+| --- | ---: | ---: | ---: | ---: |
+| Verified four-B200 full update | 1,896.60 | 230.36 | 33 h 43 min | Exceeds by 25 h 43 min |
+| Eight-hour deadline before overhead | 450.00 | 970.89 | 8 h | 0 |
+| Existing four-B200 target, including 20% cost margin | 417.68 | 1,046.02 | 7 h 26 min | 34 min |
+| Fivefold speedup from the measured update | 379.32 | 1,151.80 | 6 h 45 min | 1 h 15 min |
 
-All 23 shared Large IF shards yield 258,642,839 eligible 31B supervised tokens on 126,822 rows, enough for each approved IF dose. The 200M parent binds 261,507 draws, 803,886,388 packed input tokens and 385 updates including 12 warmup. The 400M parent binds 521,880 draws, 1,607,172,222 packed input tokens and 769 updates including 24 warmup. For 1B, the 17 agentic pools have 118,933,337 supervised tokens per pass. The two-exposure cap permits at most 237,866,674 toward the 250M agentic target, leaving at least 12,133,326 missing.
+The existing target is the acceptance target. Fivefold speedup is a stretch goal. The $32.7083/hour baseline rental gives a cost ceiling of $3.795 per update after the 20% margin, or $242.88 for 64 before overhead. Report actual fleet cost and wall time together. At $32.078/hour, 417.68 seconds costs $3.72/update. At this speed, two 64-update endpoints sharing the same GPUs sequentially would miss the common eight-hour window.
 
-#### Gemma RL capacity and earliest starts
+The 31B update measured 1,614.80 s rollout, 269.90 s scoring and 11.60 s AdamW, with 3,417 native tool calls and 20 mixed-reward prompt groups. End-to-end parameter MFU was 3.46%, and scoring parameter MFU was 9.19%. There is no physical multi-node RL update or measured multi-node RL MFU yet. A single verified 12B update took 238.46 s on four H200s. Update two exhausted rollout memory. The one-update extrapolation for a 64-update 12B branch is 4 h 14 min.
 
-At 11:03 am PST, the RL lane had **zero assigned GPUs and $0/hour recurring spend**. The French H200s belong to Gemma SFT qualification and the conditional 31B 200M SFT launch. Engaging is assigned to Apertus. Fresh Vast inventory showed zero instances and volumes. Other Runpod resources were bounded at $7.397/hour including storage, and the French pair at $32.078/hour including CPU, RAM, GPUs, disks and IPs. The combined recurring upper bound was $39.475/hour.
+At 11:08 am PST, the RL lane has zero assigned GPUs and $0/hour recurring. The France 2×8 H200 SXM pair has measured inter-host GDRDMA and separate 400 GiB disks. Its current approval covers SFT qualification and conditional 31B 200M SFT. Any RL handoff needs a separate allocation. RL qualification spending last reconciled to $135.75 of $200, including delayed metering. This implementation incurred no new rental.
 
-The 31B 200M binding requires 153.05 EFLOPs. Even at theoretical peak on the 16 French H200s, SFT alone takes 2 h 41 min. An immediate 11:03 am SFT launch would put the earliest possible RL start after 1:44 pm, or about 4:25 pm at 50% and 5:46 pm at 40%, plus export and verification. A literal noon start for this dependent RL job is already infeasible. The table below uses a noon parent start and reserves the rest of the twelve-hour window for 64 RL updates. The assumed SFT MFUs still need a measured full optimizer update on the assigned fleet.
+| 31B SFT parent, starting noon on 16 H200 SXMs | SFT at 40% MFU | SFT at 50% MFU | Minimum MFU to hand off by 6 pm, before export |
+| --- | ---: | ---: | ---: |
+| 200M | 6 h 43 min | 5 h 22 min | 44.78% |
+| 400M | 13 h 26 min | 10 h 45 min | 89.54% |
+| 1B | 33 h 49 min | 27 h 03 min | Exceeds peak |
 
-| 31B parent | Assumed SFT MFU on 16 H200s | SFT hours | Earliest RL start from noon, before export | RL seconds/update to finish by midnight | Required end-to-end actions/s at 436,900 actions/update |
-| --- | ---: | ---: | --- | ---: | ---: |
-| 200M | 40% | 6.72 | 6:43 pm Fri | 297.18 | 1,470 |
-| 200M | 50% | 5.37 | 5:22 pm Fri | 372.74 | 1,172 |
-| 400M | 40% | 13.43 | 1:26 am Sat | SFT exceeds deadline | — |
-| 400M | 50% | 10.74 | 10:45 pm Fri | 70.60 | 6,188 |
-
-The fastest verified 31B RL update took 1,896.60 s on four B200s, or 230.36 end-to-end action tokens/s and 3.46% wall MFU. Repeating that single update for 64 steps takes 33.72 h for one continuation before publication or evaluation. Combining it with the 200M SFT scenarios gives 39.09–40.43 h from parent start, even if an RL lane is ready immediately after SFT. Multi-node RL throughput and an actual RL start time remain unmeasured. For comparison, assigning a full twelve hours to RL alone would allow 675 s/update. The separate four-B200 cost target is 417.68 s/update.
-
-Gemma 12B completed one native update in 238.46 s on four H200s. Update two exhausted memory during rollout. At the first-update rate, each 64-update branch continuation needs 4.24 h and would need its export and allocation by about 7:46 pm Friday even with zero overhead. Eight branches would consume 33.91 four-GPU node-hours at that rate. All eight dependent RL starts by noon are infeasible on the current assignments.
-
-Apertus binds 50M IF targets across the 200M parent's 384 updates, and 100M IF targets across the 400M parent's 769 updates. The approved shared roster has 254,383,875 eligible targets. Of the selected IF families, 12,615 and 25,410 respectively also appear in the GPT-OSS 20B or Llama 70B selections. Each parent has its own four-GPU, 64-update RL continuation. The 200M H200 baseline projects a finish between 11:33 pm Friday and 12:12 am Saturday if it starts at noon. The 400M B200 forecast misses the start deadline. At that start it would need about 26 s/SFT update to finish by midnight if RL takes 4.16 h. H200 math measurements gave 69–75 s/update, and the end-to-end B200 production rate is unmeasured. Neither RL allocation has started. SFT hardware forecasts, measured warm update times and dependent queue states are maintained by the Apertus owner in `outputs/apertus-prod-dec04/production-timing.md`.
-
-Across three full GRPO updates on four H200 SXMs, Apertus reached 3.35% end-to-end parameter MFU and 18.69% scoring parameter MFU. Throughput was 808.41 rollout and 687.76 end-to-end action tokens/s. The observed mean projects to 4.16 h for 64 updates before setup, checkpoint writes and evaluation. The H200 SFT math fixture cleared 40% MFU. If the 40% launch threshold also applies to end-to-end RL, the measured H200 RL path falls below it. Four-B200 mixed production MFU remains unmeasured.
+These SFT projections exclude initialization, checkpoint writes, export verification and handoff. All three 31B doses are fully bound after the updated teacher handoff. Even the 200M parent needs a confirmed production rate and RL allocation. An actual 6 pm Apertus RL start on four H200s projects a 10:09 pm finish from three measured full updates at 687.76 end-to-end action tokens/s. The Engaging owner reported both Apertus SFT parents queued and the dependent RL slots unassigned.
 
 ### Model qualification
 
@@ -522,3 +511,38 @@ The native trial's last completed wave receipt recorded 10,586 generated actions
 Vast confirmed release of 64115657 at 10:44:40 am Pacific on December 4. Allocated time was 29 min 23 s. Compute, disk and metered transfer for this lease totaled an estimated $4.07. As of 10:44:56 am Pacific, RL qualification charges across leases were $134.64 posted and $135.75 including delayed metering, leaving $64.25 of the $200 budget. The earlier $40.54 SFT qualification is accounted separately.
 
 The implementation is in commit `2872ed36ed` on `codex/envscaler-rl-throughput`. The repository suite passed 450 checks with 29 skips. Final focused runs passed 138 EnvScaler and weight checks with three skips and 90 trainer and packed-dispatch checks with 18 skips. Ruff and the Git diff whitespace check passed.
+
+### Multi-node Gemma RL qualification
+
+Run the same checkout and bound recipe at the same path on both hosts. The trainer shards optimizer state across all ranks. The paged backend runs one or more independent serving replicas on each host. Each replica keeps its TP ranks and CUDA IPC weight handles on that host. Whole prompt groups preserve their global reset and action seeds. Scoring packs all nonzero-advantage transcripts after group normalization and distributes them across the full training world. The existing trainer still normalizes gradients by all sampled action tokens.
+
+Set `NODES`, `GPUS_PER_HOST`, `NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT` for the allocation. Use private reachable addresses for torchrun and match the native training worker fingerprint on each host's loopback endpoints. The following native fixture uses the released Gemma 31B checkpoint, runs up to three full 32 × 8 updates, and stops at a missed 417.68-second target. Stage the recipe, trainer environment, model metadata and task manifest before launch. The root may own the only copy of the training weights.
+
+```bash
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" "$RUN.yaml" \
+  --template "$QUAL" --steps 3 --backend replicated_envscaler \
+  --decode cuda_graph_pipelined --action-format gemma_native_dialogue \
+  --rollout-batch 16 --session-batch 16 --refill-sessions --prefix-batches 1 \
+  --lookup-backend batched --lookup-tokens 32 --lookup-rows 3 --response-quantum 256 \
+  --gemma-sliding grouped --bucket-prefill --fused-pointwise --cpu-parameter-shards \
+  --scoring packed --score-batch 4 --score-pack-tokens 32768 --score-best-fit \
+  --worker "$TRAIN_WORKER" --worker-replica "$SECOND_TRAIN_WORKER"
+torchrun --nnodes="$NODES" --nproc-per-node="$GPUS_PER_HOST" --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" scripts/benchmark_envscaler.py \
+  step "$RUN.yaml" "$RUN" --node-local-output --optimizer-placement cpu_shared_grad \
+  --stop-on-gate-miss --target-seconds 522.098986
+```
+
+On the coordinator, verify each complete update's native calls, terminal rewards, gradient norm, full wall time, FLOP estimates, actual GPU count and price.
+
+```bash
+python scripts/benchmark_envscaler.py verify "$RUN" --template "$QUAL" \
+  --student gemma-31b --action-format gemma_native_dialogue --hourly "$FLEET_USD_H" \
+  --bf16-tflops-per-gpu 989 --target-seconds 522.098986
+```
+
+For paged inference, stage the serving checkpoint on each participating host and launch one BF16 vLLM server per contiguous TP block using the server command above. Set each server's `CUDA_VISIBLE_DEVICES` to its block of devices, its `--tensor-parallel-size` to the block width and its loopback port to 19887 plus its local block index. Make the KV reservation fit alongside training shards on the allocated GPU. Sleep each server at level 2 after startup. Generate the fixture with `--backend vllm_envscaler --decode vllm --vllm-url http://127.0.0.1:19887 --vllm-tp-size 2`, the same native action format, and the same scoring arguments. Omit native graph-decoder options. Compare TP1 and TP2 on the same allocation. The real-prompt precision result above used a separate single-B200 pinned-normalization variant.
+
+Capture private training prefix IDs using `qualify_gemma_served_policy.py native-reference --prefix-ids`. The timed paged fixture accepts `--observe-served-prefixes PATH` to re-score those same prefixes against the current ZeRO weights on every update and query every serving replica after weight synchronization. Its metrics include TV, KL, greedy agreement, and the expected disagreement probability of two independent draws from the trainer or from opposite backends. The existing synthetic top-eight check remains available through `--check-served-policy`.
+
+The production entry point is `torchrun ... -m genealogy_artifacts.posttrain "$PRODUCTION_RECIPE" --backend zero3 --optimizer-placement cpu_shared_grad --node-local-output --out "$OUT"`. Preserve the bound 64-update schedule. Midpoint snapshots write asynchronously. Rank zero commits the resume pointer only after all hosts have synced their files, and owns the portable exports. Other hosts store optimizer and RNG shards in a sibling directory named from the output and node rank. Resume with the original rank layout and all of its disks. A fully shared output directory also works when the node-local option is omitted. A scalar timing trial omits optimizer and portable writes. Report checkpoint overhead separately for the production deadline.

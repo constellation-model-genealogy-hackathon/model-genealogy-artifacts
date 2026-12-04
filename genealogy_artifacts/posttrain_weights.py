@@ -246,8 +246,10 @@ def load_sharded(path, config_dict, *, mesh, activation_checkpointing):
     from transformers.initialization import no_init_weights
     from transformers.modeling_utils import set_zero3_state
 
-    config = read_config(path)
-    files = TensorFiles(path, config)
+    # Rank zero owns the portable export. Distribute the small index/config,
+    # and continue streaming each actual tensor once through ZeRO.
+    config = mesh.root(read_config, path)
+    files = mesh.root(TensorFiles, path, config)
     config.transformers_weights = None
     # Import the decorated GPT-OSS classes before ZeRO patches module constructors.
     # Preserve explicit FP32 tensors, including the YaRN rotary frequencies.
@@ -288,9 +290,9 @@ def load_sharded(path, config_dict, *, mesh, activation_checkpointing):
                 if mesh.rank == 0:
                     parameter.copy_(value)
             value = None
-    if (Path(path) / "generation_config.json").is_file():
-        model.generation_config = GenerationConfig.from_pretrained(
-            path, local_files_only=True
+    if mesh.root(lambda: (Path(path) / "generation_config.json").is_file()):
+        model.generation_config = mesh.root(
+            GenerationConfig.from_pretrained, path, local_files_only=True
         )
     if activation_checkpointing:
         model.gradient_checkpointing_enable(

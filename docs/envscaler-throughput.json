@@ -3482,13 +3482,11 @@
     }
   },
   "production_deadline_snapshot": {
-    "as_of_utc": "2026-12-04T19:03:00Z",
-    "start_by_utc": "2026-12-04T20:00:00Z",
-    "finish_by_utc": "2026-12-05T08:00:00Z",
+    "as_of_utc": "2026-12-04T19:08:00Z",
     "supervised_sft_targets": 5896227146,
     "sft_runs": 18,
     "rl_continuations": 16,
-    "fully_bound_sft_runs": 6,
+    "fully_bound_sft_runs": 7,
     "rl_updates": 1024,
     "rl_episodes": 262144,
     "students": {
@@ -3568,7 +3566,7 @@
         "supervised_sft_targets": 1600000000,
         "sft_runs": 3,
         "rl_continuations": 3,
-        "fully_bound_sft_runs": 2,
+        "fully_bound_sft_runs": 3,
         "initial_render_progress": {
           "observed_utc": "2026-12-04T17:46:31.102071+00:00",
           "production_dose_supervised_tokens": 200000000,
@@ -3606,10 +3604,8 @@
         },
         "agentic_1b": {
           "agentic_dose": 250000000,
-          "one_pass_native_targets": 118933337,
-          "max_exposures": 2,
-          "upper_bound_supervised_tokens": 237866674,
-          "minimum_shortfall": 12133326
+          "minimum_shortfall": 0,
+          "evidence": "updated teacher handoff, validated 1B binding"
         },
         "bound_400m": {
           "draws": 521880,
@@ -3618,6 +3614,14 @@
           "optimizer_updates": 769,
           "warmup_updates": 24,
           "yaml_sha256": "498ce48408dad74fb67843c9be228006e45a206adddada6b193670407465b236"
+        },
+        "bound_1b": {
+          "bound_recipe_file_sha256": "d13daed96d00bed39f04810cc117095e25f06f49acc2545d19687521c8119642",
+          "updates": 1934,
+          "total_rows": 1293346,
+          "total_inputs": 4046681138,
+          "total_targets": 1000000000,
+          "total_useful_flops": 770432571130789232640
         }
       },
       "gpt-oss-20b": {
@@ -3657,7 +3661,7 @@
     },
     "production_owner_report": "outputs/sft-mfu-dec04/deadline/STATUS.md",
     "production_queue_report": "outputs/apertus-prod-dec04/production-timing.md",
-    "input_bindings_as_of_utc": "2026-12-04T18:58:00Z",
+    "input_bindings_as_of_utc": "2026-12-04T19:07:00Z",
     "gemma_rl_deadline": {
       "assigned_gpus": 0,
       "assigned_hourly_usd": 0,
@@ -3676,7 +3680,7 @@
       "france_production_approval": "31B 200M SFT conditional on measured speed",
       "france_rl_assignment": false,
       "sustained_multinode_rl_mfu": null,
-      "full_window_rl_seconds_per_update": 675,
+      "full_window_rl_seconds_per_update": 450,
       "projected_baseline_31b_rl_hours_per_endpoint": 33.717343711339765,
       "projected_baseline_12b_rl_hours_per_endpoint": 4.239253333333333,
       "rl_estimates_after_noon_sft_start": [
@@ -3686,9 +3690,7 @@
           "h200_sxm_dense_bf16_tflops": 989,
           "assumed_sft_mfu": 0.4,
           "sft_hours": 6.716872739654579,
-          "hours_available_for_rl_if_parent_starts_noon": 5.283127260345421,
-          "latest_acceptable_average_rl_seconds_per_update": 297.17590839442994,
-          "required_end_to_end_action_tokens_per_second_at_436900_actions": 1470.1730108623735
+          "parent_complete_by_6pm_before_export": false
         },
         {
           "parent_supervised_tokens": 200000000,
@@ -3696,9 +3698,7 @@
           "h200_sxm_dense_bf16_tflops": 989,
           "assumed_sft_mfu": 0.5,
           "sft_hours": 5.373498191723663,
-          "hours_available_for_rl_if_parent_starts_noon": 6.626501808276337,
-          "latest_acceptable_average_rl_seconds_per_update": 372.74072671554393,
-          "required_end_to_end_action_tokens_per_second_at_436900_actions": 1172.1284224823091
+          "parent_complete_by_6pm_before_export": true
         },
         {
           "parent_supervised_tokens": 400000000,
@@ -3706,9 +3706,7 @@
           "h200_sxm_dense_bf16_tflops": 989,
           "assumed_sft_mfu": 0.4,
           "sft_hours": 13.431103214682468,
-          "hours_available_for_rl_if_parent_starts_noon": 0,
-          "latest_acceptable_average_rl_seconds_per_update": null,
-          "required_end_to_end_action_tokens_per_second_at_436900_actions": null
+          "parent_complete_by_6pm_before_export": false
         },
         {
           "parent_supervised_tokens": 400000000,
@@ -3716,9 +3714,7 @@
           "h200_sxm_dense_bf16_tflops": 989,
           "assumed_sft_mfu": 0.5,
           "sft_hours": 10.744882571745974,
-          "hours_available_for_rl_if_parent_starts_noon": 1.2551174282540263,
-          "latest_acceptable_average_rl_seconds_per_update": 70.60035533928898,
-          "required_end_to_end_action_tokens_per_second_at_436900_actions": 6188.354122303771
+          "parent_complete_by_6pm_before_export": false
         }
       ],
       "exclusions": [
@@ -3726,7 +3722,11 @@
         "portable export and verification",
         "queue waits",
         "evaluation"
-      ]
+      ],
+      "retained_wall_target_seconds": 417.68,
+      "old_4b200_before_margin_seconds": 522.1,
+      "old_4h200_after_margin_seconds": 617.32,
+      "stretch_fivefold_seconds": 379.32011675257235
     },
     "proposed_second_france_pair": {
       "as_of_utc": "2026-12-04T19:03:00Z",
@@ -3737,7 +3737,11 @@
       "recurring_budget_usd": 339,
       "transfer_ceiling_usd": 60,
       "rl_gpus_assigned": 0
-    }
+    },
+    "sft_start_by_utc": "2026-12-04T20:00:00Z",
+    "sft_finish_by_utc": "2026-12-05T08:00:00Z",
+    "rl_start_by_utc": "2026-12-05T02:00:00Z",
+    "rl_finish_by_utc": "2026-12-05T10:00:00Z"
   },
   "gemma31_b200_pointwise_activation_reference": {
     "gpu": "NVIDIA B200",

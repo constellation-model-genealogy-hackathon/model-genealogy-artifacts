@@ -1201,7 +1201,17 @@ def test_scalar_timing_fixture_reserves_live_state_and_production_reserves_write
     from genealogy_artifacts import posttrain_zero3 as zero
 
     mesh = SimpleNamespace(
-        world=1, root=lambda f: f(), all=lambda f: f(), gather=lambda x: [x]
+        world=1,
+        local_world=1,
+        host_count=1,
+        host_index=0,
+        node_local_output=False,
+        shard_root=lambda path: path,
+        root=lambda f: f(),
+        all=lambda f: f(),
+        host_gather=lambda x: [x],
+        gather_hosts=lambda x: [x],
+        on_hosts=lambda f: f(),
     )
     config = {
         "zero_optimization": {
