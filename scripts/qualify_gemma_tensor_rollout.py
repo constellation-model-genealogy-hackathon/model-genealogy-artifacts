@@ -1,4 +1,4 @@
-"""Physical multi-GPU reference check of the released Gemma projection conventions."""
+"""Physical multi-GPU reference check of the Gemma and Llama projection conventions."""
 
 import argparse
 import json
@@ -9,7 +9,12 @@ from time import perf_counter
 
 import torch
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, Gemma4TextConfig, Gemma4UnifiedTextConfig
+from transformers import (
+    AutoModelForCausalLM,
+    Gemma4TextConfig,
+    Gemma4UnifiedTextConfig,
+    LlamaConfig,
+)
 
 from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
 from genealogy_artifacts.posttrain_tensor_rollout import tensor_partitions, tensor_views
@@ -57,7 +62,7 @@ def measure_allreduce(mesh, device, mib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-tp-size", type=int)
-    parser.add_argument("--family", choices=("31b", "12b"), default="31b")
+    parser.add_argument("--family", choices=("31b", "12b", "llama-70b"), default="31b")
     parser.add_argument("--hierarchical-weights", action="store_true")
     parser.add_argument("--cpu-parameter-shards", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -100,26 +105,41 @@ def main():
     torch.manual_seed(8102)
     # The 12B unified backbone replicates its single global KV head across TP
     # ranks. The 31B fixture also exercises partitioned global KV heads.
-    family = Gemma4UnifiedTextConfig if args.family == "12b" else Gemma4TextConfig
-    global_kv_heads = 1 if args.family == "12b" else 2
-    config = family(
-        vocab_size=192,
-        hidden_size=128,
-        intermediate_size=256,
-        num_hidden_layers=2,
-        num_attention_heads=8,
-        num_key_value_heads=4,
-        head_dim=256,
-        global_head_dim=512,
-        num_global_key_value_heads=global_kv_heads,
-        hidden_size_per_layer_input=0,
-        num_kv_shared_layers=0,
-        attention_k_eq_v=True,
-        final_logit_softcapping=2.0,
-        sliding_window=4,
-        layer_types=["sliding_attention", "full_attention"],
-        vocab_size_per_layer_input=192,
-    )
+    if args.family == "llama-70b":
+        # Preserve the released 64:8 GQA ratio, independent K and V, head
+        # dimension, and untied output head while reducing layers and MLP width.
+        config = LlamaConfig(
+            vocab_size=192,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=64,
+            num_key_value_heads=8,
+            head_dim=128,
+            max_position_embeddings=128,
+            tie_word_embeddings=False,
+        )
+    else:
+        family = Gemma4UnifiedTextConfig if args.family == "12b" else Gemma4TextConfig
+        global_kv_heads = 1 if args.family == "12b" else 2
+        config = family(
+            vocab_size=192,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            head_dim=256,
+            global_head_dim=512,
+            num_global_key_value_heads=global_kv_heads,
+            hidden_size_per_layer_input=0,
+            num_kv_shared_layers=0,
+            attention_k_eq_v=True,
+            final_logit_softcapping=2.0,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+            vocab_size_per_layer_input=192,
+        )
     with torch.no_grad():
         model = (
             AutoModelForCausalLM.from_config(config, attn_implementation="sdpa")
@@ -232,9 +252,13 @@ def main():
                         "rollout_replicas": world // size,
                         "cpu_parameter_shards": args.cpu_parameter_shards,
                         "by_rank": by_rank,
-                        "native_K_equals_V": True,
-                        "sliding_kv_heads": 4,
-                        "global_kv_heads": global_kv_heads,
+                        "native_K_equals_V": getattr(config, "attention_k_eq_v", False),
+                        "sliding_kv_heads": 4 if args.family != "llama-70b" else None,
+                        "global_kv_heads": getattr(
+                            config,
+                            "num_global_key_value_heads",
+                            config.num_key_value_heads,
+                        ),
                         "forced_decode_steps": len(forced),
                         "logits_max_abs": diff.abs().max().item(),
                         "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),

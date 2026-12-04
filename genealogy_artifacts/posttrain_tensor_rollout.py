@@ -1,4 +1,4 @@
-"""Tensor-parallel Gemma inference on the current ZeRO-3 BF16 partitions."""
+"""Tensor-parallel Gemma and Llama inference on the current ZeRO-3 BF16 partitions."""
 
 from contextlib import ExitStack, contextmanager
 from types import MethodType
@@ -10,21 +10,21 @@ from .posttrain_weights import GEMMA_TEXT
 
 
 def tensor_partitions(model, rank, world, *, shard_world=None):
-    if model.config.model_type not in GEMMA_TEXT or world < 2:
+    if model.config.model_type not in {*GEMMA_TEXT, "llama"} or world < 2:
         raise ValueError(
-            "Tensor-parallel rollout requires a distributed Gemma text policy"
+            "Tensor-parallel rollout requires a distributed Gemma or Llama text policy"
         )
     trainer_world = world if shard_world is None else shard_world
     heads = model.config.num_attention_heads
     if heads % world:
-        raise ValueError("Gemma query heads must divide evenly across rollout ranks")
+        raise ValueError("Policy query heads must divide evenly across rollout ranks")
     matrices, shared_kv, groups = [], [], []
     for layer in model.base_model.layers:
         attn, mlp = layer.self_attn, layer.mlp
         kv = heads // attn.num_key_value_groups
         if kv % world and world % kv:
             raise ValueError(
-                "Gemma KV heads must divide or replicate evenly across rollout ranks"
+                "Policy KV heads must divide or replicate evenly across rollout ranks"
             )
         groups.append((attn, (heads // world) // max(1, kv // world)))
         matrices.extend(
@@ -58,7 +58,7 @@ def tensor_partitions(model, rank, world, *, shard_world=None):
             or not p.ds_tensor.is_contiguous()
         ):
             raise ValueError(
-                "Expected an unbiased, evenly row-partitioned Gemma BF16 projection"
+                "Expected an unbiased, evenly row-partitioned BF16 projection"
             )
     matrix_ids = {id(linear.weight) for linear, _ in matrices}
     shared = [p for p in model.parameters() if id(p) not in matrix_ids]

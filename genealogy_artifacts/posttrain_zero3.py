@@ -417,7 +417,7 @@ def rollout_weight_context(engine, mesh, stage):
             )
             if torch.cuda.mem_get_info()[0] < required:
                 raise ValueError(
-                    "Insufficient free VRAM for tensor-parallel Gemma weights"
+                    "Insufficient free VRAM for tensor-parallel policy weights"
                 )
             return matrices, kv, groups, shared
 
