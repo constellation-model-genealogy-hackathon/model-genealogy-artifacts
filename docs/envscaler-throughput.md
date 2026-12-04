@@ -82,6 +82,7 @@ The four-H200 node costs $22.13037/hour including its qualification disk. The ta
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apertus 8B, 32 episodes/GPU per wave | 169.8, 213.2, 318.3 | 218.6 | 808 / 688 | 3.35% / 18.69% | 82.9 | 4.16 h | $91.97 |
 | Gemma 12B, native action parsing | 465.0 (one update) | 327.9 | 728 / 579 | 3.55% / 12.51% | 72.5 | 8.27 h | $182.96 |
+| Gemma 12B, sliced actions and verified 32-token drafts, four H200 NVLs | 355.9 (one update) | 327.9 | 957 / 742 | 5.32% / 16.45% | 120.5 | 6.33 h | $121.83 |
 
 Apertus generated 482,325 action tokens and completed 768 native resets and closes. The worker returned from eight calls to `reserve_bed`, with six on update 2 and two on update 3. The dedicated paired reservation probe verifies the resulting tool state. Gradient norms were 0.0916, 0.3641 and 0.1944. Update 3 completed after fixing the DeepSpeed timer capture error and exceeded the economic ceiling by 99.7 seconds. The last generation wave finished 168.6 seconds later on the slowest rank than on the fastest. In that rank's long-context waves, batches of nine or ten trajectories took 11.6–12.0 seconds for 55–150 decode steps. Smaller waves of seven below the previous fixed prefix-offload threshold took 1.0–2.6 seconds for 43–150 steps.
 
@@ -94,7 +95,7 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
 | Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | One full update from released IT weights took 465.0 s with native action parsing. The ceiling is 327.9 s. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | The four-H200 SXM update took 465.0 s. The optimized four-H200 NVL update took 355.9 s, 27.9 s above the 327.9 s ceiling. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
@@ -106,6 +107,10 @@ On the same eight native initial prompts, the released Gemma 12B policy emitted 
 The startup probe selected FlexAttention FA4 for 256-wide sliding policy scoring and FlexAttention Triton for 512-wide global scoring. The pinned FA4 kernel rejected width 512 on SM90. A response handed to the local action parser counts as an early dispatch. The worker's HTTP step counter measures executed submissions.
 
 A full 12B update using the native call parser completed all 256 resets and closes, submitted 1,780 native actions and reached 40 terminal outcomes, including 39 positive rewards. Twelve of the 32 groups supplied reward variance. The distributed update had gradient norm 5.76265. It generated 269,428 action tokens and scored 595,481 transcript tokens. Rollout took 370.21 s, scoring took 85.97 s and the optimizer took 5.52 s. The final generation wave finished at 153.93 s on the quickest rank and 367.90 s on the slowest. At the observed token workload, the 327.93 s budget requires 822 end-to-end generated tokens/s and 5.04% end-to-end parameter MFU. Holding scoring, optimizer and other overhead fixed gives a rollout target of 1,156 generated tokens/s. This update reached 579 and exceeded the ceiling by 137.12 s. Its 64-update projection uses one measurement. The 256-wide sliding scoring layers used FA4, and the 512-wide global scoring layers used FlexAttention Triton.
+
+On four H200 NVLs in Louisiana, the sliced scheduler, two retained prefix batches and 32-token batched verification completed a full update in **355.87 s**, a 23.5% reduction from the earlier 465.05 s observation. Both used the same released Gemma 12B weights and native call parser. The NVL update generated 263,937 tokens, completed 1,777 native calls and closed all 256 episodes. The verifier recorded 45 terminal replies, 43 positive rewards, 12 mixed groups and a gradient norm of 4.8611. Rollout took 275.69 s, scoring 76.23 s for 586,617 transcript tokens, and AdamW 3.59 s. The four replicas spent 201.2, 142.2, 275.3 and 146.5 s in rollout. The verifier stopped after the first timing miss. The remaining gap is 27.94 s, or a further 7.9% reduction. At this workload the target is 805 end-to-end generated tokens/s. Holding the other phases fixed gives a rollout target of 1,065 tokens/s.
+
+The NVL run cost $19.25694 per node-hour including disk. Its estimated cost across eight 64-update 12B continuations is $974.64 at this observed rate, excluding initialization, checkpointing, transfer and evaluation. Its MFU denominator uses 835.5 dense BF16 TFLOP/s per GPU. NVIDIA specifies 1,671 TFLOP/s with sparsity. Packed scoring selected FA4 for sliding head dimension 256 and FlexAttention Triton for global head dimension 512. [NVIDIA H200 specifications](https://www.nvidia.com/en-eu/data-center/h200/)
 
 A second H200 trial used native Gemma tool replies, opened 64 sessions per rank and decoded up to 32 at a time. The last four-rank trace at 10:19:55 UTC recorded 136,943 generated tokens, 945 worker calls and three terminal replies. The rental reached its authorized runtime limit during rollout. This trial has zero completed optimizer updates. Interleaving the 32-row waves also displaced the preceding turn’s prefix cache. On rank 0 the third wave took 6.0 s for 51 decode steps. The preceding trial’s second wave, with prefix reuse, took 3.5 s for 78 steps. The two trials sampled different continuations.
 
@@ -208,6 +213,8 @@ python scripts/benchmark_envscaler.py verify outputs/qualification/gemma \
   --template "$qual/qualification.yaml" --hourly 22.130372807 --bf16-tflops-per-gpu 989 \
   --action-format gemma_native_or_json --student "$STUDENT"
 ```
+
+The 355.87-second four-H200 NVL run used commit `cc172df`. In the four-worker Gemma command above, use `--gemma-sliding grouped --rollout-batch 32 --score-batch 8 --session-batch 64 --prefix-batches 2 --response-quantum 256 --lookup-backend batched --lookup-tokens 32`, keeping the `gemma_native_or_json` action format. Add `--stop-on-gate-miss` to the trainer command. Use `--hourly 19.2569444444 --bf16-tflops-per-gpu 835.5` for verification.
 
 To reproduce the two-B200 speed candidate, use two workers and `torchrun --nproc-per-node=2`. Add `--session-batch 64 --group-shard 4 --prefix-batches 2 --response-quantum 256 --lookup-backend batched --lookup-tokens 8` to the 12B fixture above. The four-B200 candidate uses four workers, the `gemma_native_dialogue` action format and two retained prefix batches for 12B or four for 31B. Its next comparison uses a 256-token slice and a 32-token batched draft. The verifier requires the action-format argument to match each trial. For B200 receipts, pass `--bf16-tflops-per-gpu 2250`.
 

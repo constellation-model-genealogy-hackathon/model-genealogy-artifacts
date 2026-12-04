@@ -1488,5 +1488,217 @@
         "native_terminal": 0
       }
     }
+  },
+  "gemma12_h200_nvl_full_update": {
+    "source_commit": "cc172df",
+    "hardware": "4x H200 NVL 141 GB, 600 W",
+    "hourly_compute_and_disk_usd": 19.256944444444446,
+    "dense_bf16_tflops_per_gpu": 835.5,
+    "action_format": "gemma_native_or_json",
+    "rollout_batch": 32,
+    "session_batch": 64,
+    "response_quantum": 256,
+    "prefix_batches": 2,
+    "lookup_tokens": 32,
+    "lookup_backend": "batched",
+    "score_pack_tokens": 16384,
+    "gate": {
+      "passed": false,
+      "planned_updates": 3,
+      "observed_updates": 1,
+      "student": "gemma-12b",
+      "action_format": "gemma_native_or_json",
+      "target_seconds": 409.9090587524046,
+      "margin": 0.2,
+      "cutoff_seconds": 327.92724700192366,
+      "weighted_end_to_end_action_tokens_per_second": 741.6696828742945,
+      "projected_training_hours_per_continuation": 6.326554046471138,
+      "projected_compute_and_disk_usd_per_continuation": 121.83009979766992,
+      "steps": [
+        {
+          "step": 1,
+          "seconds": 355.8686651140015,
+          "episodes_per_hour": 2589.7194396274485,
+          "generated_tokens_per_second": 957.3811292274644,
+          "action_tokens": 263937,
+          "end_to_end_action_tokens_per_second": 741.6696828742945,
+          "new_prefill_tokens": 630619,
+          "scoring_tokens": 586617,
+          "scoring_seconds": 76.23275188899424,
+          "rollout_seconds": 275.6864449720015,
+          "optimizer_seconds": 3.5851208759995643,
+          "scoring_tokens_per_second": 7695.078368077254,
+          "end_to_end_parameter_mfu": 0.053151612433367884,
+          "flop_parameters": 11907350272,
+          "scoring_parameter_mfu": 0.1645026813270844,
+          "mean_reward": 0.12026367187499999,
+          "mixed_reward_groups": 12,
+          "grad_norm": [
+            4.861122131347656
+          ],
+          "peak_allocated_gib": 120.49023485183716,
+          "estimated_compute_usd": 1.9035953093385922,
+          "checkpoint_staging_seconds": 0,
+          "valid_update": true,
+          "within_margin": false
+        }
+      ]
+    },
+    "packed_scoring_attention": {
+      "implementation": "FlexAttention",
+      "kernel_backend": "per_layer",
+      "kernel_family": "FlexAttention",
+      "flash_attn_4": "4.0.0b41",
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "transformers": "5.18.0.dev0",
+      "device": "NVIDIA H200 NVL",
+      "compute_capability": [
+        9,
+        0
+      ],
+      "block_size": [
+        128,
+        128
+      ],
+      "layers": {
+        "sliding_attention": {
+          "backend": "FLASH",
+          "head_dim": 256,
+          "query_heads": 16,
+          "kv_heads": 8,
+          "window": 1024,
+          "block_size": [
+            128,
+            64
+          ],
+          "rejected": {}
+        },
+        "full_attention": {
+          "backend": "TRITON",
+          "head_dim": 512,
+          "query_heads": 16,
+          "kv_heads": 1,
+          "window": null,
+          "block_size": [
+            128,
+            128
+          ],
+          "rejected": {
+            "FLASH": "AssertionError: (head_dim, head_dim_v)=(512, 512) is not supported on SM90. head_dim and head_dim_v must be between 8 and 256 and divisible by 8."
+          }
+        }
+      }
+    },
+    "worker_by_rank": [
+      {
+        "info": 4,
+        "reset": 64,
+        "step": 444,
+        "worker_invalid_actions": 15,
+        "terminal": 11,
+        "positive_terminal": 11,
+        "close": 64
+      },
+      {
+        "reset": 64,
+        "step": 673,
+        "worker_invalid_actions": 0,
+        "terminal": 28,
+        "positive_terminal": 27,
+        "close": 64
+      },
+      {
+        "reset": 64,
+        "step": 257,
+        "worker_invalid_actions": 0,
+        "terminal": 4,
+        "positive_terminal": 3,
+        "close": 64
+      },
+      {
+        "reset": 64,
+        "step": 403,
+        "worker_invalid_actions": 5,
+        "terminal": 2,
+        "positive_terminal": 2,
+        "close": 64
+      }
+    ],
+    "rollout_by_rank": [
+      {
+        "environment_phase_seconds": 5.258476012997562,
+        "episodes": 64,
+        "early_tool_dispatches": 1198,
+        "local_rollout_seconds": 201.22046010600752,
+        "prefill_tokens_computed": 121147,
+        "prefix_tokens_reused": 5034328,
+        "prefix_kv_offloads": 0,
+        "prefix_kv_offload_bytes": 0,
+        "decode_token_slots": 83999,
+        "decode_graph_captures": 45,
+        "decode_graph_capture_seconds": 13.52207211300265,
+        "prompt_lookup_responses": 31,
+        "prompt_lookup_tokens": 5660,
+        "prompt_lookup_seconds": 14.979741913048201,
+        "prompt_lookup_forwards": 331,
+        "prompt_lookup_proposed": 7797,
+        "prompt_lookup_accepted": 5329
+      },
+      {
+        "environment_phase_seconds": 5.000312304997351,
+        "episodes": 64,
+        "early_tool_dispatches": 1027,
+        "local_rollout_seconds": 142.2033879679948,
+        "prefill_tokens_computed": 102314,
+        "prefix_tokens_reused": 4170075,
+        "prefix_kv_offloads": 0,
+        "prefix_kv_offload_bytes": 0,
+        "decode_token_slots": 67878,
+        "decode_graph_captures": 28,
+        "decode_graph_capture_seconds": 7.29594119497051,
+        "prompt_lookup_responses": 4,
+        "prompt_lookup_tokens": 448,
+        "prompt_lookup_seconds": 1.883080337982392,
+        "prompt_lookup_forwards": 30,
+        "prompt_lookup_proposed": 628,
+        "prompt_lookup_accepted": 418
+      },
+      {
+        "environment_phase_seconds": 5.489770104017225,
+        "episodes": 64,
+        "early_tool_dispatches": 1329,
+        "local_rollout_seconds": 275.2978546929953,
+        "prefill_tokens_computed": 291728,
+        "prefix_tokens_reused": 4797852,
+        "prefix_kv_offloads": 2,
+        "prefix_kv_offload_bytes": 33206861824,
+        "decode_token_slots": 100099,
+        "decode_graph_captures": 38,
+        "decode_graph_capture_seconds": 13.197517063061241,
+        "prompt_lookup_responses": 30,
+        "prompt_lookup_tokens": 5762,
+        "prompt_lookup_seconds": 10.4412892999826,
+        "prompt_lookup_forwards": 227,
+        "prompt_lookup_proposed": 5745,
+        "prompt_lookup_accepted": 5535
+      },
+      {
+        "environment_phase_seconds": 4.991982158011524,
+        "episodes": 64,
+        "early_tool_dispatches": 1375,
+        "local_rollout_seconds": 146.452280522004,
+        "prefill_tokens_computed": 115430,
+        "prefix_tokens_reused": 4839216,
+        "prefix_kv_offloads": 0,
+        "prefix_kv_offload_bytes": 0,
+        "decode_token_slots": 78400,
+        "decode_graph_captures": 19,
+        "decode_graph_capture_seconds": 5.018627091980306,
+        "prompt_lookup_responses": 0,
+        "prompt_lookup_tokens": 0,
+        "prompt_lookup_seconds": 0.0
+      }
+    ]
   }
 }
