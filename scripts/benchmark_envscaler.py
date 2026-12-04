@@ -376,6 +376,16 @@ def benchmark(args):
                     policy_seed=seed,
                     rollout_wall_seconds=perf_counter() - started,
                     replicas=controller.replica_metrics,
+                    episode_shapes=[
+                        (
+                            *divmod(i, spec["samples_per_prompt"]),
+                            len(row.tokens),
+                            sum(row.mask),
+                        )
+                        for i, row in enumerate(trajectories)
+                    ]
+                    if getattr(args, "trace_scoring_rounds", False)
+                    else None,
                 )
             return trajectories
 
@@ -434,6 +444,11 @@ def benchmark(args):
             "transcript_positions_by_pack": positions,
             "dummy_rounds": info[4] - len(minibatches),
         }
+        if getattr(args, "trace_scoring_rounds", False):
+            local_plan["scored_episode_shapes_by_pack"] = [
+                [(len(item.tokens), sum(item.mask)) for item, _ in pack]
+                for pack in minibatches
+            ]
         # Preserve a scalar handoff even when qualification is recalled in backward.
         emit(
             "scoring_start",
