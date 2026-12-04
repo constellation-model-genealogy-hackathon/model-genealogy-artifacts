@@ -34,6 +34,19 @@ One H200 replayed a 1,024-token prefix followed by the same 128 forced tokens pe
 
 The selection requires relative L2 at most 2.5% and at least 90% matching final argmax rows at every width. Within those bounds, split must improve widths 16 and 32 by at least 3% and regress widths 1 and 8 by at most 3%. Gemma 12B uses grouped sliding attention for the normal trainer.
 
+## Gemma 12B prefill and KV measurements
+
+One H200 NVL ran the pinned BF16 release with one fresh 1,536-token prompt and a 64-token suffix on every cached 3,072-token prompt. The table reports medians of two timed repetitions after warmup.
+
+| Rows | Single / grouped prefill | Allocated GiB, single / grouped | Padded tokens, single / grouped | Relative logit L2 | Matching top tokens |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1.899 / 0.345 s | 44.9 / 34.4 | 24,576 / 2,496 | 1.92% | 16/16 |
+| 32 | 3.725 / 0.487 s | 67.0 / 46.0 | 49,152 / 3,520 | 2.25% | 32/32 |
+
+At 32 rows, gathering terminal hidden states reduced the output-head positions from 1,024 to 32. The full cached suffix took 0.566 s versus 0.570 s, with identical logits. Copying KV into contiguous portions of the ring reduced the all-layer fill from 24.14 to 7.85 ms at width 16 and from 29.03 to 15.14 ms at width 32. Every live KV value matched bitwise. In a separate forced-repetition control, three 225-token responses improved from 143.7 to 199.4 tokens/s when all three rows could use target-verified drafts.
+
+The free Engaging B200 completed the attention microbenchmark at widths 1, 8 and 32. At width 32 in the 256-dimensional sliding geometry with 16 query heads, 8 KV heads and 1,024 keys, BF16 split attention took 0.076 ms and FP8 KV took 0.117 ms. The measured relative L2 errors were 0.10% and 3.14%, respectively. The qualification uses BF16. The measurement file contains the mode, geometry, median and numerical difference for every comparison.
+
 ## Four-H200 Apertus measurements
 
 The runs below started from the released BF16 Apertus 1.5 8B text weights. The first update uses the same prompt schedule and sampling configuration in each measurement. Numerically different attention kernels can change the sampled actions, episode durations and number of groups contributing gradients. The qualification rental costs $21.80395 per node-hour including disk.
@@ -73,6 +86,20 @@ python scripts/qualify_envscaler_reservation.py check "$released" \
 ```
 
 For the repaired-worker GPU gate, tunnel the trainer’s port 18869 to this worker’s port 19879 and pass `--template "$qual/qualification.yaml"` to both `fixture` and `verify`. The qualification template changes only the RL worker fingerprint in the source recipe.
+
+## Private image-verifier qualification
+
+The original native checker raised a missing-key exception after a legal upload created an image that the initial state did not contain. A separately pinned private copy treats a newly created eligible image as initially unrestricted. The original checklist still decides whether the final metadata satisfies the criterion. The task manifest and environment implementation have the same digests as the reservation qualification.
+
+All 50 tasks in the affected environment and one task from each of the other 33 environments matched their original reset responses and unchanged-state terminal rewards. On the affected task, a new image without the note earned 0.0000 and one with the note earned 0.0909. When uploaded with the restricted flag, the corresponding rewards were 0.0909 and 0.1818. Each pair differs by one of the 11 native checks. Separate runs of the pinned predicate confirmed the expected behavior for existing restricted and unrestricted images.
+
+```bash
+PYTHONPATH=. python scripts/qualify_envscaler_image.py "$qual/rl-bundle" \
+  --prepare "$image_qual" --template "$qual/qualification.yaml"
+# Run a second pinned worker with --bundle "$image_qual/rl-bundle".
+PYTHONPATH=. python scripts/qualify_envscaler_image.py "$qual/rl-bundle" \
+  --worker http://127.0.0.1:18869 --repaired-worker http://127.0.0.1:18870
+```
 
 ## Consecutive native updates on the repaired worker
 
@@ -161,6 +188,8 @@ The local suite covering grouped decode, Gemma replay, native dialogue, native s
 Vast confirmed removal of the second four-H200 rental at 10:20 UTC. Posted charges across both RL rentals totaled **$61.01 of the $200 budget** at that check. The second rental accounted for $35.062, including $33.523 in compute, $1.085 in disk and $0.454 in transfer. The earlier SFT qualification used a separate $40.544. Engaging allocations have zero rental cost.
 
 At 11:01 UTC, Vast had posted $70.724 for the three released RL nodes ($25.948, $35.062 and $9.714). A separate one-H200 fixed-work qualification was admitted at $3.4903/hour, with a maximum of 25 minutes and $0.35 of metered transfer. Its maximum additional spend is $1.805. The overall RL qualification authorization is $200.
+
+The one-H200 comparison completed and the node was released after 9 minutes. At 15:54 UTC, the four closed RL rentals totaled $71.262 posted. The conservative estimate from runtime and transfer was $71.318. The follow-up four-H200 NVL trial was admitted at $21.5486/hour with $47.0619/hour combined. Its 90-minute runtime and $4.25 transfer limit bound its additional cost to $36.573.
 
 ## Reproduction
 
