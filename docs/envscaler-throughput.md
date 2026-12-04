@@ -596,3 +596,5 @@ For 31B, the previous complete update generated 436,900 actions and scored 1,211
 | 9.19% | 153.48 s | 252.29 s | 1,732 |
 | 15.00% | 94.03 s | 311.74 s | 1,401 |
 | 20.00% | 70.52 s | 335.25 s | 1,303 |
+
+The qualification fixture accepts `--overlap-zero3-comm` to overlap parameter prefetch and FP32 gradient reductions on the full training world during scoring. DeepSpeed prefetches up to 50 million BF16 elements plus the last module in a bucket. The pinned 31B geometry gives an estimated transient collective workspace of 13.22 GiB/rank with the original settings and 26.53 GiB/rank with overlap. The trainer checks the corresponding workspace before initialization. The option leaves the loss, advantages, FP32 reduction and optimizer schedule identical. A CPU test loaded both configurations into the pinned DeepSpeed parser and verified the buffer estimates. Both the throughput and peak memory with overlap still require a full GPU update.
