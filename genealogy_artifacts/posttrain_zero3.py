@@ -221,6 +221,13 @@ def rollout_weight_context(engine, mesh, stage):
     return gathered_rollout(engine)
 
 
+def task_on_replica(task, rank):
+    if not task.agent or not task.agent.get("replica_urls"):
+        return task
+    urls = [task.agent["url"], *task.agent["replica_urls"]]
+    return replace(task, agent={**task.agent, "url": urls[rank % len(urls)]})
+
+
 class CollectiveRollouts:
     def __init__(self, mesh, model, tokenizer, template_date):
         self.mesh = mesh
@@ -270,6 +277,7 @@ class CollectiveRollouts:
         else:
             shards = None
         offset, tasks = mesh.scatter(shards)
+        tasks = [task_on_replica(task, mesh.rank) for task in tasks]
 
         def local_rollouts():
             metrics = {"environment_phase_seconds": 0.0, "episodes": len(tasks)}
@@ -292,6 +300,7 @@ class CollectiveRollouts:
                 sampler = GraphSampler(
                     stops,
                     pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
+                    split_sliding=spec.get("rollout_sliding_attention") == "split",
                 )
             items = rollout(
                 self.model,

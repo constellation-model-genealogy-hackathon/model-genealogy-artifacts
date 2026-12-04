@@ -601,6 +601,11 @@ def load_source(
             [],
             agent={
                 "url": source["url"],
+                **(
+                    {"replica_urls": source["replica_urls"]}
+                    if source.get("replica_urls")
+                    else {}
+                ),
                 "timeout": source.get("timeout", 30),
                 "max_turns": source.get("max_turns", 8),
                 "max_observation_tokens": source.get("max_observation_tokens", 512),

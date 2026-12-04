@@ -62,6 +62,7 @@ SOURCES = {
             "partition",
             "manifest_sha256",
             "worker_sha256",
+            "replica_urls",
         ),
     ),
 }
@@ -136,7 +137,11 @@ def validate_stage(step, datasets):
         ),
         COMMON.keys()
         | {"evaluate_at", "export_at"}
-        | (RL.keys() if rl else {"batch_sizes", "final_draw_targets"}),
+        | (
+            RL.keys() | {"rollout_sliding_attention"}
+            if rl
+            else {"batch_sizes", "final_draw_targets"}
+        ),
         scope="stage",
     )
     if not isinstance(step["name"], str) or not NAME.fullmatch(step["name"]):
@@ -224,6 +229,13 @@ def validate_stage(step, datasets):
             and step["rollout_backend"] != "replicated_envscaler"
         ):
             raise ValueError("CUDA graph decoding requires replicated_envscaler")
+        if "rollout_sliding_attention" in step and (
+            step["rollout_decode"] == "transformers"
+            or step["rollout_sliding_attention"] not in ("grouped", "split")
+        ):
+            raise ValueError(
+                "Rollout sliding attention requires grouped or split CUDA graph decode"
+            )
         # Preserve the recipe digest for existing decoding settings.
         if step["rollout_decode"] == "transformers":
             del step["rollout_decode"]
@@ -350,9 +362,22 @@ def read_posttrain_recipe(path):
                 raise ValueError(
                     f"{name} requires a pinned EnvScaler partition and worker"
                 )
-            url = urlsplit(source["url"])
-            if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username:
-                raise ValueError(f"{name}.url must refer to the local EnvScaler worker")
+            replicas = source.get("replica_urls", [])
+            if not isinstance(replicas, list) or any(
+                not isinstance(url, str) for url in replicas
+            ):
+                raise ValueError(f"{name}.replica_urls must be a list of worker URLs")
+            if replicas and "worker_sha256" not in source:
+                raise ValueError(f"{name} needs a worker fingerprint for replicas")
+            urls = [source["url"], *replicas]
+            if len(set(urls)) != len(urls):
+                raise ValueError(f"{name} has duplicate EnvScaler worker URLs")
+            for endpoint in urls:
+                url = urlsplit(endpoint)
+                if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username:
+                    raise ValueError(
+                        f"{name}.url must refer to the local EnvScaler worker"
+                    )
             for option in ("max_turns", "max_observation_tokens"):
                 if option in source:
                     integer(source[option], f"{name}.{option}")

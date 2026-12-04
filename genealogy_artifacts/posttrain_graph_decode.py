@@ -5,11 +5,37 @@ from time import perf_counter
 
 import torch
 import torch.nn.functional as F
+from transformers.generation.logits_process import (
+    LogitsProcessorList,
+    SuppressTokensLogitsProcessor,
+)
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from .posttrain_prefill import PromptPrefill
 from .posttrain_rollouts import sample, trim_responses
 from .posttrain_weights import GEMMA_TEXT
+
+
+class SparseSuppression:
+    """Apply a fixed native suppression list using indexed columns."""
+
+    def __init__(self, processor, vocab_size, device):
+        ids = processor.suppress_tokens.to(device)
+        self.ids = ids[(ids >= 0) & (ids < vocab_size)]
+
+    def __call__(self, input_ids, scores):
+        return scores.index_fill(-1, self.ids, -torch.inf)
+
+
+def prepare_logits_processors(processors, logits):
+    if type(processors) is not LogitsProcessorList:
+        return processors
+    return LogitsProcessorList(
+        SparseSuppression(p, logits.size(-1), logits.device)
+        if type(p) is SuppressTokensLogitsProcessor
+        else p
+        for p in processors
+    )
 
 
 def grouped_decode_attention(
@@ -91,7 +117,7 @@ class DecodeCache:
 
 
 class DecodeGraph:
-    def __init__(self, model, past, batch, capacity):
+    def __init__(self, model, past, batch, capacity, *, split_sliding=False):
         self.cache = DecodeCache(past, batch, capacity, model.device)
         self.ids = torch.zeros((batch, 1), dtype=torch.long, device=model.device)
         self.starts = torch.zeros_like(self.ids)
@@ -128,7 +154,10 @@ class DecodeGraph:
         def decode_attention(
             module, query, key, value, attention_mask, *, scaling, dropout=0, **kwargs
         ):
-            if query.dtype == torch.bfloat16 and key.size(-1) == 512:
+            use_split = key.size(-1) == 512 or (
+                split_sliding and module.layer_type == "sliding_attention"
+            )
+            if query.dtype == torch.bfloat16 and use_split:
                 from .posttrain_decode_kernel import split_decode
 
                 return split_decode(query, key, value, attention_mask, scaling), None
@@ -188,9 +217,10 @@ class DecodeGraph:
 class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
 
-    def __init__(self, stops, *, pipeline_tools=False):
+    def __init__(self, stops, *, pipeline_tools=False, split_sliding=False):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
+        self.split_sliding = split_sliding
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -211,6 +241,8 @@ class GraphSampler:
             raise ValueError(
                 f"Unqualified graph rollout model: {model.config.model_type}"
             )
+        if self.split_sliding and model.config.model_type not in GEMMA_TEXT:
+            raise ValueError("Sliding split-K rollout requires a Gemma text policy")
         unique = {}
         inverse = [unique.setdefault(tuple(row), len(unique)) for row in prompts]
         self.unique = list(unique)
@@ -244,6 +276,7 @@ class GraphSampler:
         )
         indices = torch.tensor(self.indices, device=model.device)
         logits = unique_logits.index_select(0, indices)
+        logits_processor = prepare_logits_processors(logits_processor, logits)
         unique_lengths = torch.tensor(list(map(len, self.unique)), device=model.device)
         active = torch.ones(input_ids.size(0), dtype=torch.bool, device=model.device)
         end = generation_config.max_length
@@ -312,13 +345,19 @@ class GraphSampler:
                     graph.starts.copy_(starts)
             self.metrics["decode_token_slots"] += graph.ids.size(0)
             current = graph.replay(chosen.index_select(0, live_rows), slot)
-            logits.index_copy_(0, live_rows, current)
+            if live_rows.numel() == input_ids.size(0):
+                # Live rows retain their original order until the first compact.
+                logits = current
+            else:
+                logits.index_copy_(0, live_rows, current)
 
         return sequences[:, : slot + 1]
 
     def capture(self, model, past, batch, capacity):
         started = perf_counter()
-        graph = DecodeGraph(model, past, batch, capacity)
+        graph = DecodeGraph(
+            model, past, batch, capacity, split_sliding=self.split_sliding
+        )
         self.metrics["decode_graph_captures"] += 1
         self.metrics["decode_graph_capture_seconds"] += perf_counter() - started
         return graph

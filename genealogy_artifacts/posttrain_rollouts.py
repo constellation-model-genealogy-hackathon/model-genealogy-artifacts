@@ -5,6 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from threading import Lock, local
 from time import perf_counter
 
 import requests
@@ -204,14 +205,16 @@ def environment_contracts(datasets, recorded=None):
         for source in datasets.values():
             if source["kind"] != "envscaler":
                 continue
-            url = source["url"]
-            if url not in workers:
-                workers[url] = request_worker(client, {"timeout": 15, **source}, "info")
-            if (
-                "worker_sha256" in source
-                and identity(workers[url]) != source["worker_sha256"]
-            ):
-                raise ValueError(f"EnvScaler worker fingerprint mismatch for {url}")
+            for url in (source["url"], *source.get("replica_urls", ())):
+                if url not in workers:
+                    workers[url] = request_worker(
+                        client, {"timeout": 15, **source, "url": url}, "info"
+                    )
+                if (
+                    "worker_sha256" in source
+                    and identity(workers[url]) != source["worker_sha256"]
+                ):
+                    raise ValueError(f"EnvScaler worker fingerprint mismatch for {url}")
     return workers
 
 
@@ -320,6 +323,24 @@ def rollout_batches(tasks, spec):
             yield indices[start : start + width]
 
 
+class WorkerConnections:
+    """Reuse a native HTTP connection per executor thread across episodes and turns."""
+
+    def __init__(self, lifetime):
+        self.lifetime = lifetime
+        self.threads = local()
+        self.lock = Lock()
+
+    def post(self, *args, **kwargs):
+        if not hasattr(self.threads, "client"):
+            client = requests.Session()
+            client.trust_env = False
+            with self.lock:
+                self.lifetime.callback(client.close)
+            self.threads.client = client
+        return self.threads.client.post(*args, **kwargs)
+
+
 def pipelined_turn(sampler, generate, group, advance, pool, timings):
     """Start independent native turns as their EOS rows finish decoding."""
     pending = {}
@@ -372,16 +393,22 @@ def rollout(
     advance = adapter.advance if adapter else stop_or_advance
     context = spec["context"]
     result = [None] * len(tasks)
-    with requests.Session() as client:
+    parallel = spec.get("rollout_backend") == "replicated_envscaler"
+    pipelined = (
+        parallel and getattr(sampler, "pipeline_tools", False) and len(tasks) > 1
+    )
+    with ExitStack() as lifetime:
+        client = lifetime.enter_context(requests.Session())
         client.trust_env = False
+        shared_pool = None
+        if pipelined:
+            client = WorkerConnections(lifetime.enter_context(ExitStack()))
+            shared_pool = lifetime.enter_context(ThreadPoolExecutor(min(len(tasks), 8)))
         for indices in rollout_batches(tasks, spec):
             with ExitStack() as stack:
-                parallel = spec.get("rollout_backend") == "replicated_envscaler"
-                pool = (
-                    stack.enter_context(ThreadPoolExecutor(min(len(indices), 8)))
-                    if parallel and len(indices) > 1
-                    else None
-                )
+                pool = shared_pool
+                if pool is None and parallel and len(indices) > 1:
+                    pool = stack.enter_context(ThreadPoolExecutor(min(len(indices), 8)))
 
                 def ordered(function, values):
                     start = perf_counter()
@@ -406,7 +433,7 @@ def rollout(
 
                 def begin(i):
                     local = client
-                    if pool:
+                    if pool and not pipelined:
                         local = episode_stacks[i].enter_context(requests.Session())
                         local.trust_env = False
                     item = initialize(

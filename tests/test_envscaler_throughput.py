@@ -502,3 +502,141 @@ def test_gathered_rollout_restores_only_zero_hooks_even_on_error(monkeypatch):
     assert invoked == ["timer", "coordinator", "user", "fetch", "epilogue", "release"]
     for handle in (timer, root, user, fetch, epilogue, release):
         handle.remove()
+
+
+def test_replicated_native_worker_identity_and_sticky_episode_routing(monkeypatch):
+    from genealogy_artifacts import posttrain_rollouts
+    from genealogy_artifacts.posttrain_zero3 import task_on_replica
+    from genealogy_artifacts.recipe import identity
+
+    urls = ["http://127.0.0.1:18869", "http://127.0.0.1:18870"]
+    info = {"image": "immutable-image", "bundle": "immutable-bundle"}
+    observed = {url: info for url in urls}
+    source = dict(
+        kind="envscaler",
+        url=urls[0],
+        replica_urls=urls[1:],
+        worker_sha256=identity(info),
+    )
+    monkeypatch.setattr(
+        posttrain_rollouts,
+        "request_worker",
+        lambda client, agent, method: observed[agent["url"]],
+    )
+    assert posttrain_rollouts.environment_contracts({"rl": source}) == observed
+    task = Task("task", [], agent=source)
+    assert [task_on_replica(task, rank).agent["url"] for rank in range(4)] == urls * 2
+    assert task.agent["url"] == urls[0]
+    single = Task("single", [], agent={"url": urls[0]})
+    assert task_on_replica(single, 1) is single
+    observed[urls[1]] = {"image": "different"}
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        posttrain_rollouts.environment_contracts({"rl": source})
+
+
+def test_sparse_native_suppression_preserves_scores_order_and_sampling_rng():
+    from transformers.generation.logits_process import (
+        LogitsProcessorList,
+        SuppressTokensLogitsProcessor,
+        TemperatureLogitsWarper,
+    )
+
+    from genealogy_artifacts.posttrain_graph_decode import prepare_logits_processors
+
+    native = LogitsProcessorList(
+        [
+            TemperatureLogitsWarper(0.8),
+            SuppressTokensLogitsProcessor([-1, 2, 2, 10, 100]),
+        ]
+    )
+    x = torch.randn(4, 64)
+    ids = torch.tensor([[1], [2], [3], [4]])
+    optimized = prepare_logits_processors(native, x)
+    torch.testing.assert_close(optimized(ids, x), native(ids, x), rtol=0, atol=0)
+    for processors in (native, optimized):
+        torch.manual_seed(19)
+        draws = torch.multinomial(processors(ids, x).softmax(-1), 1)
+        if processors is native:
+            expected = draws
+        else:
+            assert torch.equal(draws, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 graph replay")
+@pytest.mark.parametrize("family", (Gemma4TextConfig, Gemma4UnifiedTextConfig))
+@torch.no_grad()
+def test_bf16_sliding_split_replay_preserves_native_gemma_logits(family):
+    from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    prompts = [[3, 7, 9, 6, 5], [4, 12, 6]]
+    ids, mask = padded(prompts, 0, model.device, left=True)
+    pos = (mask.cumsum(-1) - 1).clamp(min=0)
+    past = model(
+        input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=True
+    ).past_key_values
+    graph = DecodeGraph(model, past, 2, 32, split_sliding=True)
+    graph.cache.fill(past, torch.arange(2, device=model.device), ids.size(1))
+    graph.starts.copy_((ids.size(1) - mask.sum(1))[:, None])
+    for i in range(6):
+        next_ids = [21 + i, 12 - i]
+        for prompt, token in zip(prompts, next_ids, strict=True):
+            prompt.append(token)
+        _, valid = padded(prompts, 0, model.device, left=True)
+        tokens = torch.tensor(next_ids, device=model.device)
+        # Use the native incremental rollout as the BF16 reference. A full
+        # transcript forward uses different GEMM shapes even with native SDPA.
+        native = model(
+            input_ids=tokens[:, None],
+            attention_mask=valid,
+            position_ids=(valid.sum(-1) - 1)[:, None],
+            past_key_values=past,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        past = native.past_key_values
+        ref = native.logits[:, -1]
+        result = graph.replay(tokens, ids.size(1) + i)
+        torch.testing.assert_close(result, ref, rtol=0.03, atol=0.006)
+
+
+def test_pipelined_http_connections_stay_on_one_thread_and_close_after_executor(
+    monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from threading import Barrier, get_ident
+
+    from genealogy_artifacts import posttrain_rollouts as rollouts
+
+    created = []
+    issued = []
+    closed = []
+    barrier = Barrier(2)
+
+    class Connection:
+        def __init__(self):
+            self.thread = get_ident()
+            created.append(self)
+
+        def post(self, url, **kwargs):
+            assert get_ident() == self.thread and self.trust_env is False
+            issued.append((self, kwargs["json"]["session"]))
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(rollouts.requests, "Session", Connection)
+    with ExitStack() as lifetime:
+        clients = rollouts.WorkerConnections(lifetime)
+        with ThreadPoolExecutor(2) as workers:
+
+            def send(index):
+                barrier.wait(5)
+                clients.post("loopback", json={"session": index})
+
+            for wave in ((0, 1), (2, 3)):
+                list(workers.map(send, wave))
+            assert not closed
+    assert len(created) == 2 and set(closed) == set(created)
+    assert sorted(session for _, session in issued) == list(range(4))

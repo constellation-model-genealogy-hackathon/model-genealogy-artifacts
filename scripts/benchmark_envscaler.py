@@ -67,6 +67,8 @@ def fixture(args):
     source.update(
         path=str(args.manifest.resolve()), url=args.worker, max_turns=args.turns
     )
+    if args.worker_replica:
+        source["replica_urls"] = args.worker_replica
     recipe["model"]["checkpoint"] = str(args.checkpoint.resolve())
     recipe["datasets"] = {"rl": source}
     recipe.pop("evaluations", None)
@@ -81,6 +83,8 @@ def fixture(args):
         export_at=[args.checkpoint_at] if args.checkpoint_at is not None else [],
         checkpoint_every=1,
     )
+    if args.gemma_sliding is not None:
+        stage["rollout_sliding_attention"] = args.gemma_sliding
     if args.rollout_batch is not None:
         if args.rollout_batch <= 0:
             raise ValueError("The per-replica rollout batch must be positive")
@@ -190,7 +194,16 @@ def benchmark(args):
         workers = mesh.gather(dict(calls))
 
         def record():
-            row = {**entry, "worker_by_rank": workers}
+            parameters = sum(
+                parameter.ds_numel for parameter in engine.module.parameters()
+            )
+            row = {
+                **entry,
+                "worker_by_rank": workers,
+                "model_type": engine.module.config.model_type,
+                "text_parameters": parameters,
+                "gpu_count": mesh.world,
+            }
             (args.out / f"step-{entry['step']:03d}.json").write_text(
                 json.dumps(row, indent=2) + "\n"
             )
@@ -230,6 +243,12 @@ def benchmark(args):
 
 
 def verify(args):
+    if args.flop_parameters is not None and args.flop_parameters <= 0:
+        raise ValueError("The FLOP parameter count must be positive")
+    if args.bf16_tflops_per_gpu is not None and (
+        not math.isfinite(args.bf16_tflops_per_gpu) or args.bf16_tflops_per_gpu <= 0
+    ):
+        raise ValueError("The BF16 hardware peak must be positive and finite")
     recipe = yaml.safe_load(args.run.with_suffix(".yaml").read_text())
     (stage,) = recipe["stages"]
     source = recipe["datasets"]["rl"]
@@ -245,6 +264,7 @@ def verify(args):
         "logprob_backend",
         "rollout_backend",
         "rollout_decode",
+        "rollout_sliding_attention",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -254,7 +274,7 @@ def verify(args):
         if stage.get(key) != expected.get(key):
             raise ValueError(f"Gate stage differs from training at {key}")
     original_source = approved["datasets"]["rl"]
-    for key in (set(source) | set(original_source)) - {"url", "path"}:
+    for key in (set(source) | set(original_source)) - {"url", "path", "replica_urls"}:
         if source.get(key) != original_source.get(key):
             raise ValueError(f"Gate source differs from the approved worker at {key}")
     student = args.student
@@ -302,13 +322,51 @@ def verify(args):
             and sum(w.get("close", 0) for w in workers) == expected_episodes
             and sum(w.get("step", 0) for w in workers) > 0
         )
+        scoring_tokens = step["update_tokens"]
+        rank_metrics = step.get("rollout_by_rank", [])
+        prefill = (
+            sum(r["prefill_tokens_computed"] for r in rank_metrics)
+            if rank_metrics
+            and all("prefill_tokens_computed" in r for r in rank_metrics)
+            else None
+        )
+        # Dense 2P inference / 6P scoring approximation. Sparse expert policies
+        # require an explicit active-parameter convention for the same estimate.
+        parameters = args.flop_parameters
+        if parameters is None and step.get("model_type") != "gpt_oss":
+            parameters = step.get("text_parameters")
+        peak = None
+        if parameters and args.bf16_tflops_per_gpu:
+            peak = len(workers) * args.bf16_tflops_per_gpu * 1e12
+        generated = data["generated_tokens"]
         rows.append(
             dict(
                 step=i,
                 seconds=seconds,
                 episodes_per_hour=3600 * expected_episodes / seconds,
                 generated_tokens_per_second=step["generated_tokens_per_second"],
-                action_tokens=data["generated_tokens"],
+                action_tokens=generated,
+                end_to_end_action_tokens_per_second=generated / seconds,
+                new_prefill_tokens=prefill,
+                scoring_tokens=scoring_tokens,
+                scoring_seconds=step["backward_seconds"],
+                rollout_seconds=step["generation_seconds"],
+                optimizer_seconds=step["optimizer_seconds"],
+                scoring_tokens_per_second=scoring_tokens / step["backward_seconds"]
+                if step["backward_seconds"]
+                else None,
+                end_to_end_parameter_mfu=2
+                * parameters
+                * (prefill + generated + 3 * scoring_tokens)
+                / (seconds * peak)
+                if peak and prefill is not None
+                else None,
+                scoring_parameter_mfu=6
+                * parameters
+                * scoring_tokens
+                / (step["backward_seconds"] * peak)
+                if peak and step["backward_seconds"]
+                else None,
                 mean_reward=data["reward_sum"] / expected_episodes,
                 mixed_reward_groups=data["mixed_reward_groups"],
                 grad_norm=norm,
@@ -325,12 +383,22 @@ def verify(args):
             )
         )
     passed = all(row["valid_update"] and row["within_margin"] for row in rows)
+    measured_seconds = sum(row["seconds"] for row in rows)
+    projected_hours = expected["steps"] * measured_seconds / (3600 * len(rows))
     result = {
         "passed": passed,
         "student": student,
         "target_seconds": target,
         "margin": args.margin,
         "cutoff_seconds": cutoff,
+        "weighted_end_to_end_action_tokens_per_second": sum(
+            row["action_tokens"] for row in rows
+        )
+        / measured_seconds,
+        "projected_training_hours_per_continuation": projected_hours,
+        "projected_compute_and_disk_usd_per_continuation": (
+            args.hourly * projected_hours if args.hourly is not None else None
+        ),
         "steps": rows,
     }
     print(json.dumps(result, indent=2))
@@ -353,6 +421,7 @@ def kernels(args):
     for heads, kv_heads, length, dim in [
         (32, 8, 4096, 128),
         (16, 8, 1024, 256),
+        (32, 16, 1024, 256),
         (16, 1, 4096, 512),
         (32, 4, 4096, 512),
     ]:
@@ -509,6 +578,11 @@ def main():
     )
     f.add_argument("--worker", default="http://127.0.0.1:18869")
     f.add_argument(
+        "--worker-replica",
+        action="append",
+        help="Additional loopback endpoint serving the identical pinned worker",
+    )
+    f.add_argument(
         "--backend",
         choices=("replicated_envscaler", "gathered_transformers"),
         default="replicated_envscaler",
@@ -520,6 +594,11 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--gemma-sliding",
+        choices=("grouped", "split"),
+        help="BF16 decoder kernel for Gemma sliding attention",
+    )
     f.add_argument(
         "--rollout-batch",
         type=int,
@@ -543,6 +622,16 @@ def main():
         help="Stop the next rollout once both midpoint artifacts are durable",
     )
     check = sub.add_parser("verify")
+    check.add_argument(
+        "--bf16-tflops-per-gpu",
+        type=float,
+        help="Dense BF16 hardware peak per GPU for the parameter MFU estimate",
+    )
+    check.add_argument(
+        "--flop-parameters",
+        type=int,
+        help="Active parameter count for a sparse model or an older timing receipt",
+    )
     check.add_argument("run", type=Path)
     check.add_argument(
         "--template", type=Path, default=Path("configs/distillation/rl/envscaler.yaml")

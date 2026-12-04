@@ -79,6 +79,14 @@ The optimized ZeRO-3 path gathers the current BF16 policy once per rollout updat
 
 The decoder reuses prompt-prefix KV across tool turns and graphs single-token policy forwards. It compacts finished rows while retaining the original sampling row order. Native Transformers logits processors and stopping criteria run at every sampling step. Gemma uses a ring for sliding KV and a separate cache for full attention. Measured H200 microkernels at batch eight used 51, 32, 70 and 203 microseconds for BF16 split-K at the Apertus, Gemma sliding, Gemma 12B full and Gemma 31B full geometries. Corresponding scaled FP8 KV times were 60, 40, 84 and 275 microseconds. End-to-end comparisons determine the production choice.
 
+A gathered inference forward temporarily suspends the ZeRO parameter coordinator and DeepSpeed's training throughput timer. The timer begins synchronizing CUDA after the second optimizer step. Restoring the original engine and parameter hooks before scoring allows each subsequent rollout to capture a graph and each policy update to use the normal ZeRO partition lifecycle.
+
+With `--decode cuda_graph_pipelined`, EOS-complete responses can start their native turn while another row in the same batch is still decoding. The trainer drains outstanding requests before advancing a trajectory or closing a session. Each executor thread reuses its HTTP connection across episodes. A native EnvScaler session stays bound to its original sandbox through its session ID. On the Japan H200 node, a persistent qualification worker connection took a median 174 ms for an identity query. Opening a new connection took 328–564 ms in the same probe.
+
+The pinned sandbox admits 128 simultaneous sessions. An optional `--worker-replica URL` supplies another loopback endpoint for the same worker. Every endpoint must present the recipe's full worker fingerprint before rollout. The trainer assigns the endpoints to ranks in round-robin order. A qualification using four such sandboxes can try 64 concurrent episodes per GPU with the original 32 prompts and eight samples per prompt.
+
+Gemma's fixed-work benchmark replays exactly the same BF16 policy, prefix and forced tokens with grouped and split-K sliding attention. Both modes use BF16 split-K for global attention. The report gives steady-state tokens/s, memory and differences in the final logits. Its timing excludes prompt prefill, tools, scoring and optimization. The native three-update measurement covers those phases.
+
 During a mid-RL checkpoint the trainer snapshots rank-local ZeRO tensors, optimizer moments, RNG and report state. A CPU writer per rank serializes and hashes the snapshot. The optimized portable writer stages each rank’s own BF16 partition and gathers it on CPU while rollout proceeds. A dedicated Gloo group publishes the recovery pointer after all ranks succeed. Portable milestone tensors also receive private CPU copies. The writer commits the portable directory by rename and records its fingerprint. The next rollout and optimizer update may proceed while these writes run. The next checkpoint waits for outstanding writes, keeping at most one checkpoint generation in flight. Preflight reserves host memory for the resumable and portable snapshots. Initial and final saves complete before their dependent work starts.
 
 ### Measured checkpoint overlap
@@ -130,6 +138,23 @@ POSTTRAIN_ZERO3_CUDA=2 python -m pytest -q tests/test_posttrain_zero3.py \
   -k apertus_async_rl_checkpoint_resume
 python -m pytest -q tests/test_envscaler_throughput.py
 python scripts/benchmark_envscaler.py kernels --compare-fp8
+```
+
+For the Gemma four-worker qualification, launch the identical repaired worker in four processes and tunnel their loopback ports to 18869–18872 on the GPU node. The following commands reproduce the fixed-work decoder comparison and a full native timing fixture. The primary endpoint defaults to port 18869. Set `SLIDING` to the backend recorded for the trial and `ROLLOUT_BATCH` and `SCORE_BATCH` to its recorded widths.
+
+```bash
+python scripts/benchmark_rl_decode.py "$MODEL" --batch 32 --prompt 1024 \
+  --capacity 4096 --tokens 128 --repeats 3
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" \
+  outputs/qualification/gemma.yaml --template "$qual/qualification.yaml" \
+  --steps 3 --decode cuda_graph_pipelined --scoring packed \
+  --gemma-sliding "$SLIDING" --rollout-batch "$ROLLOUT_BATCH" --score-batch "$SCORE_BATCH" \
+  --worker-replica http://127.0.0.1:18870 --worker-replica http://127.0.0.1:18871 \
+  --worker-replica http://127.0.0.1:18872
+torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
+  outputs/qualification/gemma.yaml outputs/qualification/gemma
+python scripts/benchmark_envscaler.py verify outputs/qualification/gemma \
+  --template "$qual/qualification.yaml" --hourly 22.130372807 --bf16-tflops-per-gpu 989
 ```
 
 On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
