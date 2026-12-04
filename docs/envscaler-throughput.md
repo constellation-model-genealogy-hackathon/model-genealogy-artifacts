@@ -145,6 +145,10 @@ At 9:37 am Pacific, the production owners confirmed **18 SFT runs, 5,896,227,146
 | GPT-OSS 120B | 1 / 1 | 300M | 0 | The first 100M agentic SFT stage alone projects to 9.97 h at 2,785 supervised tokens/s on four H200 SXMs. Full-curriculum binding and released-model RL timing are outstanding. |
 | Llama 70B | 1 / 1 | 300M | 1 | Eight H200 SXMs at a hypothetical 50% MFU give 11.08 h for the three frozen SFT stages. Released-model RL timing is outstanding. |
 
+The user confirmed cross-student reuse. All 255,529,079 verified Large IF source tokens are available to render for 31B. The three independent runs target 200M, 400M and 1B supervised tokens, including 50M, 100M and 250M IF respectively. All 23 rerendered shards supplied 258,642,839 student-supervised IF tokens on 126,822 eligible rows in one pass. Each of the 50M, 100M and 250M IF doses fits independently. The owner verifies each complete four-domain binding separately. The two eight-H200 Nebius test placements and their retries exhausted provider capacity before SSH. The owner confirmed closure at 10:27 am Pacific with zero physical GPU runtime and zero optimizer updates.
+
+At 10:19 am Pacific, an immediate start of the 1B run at the projected 11.97-hour SFT duration would leave about 3h 43m for 64 RL updates. The resulting deadline ceiling is about 209 s/update before exports, evaluation and queue delays. The separate four-B200 cost ceiling is 417.68 s/update.
+
 The SFT timing scenarios exclude staging, exports, evaluation and RL. The 1B Gemma 31B parent would have to start before **2:02 pm Pacific** even to finish SFT by 2 am at the stated 32-H200 rate. At 9:37 am Pacific the latest tentative 400M Apertus B200 start was **3:16 pm**. Its H200 alternative was forecast after the deadline and the 200M allocation had no estimate. The production owner maintains the live queue, warm rate and finish projections in `outputs/apertus-prod-dec04/production-timing.md` in the artifacts checkout.
 
 The production window runs from 6 pm Pacific on December 4 to 2 am Pacific on December 5. A single 64-update RL continuation that occupies the entire eight hours can average at most **450 seconds per complete update**, before startup, exports and evaluation. Four hours for RL would allow **225 seconds per update**. Gemma 31B's fastest completed four-B200 update took 1,896.60 s, projecting to 33.72 hours for 64 updates if repeated. Its cost-based ceiling on this rental is 417.68 s. These times count native tool turns, rewards, scoring and AdamW.
@@ -337,7 +341,7 @@ python scripts/benchmark_rl_decode.py "$MODEL" --compare-pointwise --batch 16 \
   --prompt 2048 --tokens 64 --capacity 4096 --repeats 3
 ```
 
-The first fused-pointwise prototype increased fixed-work decode from 457 to 621 tokens/s and matched all 16 final argmax rows. Its final logits had 3.72% relative L2 error against the 1% admission threshold. The tensor-parallel native trial uses the reference pointwise path.
+The first fused-pointwise prototype increased fixed-work decode from 457 to 621 tokens/s and matched all 16 final argmax rows. Its final logits had 3.72% relative L2 error against the 1% admission threshold. The verified tensor-parallel update used native pointwise operations. The revised BF16 implementation preserves the pinned mean reduction and learned scale and uses the native BF16 GeGLU lookup. At 16 rows, 2,048 prompt tokens and 64 forced decode steps on one B200, this implementation increased throughput from 438.53 to 524.44 tokens/s (+19.6%). All 16 final logit vectors matched exactly. Peak allocation was 76.60 GiB in both trials.
 
 ### Continuously batched Gemma RL qualification
 
@@ -351,9 +355,9 @@ The scorer computes advantages on complete prompt groups and then distributes el
 
 ### Gemma policy scoring and prompt reuse
 
-On the fastest released 31B update, rollout took 1,614.80 s, policy scoring took 269.90 s and CPU AdamW took 11.60 s. The policy scorer runs a transformer forward and backward on the four GPUs. The transcript includes prompts and tool replies because later actions attend to them. Only sampled action positions contribute to the GRPO loss. The rollout scheduler recorded 2.86 s waiting for environment work with no episode ready to decode. Halving policy scoring alone would reduce the 1,896.60-second update by 7.1%. The released-weight qualification threshold on that node is 417.68 s for each of three updates.
+On the fastest released 31B update, rollout took 1,614.80 s, policy scoring took 269.90 s and CPU AdamW took 11.60 s. The policy scorer runs a transformer forward and backward on the four GPUs. The transcript includes prompts and tool replies because later actions attend to them. Only sampled action positions contribute to the GRPO loss. The rollout scheduler recorded 2.86 s waiting for environment work with no episode ready to decode. Halving policy scoring alone would reduce the 1,896.60-second update by 7.1%. The released-weight qualification threshold on that node is 417.68 s for each of three updates. At the observed 436,900 actions per update, the threshold requires 1,046 end-to-end action tokens/s. Holding scored and prefetched positions fixed, this corresponds to 15.73% wall MFU under the report's parameter-FLOP convention. The measured rate was 230.36 tokens/s at 3.46% wall MFU.
 
-The Gemma BF16 scorer now compiles FP32 temperature scaling and cross-entropy over the vocabulary after the model applies its final logit cap. The reduced-model comparison uses both attention types, the released 262,144-entry vocabulary and a fixed signed-advantage batch. Warm medians are from one local RTX 4090. Peak memory counts allocations above the start of the measured operation.
+The Gemma BF16 scorer supports optional compilation of FP32 temperature scaling and cross-entropy over the vocabulary after the model applies its final logit cap. The reduced-model comparison uses both attention types, the released 262,144-entry vocabulary and a fixed signed-advantage batch. Warm medians are from one local RTX 4090. Peak memory counts allocations above the start of the measured operation.
 
 | Measured work | Eager | Compiled | Eager peak | Compiled peak |
 |---|---:|---:|---:|---:|
@@ -419,3 +423,95 @@ python scripts/benchmark_envscaler.py verify "$run" --student gemma-31b \
   --template "$QUAL" --action-format gemma_native_dialogue --hourly 32.708333 \
   --bf16-tflops-per-gpu 2250 --target-seconds 522.098986
 ```
+
+### Released 31B scoring and serving on one B200
+
+The packed scorer used the pinned BF16 text backbone with activation checkpointing. Two synthetic transcripts supplied 4,096 positions, including 2,048 action targets with signed advantages. The 256-wide sliding layers used FA4. The 512-wide global layers used the probed Triton forward and tiled matrix-multiply backward. Three warm forward/backward measurements gave medians of 1.441 s with eager cross-entropy and 1.431 s with compiled cross-entropy. Both peaked at 62.44 GiB above the model allocation. Maximum action log-probability difference was 0.00000381.
+
+Comparing all 30,697,345,280 parameter gradients against the first eager backward gave 3.27% relative L2 for a second eager backward, and 6.02% and 2.17% for two compiled-loss runs. Gradient cosines were 0.999662, 0.999201 and 0.999868. Capped logits matched exactly. Loss-head gradient relative L2 was zero for the eager repeat and below 1e-8 for both compiled runs. The variation across eager backwards limits attribution of the parameter-gradient differences to the loss implementation. Eager loss remains the training default. The qualification fixture accepts `--compile-policy-loss` for paired measurements.
+
+The following measurements use four deterministic integer prefixes of 17, 89, 1,027 and 1,283 tokens. All serving variants used the released weights on one B200. The trainer compared all 262,144 vocabulary entries at each prefix.
+
+| Execution path | Greedy matches | Largest top-eight log-probability difference |
+| --- | ---: | ---: |
+| Pinned Transformers, identical execution | 4/4 | 0.000 |
+| Pinned Transformers, batch of two identical prompts | 3/4 | 0.546 |
+| Pinned Transformers, final token from KV cache | 3/4 | 0.345 |
+| Pinned Transformers, batch of two and final token from KV cache | 3/4 | 0.653 |
+| vLLM native model, Triton paged attention, eager | 3/4 | 1.706 |
+| vLLM native model, Triton paged attention, compiled and graphed | 3/4 | 2.026 |
+| vLLM native model, pinned normalization formula, Triton | 3/4 | 1.280 |
+| Same normalization, 50 FlashInfer sliding layers and 10 Triton global layers | 3/4 | 1.283 |
+| vLLM Transformers model, attention-only fusion and Triton | 3/4 | 1.830 |
+| Same Transformers model, direct SDPA on complete fresh prefills | 3/4 | 1.962 |
+
+The 0.20 check detects changes in the pinned trainer's own BF16 execution when batch shape or cache use changes. The one-B200 results also establish that tensor-parallel communication is unnecessary to reproduce the larger serving discrepancy. The released 31B full-update baseline remains 1,896.60 s and 230.36 end-to-end action tokens/s on four B200s.
+
+Reproduce the trainer controls and the packed scoring comparison with the locked trainer environment and its FA4 extra.
+
+```bash
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py reference "$MODEL" "$RUN/reference.pt"
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py native-controls "$MODEL" "$RUN/reference.pt"
+PYTHONPATH=. python scripts/benchmark_gemma_released_scoring.py "$MODEL"
+PYTHONPATH=. python scripts/benchmark_gemma_released_scoring.py "$MODEL" --full-gradients
+```
+
+### Native EnvScaler prompt comparisons on one B200
+
+Four resets from the pinned 1,700-task training partition supplied prompts of 4,241–5,742 tokens. Each prompt was also scored after eight greedy tokens from the pinned trainer. All eight next-token argmaxes matched in the BF16 paged engine with Transformers normalization. The largest top-eight log-probability difference was 0.69843. At the approved 0.8 sampling temperature, maximum total variation distance was 0.00885 and maximum KL divergence from the trainer was 0.00275 nats.
+
+On four prompts with eight fixed-length draws each, one B200 generated 2,048 tokens in 5.764, 5.804 and 5.757 seconds, or **355.32 generated tokens/s** at the median. These timings include fresh prompt processing. They use vLLM 0.34.0 in eager BF16, 32 GiB of KV cache, 50 Triton sliding layers and 10 Triton global layers. The fixed draws contain no tool turns, rewards or optimizer updates. At perfect four-way replication of this component rate, generating 436,900 actions would consume 307.40 s of the 417.68 s cost ceiling. The last verified four-B200 update spent 281.50 s on scoring and AdamW alone.
+
+The full-prompt BF16 trainer reproduced all eight logit vectors when run individually and in batches of two. Replaying the final token from its own KV cache matched all eight greedy tokens, with maximum top-eight log-probability differences of 0.452 individually and 0.488 in batches of two. With IEEE FP32 computation on the same released BF16 weights, both the BF16 trainer and the paged engine matched all eight FP32 greedy tokens. At temperature 1 the largest full-vocabulary total variation distances from FP32 were 2.49% for the trainer and 1.71% for the paged engine. Mean distances were 0.565% and 0.622%. The existing 0.20 top-eight serving criterion is still open.
+
+The wide global attention gradient uses bounded query tiles. The fused backward combines the causal mask, FP32 softmax and row reduction in one Triton kernel. Key spans longer than 16,384 positions use the existing bounded matrix-multiply backward. These medians measure one 512-wide layer with 32 query heads and four KV heads on one B200. Workspace is peak allocation above its inputs.
+
+| Transcript length | Previous backward | Fused backward | Previous workspace | Fused workspace |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 2.69 ms | 1.58 ms | 0.54 GiB | 0.35 GiB |
+| 8,192 | 44.30 ms | 24.72 ms | 0.82 GiB | 0.63 GiB |
+| 16,384 | 197.16 ms | 128.23 ms | 1.19 GiB | 1.00 GiB |
+
+Two 8,192-token transcripts with 2,048 action targets took 6.388 s with the original gradient and 5.986 s with the fused gradient through the full 31B checkpointed scorer. Both used 69.21 GiB above the model allocation. Log probabilities matched exactly. The largest difference amongst up to 128 sampled entries per parameter was 176. The three layer-level Q/K/V comparisons had relative L2 discrepancies below 0.000145. The long-pack result needs a repeated eager parameter-gradient comparison. The trainer defaults to the existing tiled backward and accepts `--fused-global-backward` in the qualification fixture.
+
+Run the reference commands in the pinned trainer environment. Set `BUNDLE` to its bound private RL bundle, `QUAL` to the corresponding qualification YAML and `TRAIN_WORKER` to its training worker endpoint. Run the paged benchmark in the separate vLLM 0.34.0 environment.
+
+```bash
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py native-reference \
+  "$MODEL" "$BUNDLE" "$QUAL" "$RUN/native.pt" --worker "$TRAIN_WORKER"
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py native-controls "$MODEL" "$RUN/native.pt"
+VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_USE_FLASHINFER_SAMPLER=0 \
+  "$VLLM_ENV/bin/python" scripts/benchmark_gemma_paged_policy.py \
+  "$MODEL" "$RUN/native.pt" "$RUN/paged.json" --pinned-norm --native-groups \
+  --scores "$RUN/served-scores.pt"
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py fp32-controls \
+  "$MODEL" "$RUN/native.pt" --served-scores "$RUN/served-scores.pt"
+PYTHONPATH=. python scripts/benchmark_rl_decode.py "$MODEL" --native-reference "$RUN/native.pt"
+PYTHONPATH=. python scripts/benchmark_rl_decode.py "$MODEL" --compare-response-limits \
+  --batch 8 --prompt 1024 --tokens 16 --capacity 4096 --repeats 3
+PYTHONPATH=. python scripts/benchmark_gemma_released_scoring.py "$MODEL" --global-backward-only
+PYTHONPATH=. python scripts/benchmark_gemma_released_scoring.py "$MODEL" --compare-global-backward
+# Repeat all parameter gradients on the long pack to resolve the sampled difference.
+PYTHONPATH=. python scripts/benchmark_gemma_released_scoring.py "$MODEL" --full-global-gradients
+```
+
+A separate released-31B scheduler check generated the same 115 forced actions for eight episodes, one with three tokens left in its context and seven with 16. Grouping equal response limits took 1.027, 1.026 and 1.028 s. Sharing the three-token slice across the whole wave took 0.876, 30.809 and 0.873 s. The 14.7% median reduction includes a 30.8-second outlier in the new path's three trials. The full rollout remains the reliability check.
+
+The two-group native rollout uses the same pipeline and tool action format as the trainer. It opens 16 sessions on two bound training workers. Use `MANIFEST` for the bound RL manifest. The time limit is checked between generation waves and worker sessions close on exit.
+
+```bash
+python scripts/benchmark_envscaler.py fixture "$MODEL" "$MANIFEST" "$RUN/two-groups.yaml" \
+  --template "$QUAL" --steps 3 --decode cuda_graph_pipelined --scoring packed \
+  --action-format gemma_native_dialogue --rollout-batch 16 --session-batch 16 \
+  --refill-sessions --response-quantum 256 --slice-to-shortest --fused-pointwise \
+  --lookup-backend batched --lookup-tokens 32 --lookup-rows 3 --gemma-sliding grouped \
+  --bucket-prefill --worker "$TRAIN_WORKER" --worker-replica "$SECOND_TRAIN_WORKER"
+PYTHONPATH=. python scripts/qualify_gemma_served_policy.py native-rollout \
+  "$MODEL" "$BUNDLE" "$RUN/two-groups.yaml" --workers "$TRAIN_WORKER" "$SECOND_TRAIN_WORKER" --seconds 255
+```
+
+The native trial's last completed wave receipt recorded 10,586 generated actions, 152 tool calls and 13 generation waves in 108.42 s on one B200 (97.64 action tokens/s). All 16 sessions opened and one had closed at that receipt. The bounded rental ended during the following wave. Both private worker sandboxes were reset afterward and returned their original fingerprints. The partial rate includes reset, prefill and graph capture in the timed rollout. This trial produced zero optimizer updates and no complete two-group reward statistic. The fixed native-versus-fused 32-draw comparison and the combined paged-operation check remain unmeasured.
+
+Vast confirmed release of 64115657 at 10:44:40 am Pacific on December 4. Allocated time was 29 min 23 s. Compute, disk and metered transfer for this lease totaled an estimated $4.07. As of 10:44:56 am Pacific, RL qualification charges across leases were $134.64 posted and $135.75 including delayed metering, leaving $64.25 of the $200 budget. The earlier $40.54 SFT qualification is accounted separately.
+
+The implementation is in commit `2872ed36ed` on `codex/envscaler-rl-throughput`. The repository suite passed 450 checks with 29 skips. Final focused runs passed 138 EnvScaler and weight checks with three skips and 90 trainer and packed-dispatch checks with 18 skips. Ruff and the Git diff whitespace check passed.
