@@ -46,14 +46,24 @@ def number(value, scope, minimum=0, *, exclusive=False):
 
 
 SOURCES = {
-    "frozen": (("path", "approved_recipe_sha256"), ()),
+    "frozen": (("path", "approved_recipe_sha256"), ("manifest_sha256",)),
     "frozen_text": (("path", "approved_recipe_sha256"), ("visible_reasoning",)),
     "sft_jsonl": (("path",), ()),
     "nemotron_if": (("path",), ()),
     "ifbench": (("path",), ()),
     "dapo_math": (("path",), ()),
     "reasoning_gym": (("task", "size", "seed"), ("arguments",)),
-    "envscaler": (("path", "url"), ("timeout", "max_turns", "max_observation_tokens")),
+    "envscaler": (
+        ("path", "url"),
+        (
+            "timeout",
+            "max_turns",
+            "max_observation_tokens",
+            "partition",
+            "manifest_sha256",
+            "worker_sha256",
+        ),
+    ),
 }
 LORA_DEFAULTS = {
     "r": 16,
@@ -123,7 +133,9 @@ def validate_stage(step, datasets):
             "context",
             "lr",
         ),
-        COMMON.keys() | {"evaluate_at"} | (RL.keys() if rl else set()),
+        COMMON.keys()
+        | {"evaluate_at", "export_at"}
+        | (RL.keys() if rl else {"batch_sizes", "final_draw_targets"}),
         scope="stage",
     )
     if not isinstance(step["name"], str) or not NAME.fullmatch(step["name"]):
@@ -139,14 +151,32 @@ def validate_stage(step, datasets):
         if source not in datasets or ((datasets[source]["kind"] in SFT_KINDS) == rl):
             raise ValueError(f"{source} cannot be used for {kind}")
         number(portion, source, exclusive=True)
+        if datasets[source].get("partition") == "evaluation":
+            raise ValueError("Held-out EnvScaler partition in training")
+    if "final_draw_targets" in step:
+        limits = step["final_draw_targets"]
+        if not isinstance(limits, dict) or limits.keys() - mix.keys():
+            raise ValueError("final_draw_targets must name SFT sources in the stage")
+        for limit in limits.values():
+            integer(limit, "final_draw_targets")
     if not math.isclose(sum(mix.values()), 1, rel_tol=0, abs_tol=1e-8):
         raise ValueError("Stage mixture portions must sum to 1")
     for key in ("steps", "batch_size", "micro_batch_size", "context"):
         integer(step[key], key)
+    if "batch_sizes" in step:
+        widths = step["batch_sizes"]
+        if not isinstance(widths, list) or len(widths) != step["steps"]:
+            raise ValueError("SFT batch_sizes needs one row count per update")
+        for width in widths:
+            integer(width, "batch_sizes")
+        if max(widths) != step["batch_size"]:
+            raise ValueError("batch_size must equal the maximum of batch_sizes")
     integer(step["checkpoint_every"], "checkpoint_every", 0)
     integer(step["warmup_steps"], "warmup_steps", 0)
-    if "evaluate_at" in step:
-        checkpoints = step["evaluate_at"]
+    for action in ("evaluate_at", "export_at"):
+        if action not in step:
+            continue
+        checkpoints = step[action]
         if (
             not isinstance(checkpoints, list)
             or any(
@@ -155,8 +185,8 @@ def validate_stage(step, datasets):
             )
             or len(set(checkpoints)) != len(checkpoints)
         ):
-            raise ValueError("evaluate_at requires distinct steps before the stage end")
-        step["evaluate_at"] = sorted(checkpoints)
+            raise ValueError(f"{action} requires distinct steps before the stage end")
+        step[action] = sorted(checkpoints)
     number(step["lr"], "lr", exclusive=True)
     number(step["weight_decay"], "weight_decay")
     number(step["max_grad_norm"], "max_grad_norm", exclusive=True)
@@ -184,8 +214,12 @@ def validate_stage(step, datasets):
         number(step["clip_ratio"], "clip_ratio", exclusive=True)
         if step["logprob_backend"] not in ("dense", "selected"):
             raise ValueError("logprob_backend must be dense or selected")
-        if step["rollout_backend"] not in ("transformers", "cached"):
-            raise ValueError("rollout_backend must be transformers or cached")
+        if step["rollout_backend"] not in (
+            "transformers",
+            "cached",
+            "gathered_transformers",
+        ):
+            raise ValueError("Unknown rollout_backend")
         if step["clip_ratio"] >= 1 or step["max_new_tokens"] >= step["context"]:
             raise ValueError("RL requires clip_ratio < 1 and max_new_tokens < context")
     return step
@@ -277,6 +311,11 @@ def read_posttrain_recipe(path):
         fields(source, ("kind", *required), {*optional, "num_samples"}, scope=name)
         if "num_samples" in source:
             integer(source["num_samples"], f"{name}.num_samples", 0)
+        if "manifest_sha256" in source and (
+            not isinstance(source["manifest_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", source["manifest_sha256"])
+        ):
+            raise ValueError(f"{name}.manifest_sha256 must be a SHA-256 digest")
         if "path" in source:
             source["path"] = str((path.parent / source["path"]).resolve())
         if source["kind"] == "frozen_text":
@@ -284,6 +323,17 @@ def read_posttrain_recipe(path):
             if type(source["visible_reasoning"]) is not bool:
                 raise ValueError(f"{name}.visible_reasoning must be boolean")
         if source["kind"] == "envscaler":
+            pins = {"partition", "manifest_sha256", "worker_sha256"}
+            if pins & source.keys() and (
+                not pins <= source.keys()
+                or source["partition"] not in ("rl", "evaluation")
+                or Path(source["path"]).name != f"{source['partition']}.json"
+                or not isinstance(source["worker_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source["worker_sha256"])
+            ):
+                raise ValueError(
+                    f"{name} requires a pinned EnvScaler partition and worker"
+                )
             url = urlsplit(source["url"])
             if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username:
                 raise ValueError(f"{name}.url must refer to the local EnvScaler worker")
@@ -303,6 +353,10 @@ def read_posttrain_recipe(path):
     stages = [validate_stage(step, datasets) for step in raw["stages"]]
     if len({step["name"] for step in stages}) != len(stages):
         raise ValueError("Stage names must be unique")
+    if any(s.get("export_at") for s in stages) and any(
+        s["name"] == "intermediate-checkpoints" for s in stages
+    ):
+        raise ValueError("intermediate-checkpoints is reserved for retained exports")
     evaluations = raw.get("evaluations", {})
     if not isinstance(evaluations, dict):
         raise ValueError("evaluations must be a mapping")
@@ -313,6 +367,8 @@ def read_posttrain_recipe(path):
         if name not in datasets or name in training_sources:
             raise ValueError("Evaluations require separate datasets")
         source = datasets[name]
+        if source.get("partition") == "rl":
+            raise ValueError("EnvScaler evaluation requires the held-out partition")
         supervised = source["kind"] in SFT_KINDS
         required = (
             ("limit", "context")
@@ -340,6 +396,15 @@ def read_posttrain_recipe(path):
     return PostTrainRecipe(path, model, seed, datasets, stages, evaluations)
 
 
+def stage_draws(stage, steps=None):
+    """Number of source rows consumed through a completed update boundary."""
+    if steps is None:
+        steps = stage["steps"]
+    if "batch_sizes" in stage:
+        return sum(stage["batch_sizes"][:steps])
+    return steps * stage["batch_size"]
+
+
 def source_schedule(mix, count, seed):
     """Largest-remainder quotas with a deterministic shuffle between sources."""
     exact = {
@@ -364,6 +429,11 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
     if backend == "single":
+        if any(
+            stage.get("rollout_backend") == "gathered_transformers"
+            for stage in recipe.stages
+        ):
+            raise ValueError("gathered_transformers requires the ZeRO-3 backend")
         return
     if backend != "zero3":
         raise ValueError(f"Unknown post-training backend: {backend}")
@@ -372,7 +442,12 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
             "ZeRO-3 requires full fine-tuning with model.lora omitted or null"
         )
     for stage in recipe.stages:
-        if stage.get("rollout_backend", "transformers") != "transformers":
-            raise ValueError("ZeRO-3 requires rollout_backend: transformers")
+        if stage.get("rollout_backend", "transformers") not in (
+            "transformers",
+            "gathered_transformers",
+        ):
+            raise ValueError(
+                "ZeRO-3 requires rollout_backend: transformers or gathered_transformers"
+            )
         if stage["name"] == "zero-shards":
             raise ValueError("zero-shards is reserved for DeepSpeed checkpoints")

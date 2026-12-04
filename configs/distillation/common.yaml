@@ -1,0 +1,89 @@
+# Private organizer training configuration. Counts are student-tokenized.
+posttrain_version: 2
+source:
+  tab: https://docs.google.com/document/d/1xT5XHQYY7bfC-QCib2RD2SYUXNV_FuLF92ybmG5-T38/edit?tab=t.lap6uczhjvso
+  markdown_sha256: a279159159149a49468d08aff4cbbd164712d0efe18374be87617de76bb744e0
+  allocation_sha256: 772c5a8f1c59d5c997b9375743e00817ac18253a273b54da74cf5aac16cb688f
+  review_handoff: outputs/distillation-dataset-prep-3IFMaU/launch-prep.MKGFrSl1/bulk-collection-v1/handoff-checkpoints/1796348623211642301/verified-handoff.json
+  review_handoff_sha256: 488989d56911992a8cec84ba4f46c3bbfc42d1a3ed29adff0bf44e5e9b61be87
+seed: 8102
+model:
+  lora: null
+  activation_checkpointing: true
+sft:
+  backend: zero3
+  attention: flex_fa4
+  loss: fused
+  dtype: bfloat16
+  batch_input_tokens: 2097152
+  context: 65536
+  micro_batch_size: 8  # Example cap per pack, subject to the context cap and node qualification.
+  lr: 0.00001
+  optimizer: AdamW
+  schedule: cosine
+  warmup_fraction: 0.03
+  reset_optimizer_and_schedule_each_stage: true
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  checkpoint_every: null  # Positive recovery interval chosen at binding.
+  loss_mask: verified_assistant_targets_including_teacher_reasoning
+  max_epochs: {math: 1, if: 1, reasoning: 1, agentic: 2}
+  retain_portable_weights_after_each_stage: true
+rl:
+  kind: rl
+  name: envscaler
+  algorithm: grpo
+  recipe: configs/distillation/rl/envscaler.yaml
+  steps: 64
+  batch_size: 32  # Global prompts per update.
+  samples_per_prompt: 8
+  update_epochs: 1
+  checkpoint_every: 32
+  retain_steps: [32, 64]
+  mix: {rl: 1.0}
+  sources:
+    envscaler:
+      reference_recipe: outputs/envscaler-webshop-v1/envscaler-scale-ready/grpo.yaml
+      reference_recipe_sha256: 32826ed4815d7841e9c8de5bbfc25779df92d21bc399839fae8fc87929735ac2
+      rl_tasks: 1700
+      rl_manifest_sha256: f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2
+      evaluation_tasks: 299
+      evaluation_manifest_sha256: cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365
+      verifier: native_checklist
+      worker_revision: 96d6368e600d6e2548e6072f399ca7a7be8250c8
+freeze:
+  source: checksummed_shards_from_verified_handoff
+  within_pool_weights: eligible_unique_student_supervised_tokens
+  include_supplemental_verified_datasets: true
+  exclusions: organizer_held_out_prompt_ids_and_families
+  if_slices: reserve_disjoint_prompt_families_across_students_before_selection
+  dose_slices: nested_by_supervised_tokens_within_student
+  preserve: [teacher, source, request_id, prompt_id, family_id, grading_provenance, accepted_reasoning]
+  audit: [rows, supervised_tokens, packed_input_tokens, over_context_rows, over_context_tokens, gap_per_component]
+sources:
+  math: [math]
+  if: [if]
+  reasoning: [reasoning, proofwriter, hotpotqa]
+  agentic: [xlam, alfworld, toolsandbox, areal-sft, scienceworld, tau2, areal-rl, appworld, swe-smith, swe-gym, r2e-gym, knowledge-agent, dolci, leandojo, envscaler, envscaler-sft, webshop]
+teachers:
+  large: Mistral Large 4
+  beam: Beam
+  inkling: Inkling 2 Small
+  muse: Muse Spark Open
+  ergo: Amazon Ergo
+  maverick: Llama 4 Maverick
+checkpoint_release:
+  namespace: henryac
+  scope: all_retained_checkpoints_including_controls
+  temporary_public_llama_sft:
+    recipe_sha256: 8d4bddcf5667f3e90f742ff5dec81234c70095786bfd37527be83486ed0cf4b0
+    stages: [inkling-if, large-math, beam-reasoning]
+    rename_by_utc: "2026-12-11T05:24:00+00:00"
+  families:
+    llama: private_llama_staging
+    gpt_oss: public_apache
+    apertus1p5_text: public_apache
+    gemma4: public_apache
+    gemma4_text: public_apache
+    gemma4_unified: public_apache
+    gemma4_unified_text: public_apache

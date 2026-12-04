@@ -1,0 +1,20 @@
+model_id: google/gemma-4-31B-it
+revision: 842da3794eaa0b77d5f08bae87a17459d91ff475
+preparation: released_it_text_backbone
+template: released_instruct
+runs:
+  gemma-31b-large-50m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 50000000, large/reasoning: 50000000, large/agentic: 50000000, large/if: 50000000}
+  gemma-31b-large-100m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 100000000, large/reasoning: 100000000, large/agentic: 100000000, large/if: 100000000}
+  gemma-31b-large-250m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 250000000, large/reasoning: 250000000, large/agentic: 250000000, large/if: 250000000}
+controls:
+  - {model_id: google/gemma-4-31B-it, revision: 842da3794eaa0b77d5f08bae87a17459d91ff475}
+  - {model_id: google/gemma-4-31B, revision: 5bbc2fb1c1b2c611d06e3d9f23c170ba21659d89}

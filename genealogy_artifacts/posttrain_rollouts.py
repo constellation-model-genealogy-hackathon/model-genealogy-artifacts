@@ -9,6 +9,7 @@ import requests
 import torch
 
 from .posttrain_data import chat_ids
+from .recipe import identity
 
 AGENT_INSTRUCTION = (
     "Use the listed tools to complete the user's task. For each turn, output exactly "
@@ -169,6 +170,24 @@ def request_worker(client, agent, method, **kwargs):
     )
     response.raise_for_status()
     return response.json()
+
+
+def environment_contracts(datasets, recorded=None):
+    workers = {} if recorded is None else dict(recorded)
+    with requests.Session() as client:
+        client.trust_env = False
+        for source in datasets.values():
+            if source["kind"] != "envscaler":
+                continue
+            url = source["url"]
+            if url not in workers:
+                workers[url] = request_worker(client, {"timeout": 15, **source}, "info")
+            if (
+                "worker_sha256" in source
+                and identity(workers[url]) != source["worker_sha256"]
+            ):
+                raise ValueError(f"EnvScaler worker fingerprint mismatch for {url}")
+    return workers
 
 
 def initial_trajectory(task, tokenizer, client, stack, seed):

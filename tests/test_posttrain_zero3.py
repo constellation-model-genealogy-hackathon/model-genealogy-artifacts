@@ -87,7 +87,12 @@ stages:
   - {name: grpo, kind: rl, mix: {training: 1}, steps: 1, batch_size: 1,
      micro_batch_size: 1, context: 200, lr: 0.00001}
 """)
-    validate_backend(read_posttrain_recipe(recipe), "zero3")
+    parsed = read_posttrain_recipe(recipe)
+    validate_backend(parsed, "zero3")
+    parsed.stages[0]["rollout_backend"] = "gathered_transformers"
+    validate_backend(parsed, "zero3")
+    with pytest.raises(ValueError, match="requires the ZeRO-3 backend"):
+        validate_backend(parsed, "single")
     recipe.write_text(
         recipe.read_text().replace(
             "checkpoint: missing", "checkpoint: missing, lora: {}"
@@ -1052,6 +1057,7 @@ def test_apertus_text_zero3_stage(tiny_gpt_oss, tmp_path):
             num_hidden_layers=1,
             num_attention_heads=4,
             num_key_value_heads=2,
+            head_dim=128,
             hidden_act="xielu",
             pad_token_id=1,
             eos_token_id=2,

@@ -398,10 +398,15 @@ def test_posttrain_sft_uses_fa4_and_matches_unpacked(model_type, experts):
 
 
 @pytest.mark.parametrize("unified", [False, True])
-def test_512_wide_global_attention_fails_without_fallback(unified):
+def test_gemma_geometry_requires_causal_text(unified):
+    from types import SimpleNamespace
+
     from transformers import Gemma4TextConfig, Gemma4UnifiedTextConfig
 
-    from genealogy_artifacts.posttrain_updates import packed_sft_window
+    from genealogy_artifacts.posttrain_updates import (
+        packed_sft_batch,
+        packed_sft_window,
+    )
 
     family = Gemma4UnifiedTextConfig if unified else Gemma4TextConfig
     config = family(
@@ -410,5 +415,122 @@ def test_512_wide_global_attention_fails_without_fallback(unified):
         head_dim=256,
         global_head_dim=512,
     )
-    with pytest.raises(ValueError, match="512-wide global Q/K/V heads"):
+    assert packed_sft_window(config) == config.sliding_window
+    config._attn_implementation = "flex_fa4"
+    config.max_position_embeddings = 32
+    model = SimpleNamespace(config=config, _packed_sliding_tile=(128, 64))
+    with pytest.raises(ValueError, match="32-position limit"):
+        packed_sft_batch(model, [SimpleNamespace(tokens=range(33))], 0)
+    config.use_bidirectional_attention = "all"
+    with pytest.raises(ValueError, match="Unsupported packed Gemma"):
         packed_sft_window(config)
+
+
+@pytest.mark.parametrize("unified", [True, False], ids=["12B-geometry", "31B-geometry"])
+def test_gemma_packed_training_against_separate_examples(unified):
+    from types import SimpleNamespace
+
+    from transformers import (
+        AutoModelForCausalLM,
+        Gemma4TextConfig,
+        Gemma4UnifiedTextConfig,
+    )
+
+    from genealogy_artifacts.posttrain_updates import (
+        packed_sft_batch,
+        sft_attention,
+        sft_loss_sum,
+    )
+
+    device = require_fa4()
+    torch.manual_seed(815)
+    family = Gemma4UnifiedTextConfig if unified else Gemma4TextConfig
+    config = family(
+        vocab_size=512,
+        hidden_size=96,
+        intermediate_size=160,
+        num_hidden_layers=2,
+        num_attention_heads=16 if unified else 32,
+        num_key_value_heads=8 if unified else 16,
+        num_global_key_value_heads=1 if unified else 4,
+        num_kv_shared_layers=0,
+        head_dim=256,
+        global_head_dim=512,
+        attention_k_eq_v=True,
+        hidden_size_per_layer_input=0,
+        sliding_window=55,
+        layer_types=["sliding_attention", "full_attention"],
+        final_logit_softcapping=0.75,
+    )
+    model = AutoModelForCausalLM.from_config(
+        config, dtype=torch.bfloat16, attn_implementation="eager"
+    ).to(device)
+    # Gemma's reference eagerly rounds QK to BF16 before softmax. Keep the
+    # untrained fixture's scores in the nonsaturated regime on both head widths.
+    with torch.no_grad():
+        for layer in model.model.layers:
+            layer.self_attn.q_norm.weight.fill_(layer.self_attn.head_dim**-0.5)
+    model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
+    )
+    reference = deepcopy(model)
+    rows = []
+    separate = []
+    losses = []
+    for length in (141, 86):
+        ids = torch.randint(4, 512, (1, length), device=device)
+        labels = ids[0].clone()
+        labels[: length // 3] = -100
+        rows.append(SimpleNamespace(tokens=ids[0].tolist(), labels=labels.tolist()))
+        logits = reference(ids, use_cache=False).logits
+        separate.append(logits.detach())
+        losses.append(
+            torch.nn.functional.cross_entropy(
+                logits[0, :-1].float(),
+                labels[1:],
+                reduction="sum",
+            )
+        )
+    count = sum(label != -100 for row in rows for label in row.labels)
+    expected = sum(losses) / count
+    expected.backward()
+    with sft_attention(model, fused_loss=True):
+        batch = packed_sft_batch(model, rows, 0)
+        batch.pop("loss_targets")
+        batch.pop("loss_hidden_positions")
+        with torch.no_grad():
+            packed = model(**batch, use_cache=False).logits
+        torch.testing.assert_close(
+            packed, torch.cat(separate, dim=1), atol=0.028, rtol=0.05
+        )
+        loss = sft_loss_sum(model, None, rows) / count
+        torch.testing.assert_close(loss, expected, atol=0.012, rtol=0.002)
+        loss.backward()
+    max_grad_error = 0.0
+    for (name, param), ref in zip(
+        model.named_parameters(), reference.parameters(), strict=True
+    ):
+        max_grad_error = max(
+            max_grad_error, (param.grad.float() - ref.grad.float()).abs().max().item()
+        )
+        torch.testing.assert_close(
+            param.grad.float(),
+            ref.grad.float(),
+            atol=0.0015,
+            rtol=0.10,
+            msg=lambda msg: f"{name}: {msg}",
+        )
+    print(
+        json.dumps(
+            {
+                "gemma_geometry": "12B" if unified else "31B",
+                "logit_max_abs": (packed.float() - torch.cat(separate, dim=1).float())
+                .abs()
+                .max()
+                .item(),
+                "loss_abs": (loss.detach() - expected.detach()).abs().item(),
+                "gradient_max_abs": max_grad_error,
+                "parameter_tensors": len(list(model.parameters())),
+            }
+        )
+    )

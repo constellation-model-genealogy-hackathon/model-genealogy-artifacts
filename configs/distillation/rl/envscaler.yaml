@@ -1,0 +1,55 @@
+# Each run binds model.checkpoint to its final portable SFT export.
+version: 2
+seed: 8102
+model:
+  checkpoint: ./sft-endpoint
+  lora: null
+  activation_checkpointing: true
+datasets:
+  rl:
+    kind: envscaler
+    path: ../../../outputs/envscaler-webshop-v1/envscaler-qualified/rl.json
+    num_samples: 1700
+    max_turns: 24
+    max_observation_tokens: 1024
+    url: http://127.0.0.1:18869
+    partition: rl
+    manifest_sha256: f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2
+    worker_sha256: b1919a446fb6025370deeb46f967a154e173524b91779243a9936b95d24e7ea0
+  evaluation:
+    kind: envscaler
+    path: ../../../outputs/envscaler-webshop-v1/envscaler-qualified/evaluation.json
+    num_samples: 299
+    max_turns: 24
+    max_observation_tokens: 1024
+    url: http://127.0.0.1:18870
+    partition: evaluation
+    manifest_sha256: cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365
+    worker_sha256: 44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773
+stages:
+- name: envscaler
+  kind: rl
+  mix:
+    rl: 1.0
+  steps: 64
+  batch_size: 32
+  samples_per_prompt: 8
+  micro_batch_size: 2
+  agent_micro_batch_size: 1
+  rollout_batch_size: 32
+  agent_rollout_batch_size: 32
+  max_new_tokens: 1024
+  context: 16384
+  lr: 1.0e-05
+  temperature: 0.8
+  logprob_backend: selected
+  checkpoint_every: 32
+  export_at:
+  - 32
+  update_epochs: 1
+evaluations:
+  evaluation:
+    limit: 299
+    context: 16384
+    max_new_tokens: 1024
+    batch_size: 32

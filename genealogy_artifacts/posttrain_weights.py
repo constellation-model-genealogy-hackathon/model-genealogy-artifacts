@@ -1,4 +1,4 @@
-"""Stream GPT-OSS checkpoints between MXFP4, BF16 Hugging Face, and ZeRO-3."""
+"""Stream released and portable text checkpoints into BF16 ZeRO-3 partitions."""
 
 import argparse
 from collections import defaultdict
@@ -13,6 +13,8 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
+    Gemma4ForCausalLM,
+    Gemma4UnifiedForCausalLM,
     GenerationConfig,
     GptOssForCausalLM,
     LlamaForCausalLM,
@@ -21,10 +23,21 @@ from transformers import (
 from .lora import base_identity, checkpoint_file
 from .recipe import new_directory, read_json, write_json
 
+GEMMA_WRAPPERS = {
+    "gemma4": ("model.vision_tower.", "model.embed_vision."),
+    "gemma4_unified": (
+        "model.vision_embedder.",
+        "model.embed_vision.",
+        "model.embed_audio.",
+    ),
+}
+GEMMA_TEXT = {"gemma4_text", "gemma4_unified_text"}
+
 
 class TensorFiles:
     def __init__(self, path, config):
         self.path = Path(path)
+        self.model_type = config.model_type
         name = getattr(config, "transformers_weights", None) or "model.safetensors"
         if name == "model.safetensors" and not (self.path / name).is_file():
             name += ".index.json"
@@ -52,7 +65,17 @@ class TensorFiles:
 def read_config(path, *, quantized=False):
     config = AutoConfig.from_pretrained(path, local_files_only=True)
     quantization = getattr(config, "quantization_config", None)
-    supported = {"gpt_oss"} if quantized else {"gpt_oss", "apertus1p5_text", "llama"}
+    supported = (
+        {"gpt_oss"}
+        if quantized
+        else {
+            "gpt_oss",
+            "apertus1p5_text",
+            "llama",
+            *GEMMA_WRAPPERS,
+            *GEMMA_TEXT,
+        }
+    )
     if config.model_type not in supported or (
         (quantization or {}).get("quant_method") != "mxfp4"
         if quantized
@@ -61,7 +84,7 @@ def read_config(path, *, quantized=False):
         if quantized:
             raise ValueError("Expected a local MXFP4 GPT-OSS checkpoint")
         raise ValueError(
-            "Expected a local BF16 GPT-OSS, Apertus text, or Llama checkpoint"
+            "Expected a local BF16 GPT-OSS, Apertus text, Llama or Gemma 4 checkpoint"
         )
     return config
 
@@ -82,9 +105,17 @@ def checkpoint_tensors(model):
 
 
 def layout(model, files, *, quantized=False):
-    consumed = set()
+    ignored_prefixes = GEMMA_WRAPPERS.get(files.model_type, ())
+    consumed = {name for name in files.index if name.startswith(ignored_prefixes)}
     entries = []
     for parameter, aliases in checkpoint_tensors(model):
+        if ignored_prefixes:
+            aliases = [
+                "model.language_model." + name.removeprefix("model.")
+                if name.startswith("model.")
+                else name
+                for name in aliases
+            ]
         available = [name for name in aliases if name in files.index]
         if not available and quantized and len(aliases) == 1:
             if aliases[0].endswith((".experts.gate_up_proj", ".experts.down_proj")):
@@ -109,7 +140,10 @@ def read_parameter(files, names, shape, dtype=torch.bfloat16):
         value = convert_moe_packed_tensors(blocks, scales, rows_per_chunk=131072)
     else:
         value = values[0]
-        if any(not torch.equal(value, alias) for alias in values[1:]):
+        if any(
+            alias.dtype != dtype or not torch.equal(value, alias)
+            for alias in values[1:]
+        ):
             raise ValueError(f"Conflicting tied checkpoint tensors: {names}")
     if value.shape != shape or value.dtype != dtype:
         raise ValueError(
@@ -196,9 +230,13 @@ def construct_sharded_model(config):
             experts_implementation="grouped_mm",
             attn_implementation="eager",
         )
-    family = (
-        LlamaForCausalLM if config.model_type == "llama" else Apertus1p5TextForCausalLM
-    )
+    config = config.get_text_config()
+    family = {
+        "llama": LlamaForCausalLM,
+        "apertus1p5_text": Apertus1p5TextForCausalLM,
+        "gemma4_unified_text": Gemma4UnifiedForCausalLM,
+        "gemma4_text": Gemma4ForCausalLM,
+    }[config.model_type]
     return family._from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
 
 
@@ -222,6 +260,15 @@ def load_sharded(path, config_dict, *, mesh, activation_checkpointing):
     ):
         with set_zero3_state():
             model = construct_sharded_model(config)
+    if model.config.model_type in GEMMA_TEXT:
+        # no_init_weights also disables HF's constructor-time weight tying.
+        model.tie_weights()
+        if (
+            model.get_input_embeddings().weight
+            is not model.get_output_embeddings().weight
+        ):
+            raise ValueError("Released Gemma text weights require tied embeddings")
+        model.config.architectures = [type(model).__name__]
     with torch.no_grad():
         for parameter, names in layout(model, files):
             if not isinstance(parameter, torch.nn.Parameter):

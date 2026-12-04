@@ -8,10 +8,16 @@ from time import perf_counter
 import torch
 import torch.nn.functional as F
 
-from .attention import FLEX_FA4, fa4_runtime, register_packed_attention
+from .attention import (
+    FLEX_FA4,
+    fa4_runtime,
+    probe_gemma_layer,
+    register_packed_attention,
+)
 from .fused_loss import patch_fused_loss
 from .packing import collate
 from .posttrain_rollouts import padded, rollout
+from .posttrain_weights import GEMMA_TEXT
 from .tokenization import IGNORE
 
 
@@ -59,7 +65,7 @@ def token_logps(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
         if backend == "selected" and (
-            model.config.model_type in {"gpt_oss", "apertus1p5_text"}
+            model.config.model_type in {"gpt_oss", "apertus1p5_text", *GEMMA_TEXT}
         ):
             positions = mask.any(dim=0).nonzero().flatten()
             logits = forward(
@@ -93,16 +99,21 @@ def token_logps(
 
 def packed_sft_window(config):
     text = config.get_text_config()
-    if text.model_type in {"gemma4_text", "gemma4_unified_text"} and any(
-        text.per_layer_config[index].head_dim == 512
-        for index, layer in enumerate(text.layer_types)
-        if layer == "full_attention"
-    ):
-        raise ValueError(
-            f"{text.model_type} uses 512-wide global Q/K/V heads. "
-            "The pinned packed FA4 backend cannot train this attention shape."
-        )
-    if text.model_type not in {"apertus1p5_text", "gpt_oss", *SELECTED_HEAD_TYPES}:
+    if text.model_type in GEMMA_TEXT:
+        widths = {"sliding_attention": 256, "full_attention": 512}
+        if (
+            set(text.layer_types) != widths.keys()
+            or any(
+                text.per_layer_config[i].head_dim != widths[layer]
+                for i, layer in enumerate(text.layer_types)
+            )
+            or text.use_bidirectional_attention == "all"
+            or text.attention_dropout
+            or not isinstance(text.sliding_window, int)
+            or text.sliding_window < 1
+        ):
+            raise ValueError("Unsupported packed Gemma text attention configuration")
+    elif text.model_type not in {"apertus1p5_text", "gpt_oss", *SELECTED_HEAD_TYPES}:
         raise ValueError(f"Packed FA4 SFT does not support {text.model_type}")
     return (
         getattr(text, "sliding_window", None)
@@ -111,13 +122,38 @@ def packed_sft_window(config):
     )
 
 
+def packed_attention_runtime(config, device):
+    window = packed_sft_window(config)
+    runtime = fa4_runtime(device)
+    text = config.get_text_config()
+    if text.model_type not in GEMMA_TEXT:
+        return runtime
+    layers = {}
+    for i, kind in enumerate(text.layer_types):
+        cfg = text.per_layer_config[i]
+        selected = probe_gemma_layer(
+            device,
+            text.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            window if kind == "sliding_attention" else None,
+        )
+        if selected != layers.setdefault(kind, selected):
+            raise ValueError(f"Inconsistent Gemma head geometry for {kind}")
+    return {
+        **runtime,
+        "kernel_backend": "per_layer",
+        "kernel_family": "FlexAttention",
+        "layers": layers,
+    }
+
+
 @contextmanager
 def sft_attention(model, *, fused_loss=False):
     if model.device.type != "cuda":
         yield
         return
-    packed_sft_window(model.config)
-    fa4_runtime(model.device)
+    runtime = packed_attention_runtime(model.config, model.device)
     register_packed_attention(FLEX_FA4)
     previous = model.config._attn_implementation
     original_forward = model.forward
@@ -127,8 +163,19 @@ def sft_attention(model, *, fused_loss=False):
             raise RuntimeError("The model did not select packed FA4")
         if fused_loss:
             patch_fused_loss(model)
+        if "layers" in runtime:
+            model._packed_sliding_tile = tuple(
+                runtime["layers"]["sliding_attention"]["block_size"]
+            )
+            for layer in model.base_model.layers:
+                attn = layer.self_attn
+                attn._packed_backend = runtime["layers"][attn.layer_type]["backend"]
         yield
     finally:
+        if "layers" in runtime:
+            model.__dict__.pop("_packed_sliding_tile", None)
+            for layer in model.base_model.layers:
+                layer.self_attn.__dict__.pop("_packed_backend", None)
         if fused_loss:
             model.forward = original_forward
         model.set_attn_implementation(previous)
@@ -155,6 +202,17 @@ def sft_minibatches(rows, width, context, *, example):
 def packed_sft_batch(model, rows, dummy_token):
     if model.config._attn_implementation != FLEX_FA4:
         raise RuntimeError("CUDA SFT requires packed FA4 for forward and backward")
+    tile = getattr(model, "_packed_sliding_tile", None)
+    if model.config.model_type in GEMMA_TEXT:
+        if tile is None:
+            raise RuntimeError(
+                "Gemma SFT requires the per-layer packed attention preflight"
+            )
+        limit = model.config.max_position_embeddings
+        if any(len(row.tokens) > limit for row in rows):
+            raise ValueError(
+                f"Packed Gemma example exceeds the model's {limit}-position limit"
+            )
     return collate(
         [{"input_ids": row.tokens, "labels": row.labels} for row in rows],
         model.device,
@@ -162,6 +220,7 @@ def packed_sft_batch(model, rows, dummy_token):
         dummy_token,
         preselect_labels=True,
         sliding_window=packed_sft_window(model.config),
+        sliding_block_size=tile,
     )
 
 
