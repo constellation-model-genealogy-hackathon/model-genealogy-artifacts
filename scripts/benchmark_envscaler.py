@@ -50,6 +50,22 @@ def checkpoint_student(path):
     return students[shape]
 
 
+def parameter_counts(model):
+    """Count the full text policy and the routed subset in the useful-FLOP estimate."""
+    counts = {
+        name: getattr(p, "ds_numel", p.numel()) for name, p in model.named_parameters()
+    }
+    total = sum(counts.values())
+    if model.config.model_type != "gpt_oss":
+        return total, total
+    experts = model.config.num_local_experts
+    active = model.config.num_experts_per_tok
+    routed = sum(value for name, value in counts.items() if ".mlp.experts." in name)
+    if not routed or routed % experts or not 0 < active <= experts:
+        raise ValueError("Invalid GPT-OSS routing geometry for the FLOP estimate")
+    return total, total - routed + routed // experts * active
+
+
 def fixture(args):
     recipe = yaml.safe_load(args.template.read_text())
     (stage,) = recipe["stages"]
@@ -222,14 +238,13 @@ def benchmark(args):
         workers = mesh.gather(dict(calls))
 
         def record():
-            parameters = sum(
-                parameter.ds_numel for parameter in engine.module.parameters()
-            )
+            parameters, active_parameters = parameter_counts(engine.module)
             row = {
                 **entry,
                 "worker_by_rank": workers,
                 "model_type": engine.module.config.model_type,
                 "text_parameters": parameters,
+                "active_text_parameters": active_parameters,
                 "gpu_count": mesh.world,
                 "packed_scoring_attention": state["report"]["stages"][
                     stage["name"]
@@ -413,8 +428,10 @@ def verify(args):
         # Dense 2P inference / 6P scoring approximation. Sparse expert policies
         # require an explicit active-parameter convention for the same estimate.
         parameters = args.flop_parameters
-        if parameters is None and step.get("model_type") != "gpt_oss":
-            parameters = step.get("text_parameters")
+        if parameters is None:
+            parameters = step.get("active_text_parameters")
+            if parameters is None and step.get("model_type") != "gpt_oss":
+                parameters = step.get("text_parameters")
         peak = None
         if parameters and args.bf16_tflops_per_gpu:
             peak = len(workers) * args.bf16_tflops_per_gpu * 1e12
@@ -441,6 +458,7 @@ def verify(args):
                 / (seconds * peak)
                 if peak and prefill is not None
                 else None,
+                flop_parameters=parameters,
                 scoring_parameter_mfu=6
                 * parameters
                 * scoring_tokens
