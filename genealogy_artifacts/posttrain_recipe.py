@@ -164,6 +164,7 @@ def validate_stage(step, datasets):
                 "rollout_vllm_url",
                 "rollout_vllm_tensor_parallel_size",
                 "rollout_pipeline_weight_sync",
+                "rollout_dynamic_groups",
                 "rollout_tensor_parallel_size",
                 "rollout_expert_parallel_size",
                 "rollout_hierarchical_weights",
@@ -267,6 +268,19 @@ def validate_stage(step, datasets):
             raise ValueError(
                 "Pipelined weight sync requires a boolean and the vLLM backend"
             )
+        if "rollout_dynamic_groups" in step:
+            if not paged or type(step["rollout_dynamic_groups"]) is not bool:
+                raise ValueError(
+                    "Dynamic prompt groups require a boolean and the vLLM backend"
+                )
+            if (
+                step["rollout_dynamic_groups"]
+                and step.get("rollout_group_shard_size", step["samples_per_prompt"])
+                != step["samples_per_prompt"]
+            ):
+                raise ValueError(
+                    "Dynamic prompt groups keep all samples of each prompt together"
+                )
         if "rollout_expert_parallel_size" in step:
             integer(
                 step["rollout_expert_parallel_size"],

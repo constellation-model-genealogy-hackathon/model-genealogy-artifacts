@@ -679,3 +679,13 @@ For paged Gemma, `rollout_pipeline_weight_sync: true` overlaps staging the next 
 | Llama 70B, 128,256 entries | 5.76 ms | 1.74 ms | 3.31× | 939 / 313 MiB |
 
 Across those widths, maximum absolute chosen-action log-probability error was 1.91e-6 and maximum absolute BF16 logit-gradient error was 4.77e-7. An earlier released 31B forward/backward on 4,096 transcript positions and 2,048 actions took 1.441 s eager and 1.431 s compiled. The full 31B acceptance remains three genuine 256-episode updates, each within 417.68 s. The historical best complete 31B update was 1,896.60 s on four B200s. End-to-end released-model GRPO throughput remains unmeasured for GPT-OSS 20B, GPT-OSS 120B and Llama 70B.
+
+### Assigning complete prompt groups as serving replicas become available
+
+The four-H200 31B serving counters put the gap between each replica’s last generated token and the last replica’s final token at 36–54 s, 0 s, 55–72 s and 17–34 s respectively. Poll intervals bound these values. The mean gap across the four replicas was 27–40 s. Over the trial the servers reported zero KV preemptions.
+
+For a paired timing, `--dynamic-groups` enables `rollout_dynamic_groups: true` on the paged backend. Each serving replica claims a complete prompt group only when a local session slot opens. The siblings stay on that GPU, with the original per-episode sampling seeds, worker reset seeds and global order for GRPO. Rank zero checks complete, unique coverage before scoring. The benchmark records the completed rollout and per-replica weight refresh, generation time, episode count and fresh prefill positions before backward starts.
+
+Controls on four and seven local Gloo ranks each compared two schedules on 32 prompts × eight samples using the pinned 31B tokenizer and eight native worker processes. Fixed scripted Gemma tool calls produced identical transcript digests, action masks and rewards. Every schedule recorded 256 resets, native steps and closes. A seven-rank two-turn check also preserved every masked observation and the native terminal rewards. Each schedule completed 512 tool steps and 256 terminal rewards with the same reward sum of 16.0608. The fixed schedule remains the default while a released-model GPU comparison is outstanding.
+
+The qualification verifier reports both the retained wall-time threshold and the cohort dollar ceiling at the fleet price supplied with `--hourly`. For the measured four-B200 31B update, it reproduced 1,896.60 s and $17.23 against $3.79489 per update. A $38.10451/hour configuration has 358.53 s per update to reach the same dollar ceiling. The 417.68 s historical performance target stays independently visible in the receipt.

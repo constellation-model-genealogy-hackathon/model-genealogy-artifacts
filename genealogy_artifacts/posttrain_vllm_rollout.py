@@ -2,6 +2,7 @@
 
 import base64
 import pickle
+from collections.abc import Sized
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from threading import BoundedSemaphore, Event, Lock
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 
 import requests
 import torch
+import torch.distributed as dist
 from torch.multiprocessing.reductions import reduce_tensor
 
 from .posttrain_rollouts import (
@@ -209,6 +211,14 @@ class NativeConnection:
             return self.session.post(*args, **kwargs)
 
 
+def claim_prompt_groups(store, key, prompts, group, assigned):
+    """Assign all siblings to one serving replica while keeping global sample IDs."""
+    while (prompt := store.add(key, 1) - 1) < prompts:
+        for index in range(prompt * group, (prompt + 1) * group):
+            assigned.append(index)
+            yield index
+
+
 def concurrent_episodes(
     controller,
     batch,
@@ -228,21 +238,20 @@ def concurrent_episodes(
     group = spec["samples_per_prompt"]
     if episode_indices is None:
         episode_indices = range(first_group * group, (first_group + len(batch)) * group)
-    jobs = [
-        (index, task_on_replica(batch[index // group - first_group][1], index // group))
-        for index in episode_indices
+    tasks = [
+        task_on_replica(task, first_group + i) for i, (_, task) in enumerate(batch)
     ]
     cancelled = Event()
     failure_lock = Lock()
     first_failure = None
     native_slots = {
         endpoint: BoundedSemaphore(8)
-        for endpoint in {task.agent["url"] for _, task in jobs}
+        for endpoint in {task.agent["url"] for task in tasks}
     }
 
-    def episode(pair):
+    def episode(index):
         nonlocal first_failure
-        index, task = pair
+        task = tasks[index // group - first_group]
         try:
             if cancelled.is_set():
                 raise RuntimeError("Another native episode failed")
@@ -309,28 +318,59 @@ def concurrent_episodes(
             raise
 
     started = perf_counter()
+    jobs = enumerate(episode_indices)
+    take_job = Lock()
     sessions = min(
-        len(jobs), spec["agent_rollout_batch_size"], spec["rollout_batch_size"]
+        len(tasks) * group, spec["agent_rollout_batch_size"], spec["rollout_batch_size"]
     )
-    results = []
+    if isinstance(episode_indices, Sized):
+        sessions = min(sessions, len(episode_indices))
+
+    def drain(_):
+        rows = []
+        while not cancelled.is_set():
+            with take_job:
+                job = next(jobs, None)
+            if job is None:
+                break
+            position, index = job
+            rows.append((position, episode(index)))
+        return rows
+
+    rows = []
     if sessions:
         with ThreadPoolExecutor(max_workers=sessions) as pool:
             try:
-                results = list(pool.map(episode, jobs))
+                for completed in pool.map(drain, range(sessions)):
+                    rows.extend(completed)
             except Exception:
                 if first_failure is not None:
                     raise first_failure
                 raise
+    rows.sort(key=lambda row: row[0])
+    results = [result for _, result in rows]
     metrics = dict(
-        episodes=len(jobs),
+        episodes=len(rows),
         local_rollout_seconds=perf_counter() - started,
-        concurrent_sessions=sessions,
+        concurrent_sessions=min(len(rows), sessions),
         rollout_engine="vllm",
     )
     if all(fresh is not None for _, fresh in results):
         metrics["prefill_tokens_computed"] = sum(fresh for _, fresh in results)
     controller.replica_metrics = [metrics]
     return [trajectory for trajectory, _ in results]
+
+
+def ordered_episodes(results, total):
+    ordered = [None] * total
+    for assigned, items, _ in results:
+        for index, item in zip(assigned, items, strict=True):
+            if not 0 <= index < total or ordered[index] is not None:
+                raise ValueError("Invalid or duplicate global rollout sample")
+            ordered[index] = item
+    if any(item is None for item in ordered):
+        raise ValueError("Missing global rollout sample")
+    return ordered
 
 
 def paged_rollout(controller, batch, spec, seed):
@@ -357,8 +397,14 @@ def paged_rollout(controller, batch, spec, seed):
         raise ValueError("Serving replica ports exceed 65535")
     url = f"http://127.0.0.1:{port}"
     shards = None
-    if mesh.rank == 0:
-        group = spec["samples_per_prompt"]
+    dynamic = spec.get("rollout_dynamic_groups", False)
+    group = spec["samples_per_prompt"]
+    if dynamic:
+        store = dist.distributed_c10d._get_process_group_store(mesh.control)
+        counter = f"envscaler-prompt-claim/{seed}/{mesh.rollout_sequence + 1}"
+        if mesh.rank == 0:
+            shards = [(0, batch, None)] * replicas.host_count
+    elif mesh.rank == 0:
         shard_size = spec.get("rollout_group_shard_size")
         if shard_size is None:
             bounds = [
@@ -401,6 +447,12 @@ def paged_rollout(controller, batch, spec, seed):
                 if local is None:
                     return None
                 start, prompts, assigned = local
+                local_indices = assigned
+                if dynamic:
+                    local_indices = []
+                    assigned = claim_prompt_groups(
+                        store, counter, len(prompts), group, local_indices
+                    )
                 items = concurrent_episodes(
                     controller,
                     prompts,
@@ -414,24 +466,26 @@ def paged_rollout(controller, batch, spec, seed):
                 metrics = controller.replica_metrics[0]
                 metrics.update(
                     weight_sync_seconds=sync_seconds,
-                    first_group=start,
+                    first_group=local_indices[0] // group if local_indices else None,
                     node_rank=mesh.host_index,
+                    replica_index=replicas.host_index,
                     tensor_parallel_size=width,
                 )
                 for item in items:
                     item.session = None
                     item.tools = {}
                     item.recent = []
-                return items, metrics
+                return local_indices, items, metrics
 
             result = replicas.gather_hosts(mesh.live_rollouts(generate))
-            if mesh.rank == 0:
-                controller.replica_metrics = [metrics for _, metrics in result]
-                ordered = [None] * (len(batch) * group)
-                for assigned, (items, _) in zip(indices, result, strict=True):
-                    for index, item in zip(assigned, items, strict=True):
-                        ordered[index] = item
-                return ordered
-            return None
+
+            def assemble():
+                if mesh.rank == 0:
+                    controller.replica_metrics = [metrics for _, _, metrics in result]
+                    return ordered_episodes(result, len(batch) * group)
+
+            return mesh.all(assemble)
         finally:
             replicas.on_hosts(request, client, url, "/sleep", params={"level": 2})
+            if dynamic and mesh.rank == 0:
+                store.delete_key(counter)

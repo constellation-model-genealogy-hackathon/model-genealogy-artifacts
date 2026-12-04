@@ -112,6 +112,8 @@ def fixture(args):
         stage["rollout_vllm_url"] = args.vllm_url
     if getattr(args, "pipeline_weight_sync", False):
         stage["rollout_pipeline_weight_sync"] = True
+    if getattr(args, "dynamic_groups", False):
+        stage["rollout_dynamic_groups"] = True
     if getattr(args, "vllm_tp_size", None) is not None:
         stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
     if getattr(args, "native_tp_size", None) is not None:
@@ -363,6 +365,19 @@ def benchmark(args):
         from genealogy_artifacts import posttrain_vllm_rollout as paged
 
         complete = paged.complete
+        paged_rollout = paged.paged_rollout
+
+        def measured_paged_rollout(controller, batch, spec, seed):
+            started = perf_counter()
+            trajectories = paged_rollout(controller, batch, spec, seed)
+            if controller.mesh.rank == 0:
+                emit(
+                    "paged_rollout_complete",
+                    policy_seed=seed,
+                    rollout_wall_seconds=perf_counter() - started,
+                    replicas=controller.replica_metrics,
+                )
+            return trajectories
 
         def instrumented_completion(client, url, tokens, cap, stops, temperature, seed):
             nonlocal last_serving_receipt
@@ -388,7 +403,11 @@ def benchmark(args):
                 emit("paged_generation", **snapshot)
             return result
 
-        serving_trace = patch.object(paged, "complete", instrumented_completion)
+        serving_trace = patch.multiple(
+            paged,
+            complete=instrumented_completion,
+            paged_rollout=measured_paged_rollout,
+        )
 
     class Finished(Exception):
         pass
@@ -585,6 +604,8 @@ def observed_steps(run, planned):
 def verify(args):
     if args.flop_parameters is not None and args.flop_parameters <= 0:
         raise ValueError("The FLOP parameter count must be positive")
+    if args.hourly is not None and (not math.isfinite(args.hourly) or args.hourly < 0):
+        raise ValueError("The hourly price must be finite and nonnegative")
     if args.bf16_tflops_per_gpu is not None and (
         not math.isfinite(args.bf16_tflops_per_gpu) or args.bf16_tflops_per_gpu <= 0
     ):
@@ -630,6 +651,7 @@ def verify(args):
         "rollout_tensor_parallel_size",
         "rollout_expert_parallel_size",
         "rollout_pipeline_weight_sync",
+        "rollout_dynamic_groups",
         "rollout_hierarchical_weights",
         "micro_batch_size",
         "agent_micro_batch_size",
@@ -673,6 +695,11 @@ def verify(args):
         )
     expected_episodes = stage["batch_size"] * stage["samples_per_prompt"]
     cutoff = target * (1 - args.margin)
+    cost_limit = None
+    if student is not None:
+        reference = cohort_targets(exclude_120b=args.exclude_120b).get(student)
+        if reference is not None:
+            cost_limit = reference * (1 - args.margin) * COHORT[student][3] / 3600
     last = observed_steps(args.run, stage["steps"])
     rows = []
     for i in range(1, last + 1):
@@ -703,6 +730,7 @@ def verify(args):
         if parameters and args.bf16_tflops_per_gpu:
             peak = len(workers) * args.bf16_tflops_per_gpu * 1e12
         generated = data["generated_tokens"]
+        cost = None if args.hourly is None else seconds * args.hourly / 3600
         rows.append(
             dict(
                 step=i,
@@ -739,8 +767,9 @@ def verify(args):
                     m["peak_cuda_allocated_bytes"] for m in step["memory_by_rank"]
                 )
                 / 2**30,
-                estimated_compute_usd=seconds * args.hourly / 3600
-                if args.hourly is not None
+                estimated_compute_usd=cost,
+                within_cohort_cost_margin=cost <= cost_limit
+                if cost is not None and cost_limit is not None
                 else None,
                 checkpoint_staging_seconds=step.get("checkpoint_seconds", 0),
                 valid_update=ok,
@@ -761,6 +790,16 @@ def verify(args):
         "target_seconds": target,
         "margin": args.margin,
         "cutoff_seconds": cutoff,
+        "cohort_cost_ceiling_usd_per_update": cost_limit,
+        "cohort_cost_cutoff_seconds_at_actual_price": cost_limit * 3600 / args.hourly
+        if cost_limit is not None and args.hourly
+        else None,
+        "passed_cohort_cost_margin": len(rows) == stage["steps"]
+        and all(
+            row["valid_update"] and row["within_cohort_cost_margin"] for row in rows
+        )
+        if cost_limit is not None and args.hourly is not None
+        else None,
         "weighted_end_to_end_action_tokens_per_second": sum(
             row["action_tokens"] for row in rows
         )
@@ -964,6 +1003,11 @@ def main():
         default="replicated_envscaler",
     )
     f.add_argument("--pipeline-weight-sync", action="store_true")
+    f.add_argument(
+        "--dynamic-groups",
+        action="store_true",
+        help="Let idle paged replicas claim remaining complete prompt groups",
+    )
     f.add_argument(
         "--native-tp-size", type=int, help="GPUs per host-local native TP replica"
     )

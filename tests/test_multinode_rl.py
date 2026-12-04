@@ -25,6 +25,25 @@ def test_independent_sampling_and_tv_are_different_statistics():
     assert row["independent_cross_backend_disagreement"] == pytest.approx(0.5)
 
 
+def test_demand_driven_replicas_claim_whole_prompt_groups_and_require_exact_coverage():
+    store = dist.HashStore()
+    first, second = [], []
+    a = paged.claim_prompt_groups(store, "policy-1", 3, 2, first)
+    b = paged.claim_prompt_groups(store, "policy-1", 3, 2, second)
+    assert next(a) == 0
+    assert next(b) == 2
+    assert list(b) == [3, 4, 5]
+    assert list(a) == [1]
+    assert first == [0, 1] and second == [2, 3, 4, 5]
+    shards = [([2, 3, 4, 5], list("cdef"), {}), ([0, 1], list("ab"), {})]
+    assert paged.ordered_episodes(shards, 6) == list("abcdef")
+    with pytest.raises(ValueError, match="Missing"):
+        paged.ordered_episodes(shards[:1], 6)
+    with pytest.raises(ValueError, match="duplicate"):
+        paged.ordered_episodes([*shards, shards[0]], 6)
+    assert list(paged.claim_prompt_groups(store, "policy-2", 1, 2, [])) == [0, 1]
+
+
 def test_best_fit_reduces_synchronized_grpo_rounds_without_changing_targets():
     lengths = [12] * 8 + [8] * 8
     tasks = [Task(str(i), [], agent={"url": "local"}) for i in range(4)]
