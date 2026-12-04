@@ -221,7 +221,17 @@ class PromptPrefill:
         required = 3 * max(sizes)
         parked = 0
         for cache, nbytes in zip(caches, sizes, strict=True):
-            if torch.cuda.mem_get_info(device)[0] >= required:
+            free = torch.cuda.mem_get_info(device)[0]
+            if free < required:
+                idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+                    device
+                )
+                if free + idle >= required:
+                    # Graph pools and split blocks can keep some idle bytes
+                    # reserved. Check what the driver actually got back.
+                    torch.cuda.empty_cache()
+                    free = torch.cuda.mem_get_info(device)[0]
+            if free >= required:
                 break
             copied = False
             for layer in cache.layers:

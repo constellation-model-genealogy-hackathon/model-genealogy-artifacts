@@ -690,23 +690,33 @@ def test_episode_shards_preserve_global_seeds_and_trajectory_order(shard_size):
     assert global_rows == [[7 + i // width, i // width] for i in range(count)]
 
 
-@pytest.mark.parametrize("free_gib,copies", [(64, 0), (24, 2)])
+@pytest.mark.parametrize(
+    "free_gib,idle_gib,released_gib,copies,flushes",
+    [(64, 8, 0, 0, 0), (24, 1, 0, 2, 0), (24, 8, 8, 0, 1), (24, 8, 1, 2, 1)],
+)
 def test_prefix_kv_parks_only_under_device_memory_pressure(
-    monkeypatch, free_gib, copies
+    monkeypatch, free_gib, idle_gib, released_gib, copies, flushes
 ):
     from genealogy_artifacts.posttrain_prefill import PromptPrefill
 
     observed = []
+    releases = []
     tensor = SimpleNamespace(nbytes=9 * 2**29, cpu=lambda: observed.append("copy"))
     cache = PromptPrefill()
     cache.past = SimpleNamespace(
         layers=[SimpleNamespace(is_initialized=True, keys=tensor, values=tensor)]
     )
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda device: (free_gib * 2**30, 140 * 2**30)
+        torch.cuda,
+        "mem_get_info",
+        lambda device: ((free_gib + released_gib * len(releases)) * 2**30, 140 * 2**30),
     )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: idle_gib * 2**30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: releases.append(True))
     parked = cache.park(torch.device("cuda"))
     assert len(observed) == copies
+    assert len(releases) == flushes
     assert parked == (9 * 2**30 if copies else 0)
 
 
