@@ -619,3 +619,20 @@ torchrun --nnodes=2 --nproc-per-node="$GPUS_PER_HOST" --node-rank="$NODE_RANK" \
 ```
 
 Use `--family 12b` to run the reduced Gemma unified-text oracle with its single replicated global KV head. On two logical hosts with eight CPU ranks each, the 12B fixture matched 12 BF16 projection shards per rank and all 144 unique greedy decisions. Maximum total variation was 0.000503 at temperature 0.8. For the pinned released 12B text configuration, its 320 TP projections require 87.07 GB of direct cross-host payload or 21.77 GB with local replication on the same 2×8 layout.
+
+### Gemma prefix KV under GPU memory pressure
+
+The 31B released-weight checkout `bc17eb7` offloads whole retained KV snapshots when GPU headroom falls below three times the size of the largest retained snapshot. On eight H200 SXMs, eight independent rollout replicas copied 1.92 TB cumulatively to CPU through 345.95 seconds of the first update. This count sums all device-to-host prefix copies, including successive copies of overlapping prompts.
+
+Commit `9d85a38` offloads the oldest resident layers until the CUDA driver confirms enough free memory. Parents can retain some layers on CPU and others on GPU. Commit `545f6bf` also reuses the native KV layout when all appended suffixes have the same length and releases discarded sliding-window storage. Focused Gemma tests compare next-token logits, per-row KV, retained storage, and unequal prompt lengths across sliding and global layers. The CPU suite passed 396 tests with 97 skips. A focused CPU/CUDA panel passed all 21 checks on a workstation with an RTX 4090.
+
+With a 128 MiB BF16 cache and a simulated 20 MiB memory shortfall on that RTX 4090, the old implementation copied 128 MiB. The new implementation copied 32 MiB. Median copy wall time over seven timed trials was 28.09 ms and 4.19 ms respectively. A full EnvScaler update is needed to measure the effect on H200 rollout throughput. Run the cache regressions in the pinned trainer environment with
+
+```bash
+python -m pytest -q tests/test_envscaler_throughput.py \
+  -k 'prefix_kv or prefix_batch or incremental_turn_prefill or uniform_suffix or interleaved_prefix'
+```
+
+On the dual-socket eight-H200 host, four of eight ranks had 97.95–99.97% of their anonymous host memory on the opposite NUMA node from their GPU. Across all ranks, 53.63% of 319.47 GiB was remote. During a 16-second rollout sample the eight GPUs averaged 34.29% SM activity and transferred 5.85 GB/s in and 7.53 GB/s out over PCIe combined. The container averaged 10.96 occupied CPU cores during a separate eight-second sample, with zero CPU quota throttling. Those intervals cover generation.
+
+For a fresh multi-socket trial, the pinned Torch launcher accepts `torchrun --numa-binding=node` before the regular distributed arguments. Install `numactl` in the trainer image and verify the local PCI device and CPU affinity for each rank on each host. Bind before model initialization so newly allocated CPU parameters, optimizer state and retained KV are first touched near their GPU. In the live single-host investigation, CPU affinity changed on all eight ranks at 158,237 observed actions, preserving specialized thread affinities. Existing pages stayed in place. That interval cannot measure the full effect of binding from process startup.
