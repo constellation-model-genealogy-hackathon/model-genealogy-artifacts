@@ -143,6 +143,7 @@ class Mesh:
         self.leader_control = None
         self.rollout_groups = {}
         self.tensor_groups = {}
+        self.staging_groups = {}
         if host_groups:
             self.initialize_hosts()
 
@@ -174,6 +175,21 @@ class Mesh:
                 use_local_synchronization=True,
             )
         return replicas, self.tensor_groups[width]
+
+    def native_staging_group(self, width):
+        """Group equal TP ranks across rollout replicas on the same physical host."""
+        if self.host_count == 1 or width == self.local_world:
+            return None
+        if width not in self.staging_groups:
+            first = self.rank - self.local_rank + self.rank % width
+            peers = [first + i for i in range(0, self.local_world, width)]
+            self.staging_groups[width] = dist.new_group(
+                peers,
+                backend=dist.get_backend(),
+                timeout=timedelta(hours=2),
+                use_local_synchronization=True,
+            )
+        return self.staging_groups[width]
 
     def initialize_hosts(self):
         layouts = [None] * self.world
@@ -406,6 +422,11 @@ def rollout_weight_context(engine, mesh, stage):
             return matrices, kv, groups, shared
 
         matrices, kv, groups, shared = mesh.all(tensor_plan)
+        staging_group = (
+            mesh.native_staging_group(width)
+            if stage.get("rollout_hierarchical_weights")
+            else None
+        )
 
         @contextmanager
         def tensor_weights():
@@ -425,6 +446,7 @@ def rollout_weight_context(engine, mesh, stage):
                     trainer_rank=mesh.rank if width else None,
                     trainer_world=mesh.world if width else None,
                     device=engine.module.device,
+                    staging_group=staging_group,
                 ),
                 fused,
             ):

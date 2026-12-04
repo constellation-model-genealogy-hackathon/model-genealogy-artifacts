@@ -57,6 +57,7 @@ def measure_allreduce(mesh, device, mib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-tp-size", type=int)
+    parser.add_argument("--hierarchical-weights", action="store_true")
     parser.add_argument("--cpu-parameter-shards", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--time-allreduce-mib", type=int, choices=(1, 64))
@@ -87,6 +88,13 @@ def main():
     )
     size = args.native_tp_size or world
     replicas, data_group = mesh.native_tensor_group(size) if grouped else (None, None)
+    staging_group = (
+        mesh.native_staging_group(size) if args.hierarchical_weights else None
+    )
+    if args.hierarchical_weights and staging_group is None:
+        raise ValueError(
+            "Use multiple hosts with more than one native TP replica per host"
+        )
     tensor_rank = replicas.local_rank if grouped else rank
     torch.manual_seed(8102)
     config = Gemma4TextConfig(
@@ -154,6 +162,10 @@ def main():
         matrices, shared_kv, groups, shared = tensor_partitions(
             model, tensor_rank, size, shard_world=world if grouped else None
         )
+        expected_weights = [
+            linear.weight.detach().chunk(size, dim=axis)[tensor_rank].clone()
+            for linear, axis in matrices
+        ]
         with tensor_views(
             matrices,
             shared_kv,
@@ -163,7 +175,10 @@ def main():
             trainer_rank=rank if grouped else None,
             trainer_world=world if grouped else None,
             device=dev,
+            staging_group=staging_group,
         ):
+            for (linear, _), expected in zip(matrices, expected_weights, strict=True):
+                torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
             y, past = forward()
             torch.testing.assert_close(y.float(), ref.float(), rtol=0.04, atol=0.015)
             kv_error = 0.0
@@ -206,6 +221,8 @@ def main():
                         "allreduce": fabric,
                         "device": dev.type,
                         "tensor_parallel_size": size,
+                        "hierarchical_weights": staging_group is not None,
+                        "exact_weight_shards_per_rank": len(expected_weights),
                         "rollout_replicas": world // size,
                         "cpu_parameter_shards": args.cpu_parameter_shards,
                         "by_rank": by_rank,

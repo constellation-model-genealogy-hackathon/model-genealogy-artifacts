@@ -113,6 +113,8 @@ def fixture(args):
         stage["rollout_vllm_tensor_parallel_size"] = args.vllm_tp_size
     if getattr(args, "native_tp_size", None) is not None:
         stage["rollout_tensor_parallel_size"] = args.native_tp_size
+    if getattr(args, "hierarchical_weights", False):
+        stage["rollout_hierarchical_weights"] = True
     if args.group_shard is not None:
         stage["rollout_group_shard_size"] = args.group_shard
     if args.gemma_sliding is not None:
@@ -273,6 +275,7 @@ def benchmark(args):
     sample = zero.sample
     update = zero.update
     checkpoint = zero.save_checkpoint
+    weights = zero.rollout_weight_context
     previous_receipt = None
     marker = None
     if args.until_midpoint:
@@ -334,6 +337,22 @@ def benchmark(args):
 
     class Finished(Exception):
         pass
+
+    @contextmanager
+    def measured_tensor_weights(engine, mesh, policy):
+        import torch
+
+        begin = torch.cuda.Event(enable_timing=True)
+        ready = torch.cuda.Event(enable_timing=True)
+        began = perf_counter()
+        begin.record()
+        with weights(engine, mesh, policy) as live:
+            ready.record()
+            emit("rollout_weights_ready", host_seconds=perf_counter() - began)
+            yield live
+        # Generation has finished, so reading the events leaves its hot path alone.
+        ready.synchronize()
+        emit("rollout_weight_timing", cuda_seconds=begin.elapsed_time(ready) / 1000)
 
     def measured_update(engine, mesh, tokenizer, stage, minibatches, info):
         positions = [sum(len(item.tokens) for item, _ in pack) for pack in minibatches]
@@ -435,6 +454,8 @@ def benchmark(args):
     )
     zero.save_checkpoint = measured_step
     zero.update = measured_update
+    if stage.get("rollout_backend") == "tensor_parallel_envscaler":
+        zero.rollout_weight_context = measured_tensor_weights
     preflight = zero.preflight
     if not stage.get("export_at"):
         # measured_step writes scalar receipts and stops before the final export.
@@ -465,6 +486,7 @@ def benchmark(args):
         return
     finally:
         zero.preflight = preflight
+        zero.rollout_weight_context = weights
         zero.update = update
     raise RuntimeError("The trainer exited before recording an update")
 
@@ -548,6 +570,7 @@ def verify(args):
         "rollout_vllm_url",
         "rollout_vllm_tensor_parallel_size",
         "rollout_tensor_parallel_size",
+        "rollout_hierarchical_weights",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -882,6 +905,11 @@ def main():
     )
     f.add_argument(
         "--native-tp-size", type=int, help="GPUs per host-local native Gemma TP replica"
+    )
+    f.add_argument(
+        "--hierarchical-weights",
+        action="store_true",
+        help="Stage one copy of each TP weight shard per host before local replication",
     )
     f.add_argument(
         "--decode",

@@ -163,6 +163,7 @@ def validate_stage(step, datasets):
                 "rollout_vllm_url",
                 "rollout_vllm_tensor_parallel_size",
                 "rollout_tensor_parallel_size",
+                "rollout_hierarchical_weights",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -267,6 +268,14 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "Native TP replica size requires tensor_parallel_envscaler"
                 )
+        if "rollout_hierarchical_weights" in step and (
+            type(step["rollout_hierarchical_weights"]) is not bool
+            or step["rollout_hierarchical_weights"]
+            and "rollout_tensor_parallel_size" not in step
+        ):
+            raise ValueError(
+                "Hierarchical weights require an explicit native TP replica size"
+            )
         if "rollout_vllm_tensor_parallel_size" in step:
             integer(
                 step["rollout_vllm_tensor_parallel_size"],

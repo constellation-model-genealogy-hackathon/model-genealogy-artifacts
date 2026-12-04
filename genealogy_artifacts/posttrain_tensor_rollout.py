@@ -102,6 +102,47 @@ def replica_matrix_partition(local_rows, axis, rank, trainer_world, width):
     return receive.view(rows * replicas, cols)
 
 
+def hierarchical_matrix_partition(local_rows, axis, rank, world, width, group, turn):
+    """Send each ZeRO fragment once per host, then fan out the TP shard locally."""
+    local_replicas = dist.get_world_size(group)
+    local_world = local_replicas * width
+    hosts = world // local_world
+    replicas = world // width
+    rows, cols = local_rows.shape
+    tensor_rank = rank % width
+    # Rotate the receivers across local replicas to distribute NIC and HBM work.
+    first_receiver = (turn % local_replicas) * width
+    receiver = (rank // local_world) * local_world + first_receiver + tensor_rank
+    elements = local_rows.numel()
+    if axis == 1:
+        columns = local_rows.view(rows, width, cols // width).transpose(0, 1)
+        send = columns.repeat(hosts, 1, 1).flatten()
+        part = elements // width
+        sends = [
+            part if first_receiver <= dst % local_world < first_receiver + width else 0
+            for dst in range(world)
+        ]
+        receives = [part if rank == receiver else 0] * world
+        shape = (rows * world, cols // width)
+    else:
+        row_owner = rank // replicas
+        send = local_rows.flatten().repeat(hosts)
+        sends = [
+            elements if dst % local_world == first_receiver + row_owner else 0
+            for dst in range(world)
+        ]
+        receives = [
+            elements if rank == receiver and src // replicas == tensor_rank else 0
+            for src in range(world)
+        ]
+        shape = (rows * replicas, cols)
+    shard = local_rows.new_empty(shape)
+    receive = shard.view(-1) if rank == receiver else shard.view(-1)[:0]
+    dist.all_to_all_single(receive, send, receives, sends)
+    dist.broadcast(shard, src=receiver, group=group)
+    return shard
+
+
 @contextmanager
 def tensor_views(
     matrices,
@@ -113,6 +154,7 @@ def tensor_views(
     trainer_rank=None,
     trainer_world=None,
     device=None,
+    staging_group=None,
 ):
     def reduced(module, x):
         # Match the released BF16 GEMM's FP32 accumulation. Round the result
@@ -127,7 +169,7 @@ def tensor_views(
         return y.to(x.dtype).view(*x.shape[:-1], y.size(-1))
 
     with ExitStack() as restore:
-        for linear, axis in matrices:
+        for index, (linear, axis) in enumerate(matrices):
             p = linear.weight
             rows, cols = p.ds_shape
             if trainer_world is None:
@@ -136,9 +178,20 @@ def tensor_views(
                     local = column_partition(local, world, group)
             else:
                 fragment = p.ds_tensor.view(rows // trainer_world, cols).to(device)
-                local = replica_matrix_partition(
-                    fragment, axis, trainer_rank, trainer_world, world
-                )
+                if staging_group is None:
+                    local = replica_matrix_partition(
+                        fragment, axis, trainer_rank, trainer_world, world
+                    )
+                else:
+                    local = hierarchical_matrix_partition(
+                        fragment,
+                        axis,
+                        trainer_rank,
+                        trainer_world,
+                        world,
+                        staging_group,
+                        index,
+                    )
                 del fragment
             restore.callback(setattr, p, "data", p.data)
             if axis == 1:

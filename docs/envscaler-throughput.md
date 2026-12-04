@@ -598,3 +598,22 @@ For 31B, the previous complete update generated 436,900 actions and scored 1,211
 | 20.00% | 70.52 s | 335.25 s | 1,303 |
 
 The qualification fixture accepts `--overlap-zero3-comm` to overlap parameter prefetch and FP32 gradient reductions on the full training world during scoring. DeepSpeed prefetches up to 50 million BF16 elements plus the last module in a bucket. The pinned 31B geometry gives an estimated transient collective workspace of 13.22 GiB/rank with the original settings and 26.53 GiB/rank with overlap. The trainer checks the corresponding workspace before initialization. The option leaves the loss, advantages, FP32 reduction and optimizer schedule identical. A CPU test loaded both configurations into the pinned DeepSpeed parser and verified the buffer estimates. Both the throughput and peak memory with overlap still require a full GPU update.
+
+### Gemma rollout weight transfer between hosts
+
+With `--backend tensor_parallel_envscaler --native-tp-size 2 --hierarchical-weights`, each host receives the TP projection weights once and distributes them over its local GPU links. The receiving TP replica rotates across projections. The normal trainer rebuilds these shards from the current ZeRO weights at every update. The benchmark records the wall time to enter the live weight context and its CUDA event time in each rank trace.
+
+| Pinned Gemma 31B with TP2 | Projection bytes sent between hosts with direct distribution | Projection bytes sent with local replication |
+| --- | ---: | ---: |
+| 2 hosts × 4 GPUs | 117,146,910,720 | 58,573,455,360 |
+| 2 hosts × 8 GPUs | 234,293,821,440 | 58,573,455,360 |
+
+These counts cover the 410 BF16 projection matrices in one policy refresh. Shared embeddings, other collectives, protocol overhead and GRPO backward contribute additional traffic. The two logical host layouts passed on one CPU machine. The 16-rank run checked every one of 13 projection shards per rank against the dense reduced Gemma fixture, matched 144 of 144 unique greedy decisions across eight TP replicas and restored the original parameter pointers. Maximum total variation at temperature 0.8 was 0.001774. End-to-end speed and GPU peak memory for this transfer mode require a released-weight GPU update.
+
+Run the oracle on each node with the shared coordinator address, a distinct `NODE_RANK`, and the desired local GPU count. Use the same fixture switch for the subsequent normal trainer measurement.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node="$GPUS_PER_HOST" --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29569 scripts/qualify_gemma_tensor_rollout.py \
+  --native-tp-size 2 --cpu-parameter-shards --hierarchical-weights --time-allreduce-mib 64
+```
