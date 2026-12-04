@@ -1,4 +1,4 @@
-"""Compare BF16 one-token graph replay at fixed work on released Gemma text weights."""
+"""Measure BF16 one-token graph replay at fixed work on released text weights."""
 
 import argparse
 import gc
@@ -28,8 +28,9 @@ def run(args):
         )
     config = read_config(args.checkpoint)
     text = config.get_text_config()
-    if text.model_type not in GEMMA_TEXT:
-        raise ValueError("The sliding-kernel comparison requires a Gemma text policy")
+    gemma = text.model_type in GEMMA_TEXT
+    if not gemma and text.model_type != "apertus1p5_text":
+        raise ValueError("The fixed-work decoder comparison supports Gemma and Apertus")
     end = args.prompt + args.tokens
     if not end <= args.capacity <= text.max_position_embeddings:
         raise ValueError(
@@ -59,7 +60,7 @@ def run(args):
     ) % text.vocab_size
     reference = None
     results = []
-    for backend in ("grouped", "split"):
+    for backend in (("grouped", "split") if gemma else ("grouped",)):
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -84,8 +85,8 @@ def run(args):
         seconds = statistics.median(times)
         results.append(
             {
-                "sliding_decode_backend": backend,
-                "global_decode_backend": "split",
+                "sliding_decode_backend": backend if gemma else None,
+                "global_decode_backend": "split" if gemma else "grouped",
                 "median_seconds": seconds,
                 "decoded_tokens_per_second": args.batch * args.tokens / seconds,
                 "relative_l2_final_logits": difference.norm().item()
