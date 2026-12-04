@@ -175,16 +175,22 @@ class Mesh:
         self.host_control = self.control
         if self.host_count > 1:
             leaders = list(range(0, self.world, self.local_world))
-            for first in leaders:
-                ranks = list(range(first, first + self.local_world))
-                group = dist.new_group(
-                    ranks, backend="gloo", timeout=timedelta(hours=2)
-                )
-                if first <= self.rank < first + self.local_world:
-                    self.host_control = group
-            self.leader_control = dist.new_group(
-                leaders, backend="gloo", timeout=timedelta(hours=2)
+            first = self.rank - self.local_rank
+            # With an eagerly bound NCCL default, nonmembers must not enter
+            # a no-color communicator split when the members create Gloo.
+            self.host_control = dist.new_group(
+                list(range(first, first + self.local_world)),
+                backend="gloo",
+                timeout=timedelta(hours=2),
+                use_local_synchronization=True,
             )
+            if self.local_rank == 0:
+                self.leader_control = dist.new_group(
+                    leaders,
+                    backend="gloo",
+                    timeout=timedelta(hours=2),
+                    use_local_synchronization=True,
+                )
 
     def host_gather(self, row):
         result = [None] * self.local_world if self.local_rank == 0 else None
