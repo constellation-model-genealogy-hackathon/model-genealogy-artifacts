@@ -101,6 +101,8 @@ def fixture(args):
         stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
+    if args.lookup_backend is not None:
+        stage["rollout_lookup_backend"] = args.lookup_backend
     if args.action_format is not None:
         stage["rollout_action_format"] = args.action_format
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
@@ -292,6 +294,7 @@ def verify(args):
         "rollout_session_batch_size",
         "score_pack_tokens",
         "rollout_prompt_lookup_tokens",
+        "rollout_lookup_backend",
         "rollout_response_quantum",
         "rollout_action_format",
         "micro_batch_size",
@@ -635,6 +638,7 @@ def main():
         "--action-format",
         choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
     )
+    f.add_argument("--lookup-backend", choices=("transformers", "batched"))
     f.add_argument(
         "--response-quantum",
         type=int,

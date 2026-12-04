@@ -10,6 +10,11 @@ from transformers import DynamicCache
 from transformers.generation.logits_process import (
     LogitsProcessorList,
     SuppressTokensLogitsProcessor,
+    TemperatureLogitsWarper,
+)
+from transformers.generation.stopping_criteria import (
+    EosTokenCriteria,
+    MaxLengthCriteria,
 )
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -257,12 +262,19 @@ class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
 
     def __init__(
-        self, stops, *, pipeline_tools=False, split_sliding=False, lookup_tokens=0
+        self,
+        stops,
+        *,
+        pipeline_tools=False,
+        split_sliding=False,
+        lookup_tokens=0,
+        lookup_backend="transformers",
     ):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
         self.split_sliding = split_sliding
         self.lookup_tokens = lookup_tokens
+        self.lookup_backend = lookup_backend
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -422,19 +434,46 @@ class GraphSampler:
                 ):
                     past = graph.cache.native_row(model.config, 0, start, slot)
                     began = perf_counter()
-                    lookup_config = copy(generation_config)
-                    lookup_config.max_length = None
-                    output = model.generate(
-                        prefix,
-                        attention_mask=torch.ones_like(prefix),
-                        generation_config=lookup_config,
-                        past_key_values=past,
-                        max_new_tokens=end - slot - 1,
-                        prompt_lookup_num_tokens=self.lookup_tokens,
-                        max_matching_ngram_size=4,
-                        synced_gpus=False,
-                    )
-                    tail = output[:, prefix.size(1) :]
+                    if self.lookup_backend == "batched":
+                        from .posttrain_lookup import verify_tail
+
+                        if not all(
+                            type(p) in (SparseSuppression, TemperatureLogitsWarper)
+                            for p in logits_processor
+                        ) or not all(
+                            type(c) in (MaxLengthCriteria, EosTokenCriteria)
+                            for c in stopping_criteria
+                        ):
+                            raise ValueError(
+                                "Batched verification requires stateless sampling "
+                                "and only EOS or length stops"
+                            )
+                        tail, stats = verify_tail(
+                            model,
+                            prefix,
+                            past,
+                            end - slot - 1,
+                            self.lookup_tokens,
+                            logits_processor,
+                            self.stops,
+                            sample=generation_config.do_sample,
+                        )
+                        for key, value in stats.items():
+                            self.metrics[key] = self.metrics.get(key, 0) + value
+                    else:
+                        lookup_config = copy(generation_config)
+                        lookup_config.max_length = None
+                        output = model.generate(
+                            prefix,
+                            attention_mask=torch.ones_like(prefix),
+                            generation_config=lookup_config,
+                            past_key_values=past,
+                            max_new_tokens=end - slot - 1,
+                            prompt_lookup_num_tokens=self.lookup_tokens,
+                            max_matching_ngram_size=4,
+                            synced_gpus=False,
+                        )
+                        tail = output[:, prefix.size(1) :]
                     self.metrics["prompt_lookup_responses"] += 1
                     self.metrics["prompt_lookup_tokens"] += tail.size(1)
                     self.metrics["prompt_lookup_seconds"] += perf_counter() - began

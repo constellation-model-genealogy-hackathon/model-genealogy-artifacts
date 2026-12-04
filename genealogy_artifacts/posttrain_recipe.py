@@ -146,6 +146,7 @@ def validate_stage(step, datasets):
                 "rollout_response_quantum",
                 "score_pack_tokens",
                 "rollout_prompt_lookup_tokens",
+                "rollout_lookup_backend",
                 "rollout_action_format",
             }
             if rl
@@ -272,6 +273,11 @@ def validate_stage(step, datasets):
             )
             if step["rollout_decode"] == "transformers":
                 raise ValueError("Tail prompt lookup requires CUDA graph rollout")
+        if "rollout_lookup_backend" in step and (
+            "rollout_prompt_lookup_tokens" not in step
+            or step["rollout_lookup_backend"] not in ("transformers", "batched")
+        ):
+            raise ValueError("A lookup backend requires an enabled prompt-lookup width")
         if step.get("rollout_action_format", "json") not in (
             "json",
             "gemma_native_or_json",

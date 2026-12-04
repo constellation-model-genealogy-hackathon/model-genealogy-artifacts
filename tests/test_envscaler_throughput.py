@@ -1082,3 +1082,80 @@ def test_gemma_sliced_graph_verifies_policy_continuations_after_other_tool_turns
             max_tokens=12,
         )
     assert sorted(submitted) == [(5, [7] * 12), (10, [7] * 11), (15, [7] * 6)]
+
+
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_batched_verification_matches_native_greedy_after_rejected_drafts(family):
+    from transformers.generation.logits_process import LogitsProcessorList
+
+    from genealogy_artifacts.posttrain_lookup import verify_tail
+
+    model = student(family)
+    ids = torch.tensor([[4, 7, 19, 21] * 9])
+    # Keep the recent range in a sliding layer, then reject candidates sampled
+    # from other places in the transcript. Compare each subsequent live token.
+    seen = ids
+    for _ in range(14):
+        token = (
+            model(input_ids=seen, use_cache=False)
+            .logits[:, -1]
+            .argmax(-1, keepdim=True)
+        )
+        seen = torch.cat((seen, token), dim=1)
+    cache = model(input_ids=ids[:, :-1], use_cache=True).past_key_values
+    tail, stats = verify_tail(
+        model, ids, cache, 14, 8, LogitsProcessorList(), [], sample=False
+    )
+    assert tail.tolist() == seen[:, ids.size(1) :].tolist()
+    assert stats["prompt_lookup_forwards"] > 0
+    assert stats["prompt_lookup_proposed"] > stats["prompt_lookup_accepted"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Gemma verified graph tail")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family):
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [
+        i for i in range(model.config.vocab_size) if i != 7
+    ]
+    sampler = GraphSampler([2], lookup_tokens=32, lookup_backend="batched")
+    generated = sampler(model, TOKENIZER, [[7] * 140], 225, 0.8)
+    assert generated == [([7] * 225, True)]
+    assert sampler.metrics["prompt_lookup_tokens"] == 97
+    assert (
+        sampler.metrics["prompt_lookup_proposed"]
+        == sampler.metrics["prompt_lookup_accepted"]
+    )
+    assert sampler.metrics["prompt_lookup_forwards"] == 3
+
+
+@torch.no_grad()
+def test_batched_prompt_verification_stops_on_an_undrafted_eos():
+    from transformers.generation.logits_process import (
+        LogitsProcessorList,
+        SuppressTokensLogitsProcessor,
+    )
+
+    from genealogy_artifacts.posttrain_graph_decode import SparseSuppression
+    from genealogy_artifacts.posttrain_lookup import verify_tail
+
+    model = student(Gemma4TextConfig)
+    ids = torch.tensor([[7] * 32])
+    past = model(input_ids=ids[:, :-1], use_cache=True).past_key_values
+    suppress = SuppressTokensLogitsProcessor(
+        [i for i in range(model.config.vocab_size) if i != 2], device=model.device
+    )
+    proc = LogitsProcessorList(
+        [SparseSuppression(suppress, model.config.vocab_size, model.device)]
+    )
+    out, stats = verify_tail(model, ids, past, 19, 8, proc, [2], sample=True)
+    assert out.tolist() == [[2]]
+    assert stats == {
+        "prompt_lookup_forwards": 1,
+        "prompt_lookup_proposed": 8,
+        "prompt_lookup_accepted": 0,
+    }

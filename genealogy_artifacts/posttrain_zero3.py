@@ -315,6 +315,7 @@ class CollectiveRollouts:
                     pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
                     split_sliding=spec.get("rollout_sliding_attention") == "split",
                     lookup_tokens=spec.get("rollout_prompt_lookup_tokens", 0),
+                    lookup_backend=spec.get("rollout_lookup_backend", "transformers"),
                 )
             started = perf_counter()
             items = rollout(
