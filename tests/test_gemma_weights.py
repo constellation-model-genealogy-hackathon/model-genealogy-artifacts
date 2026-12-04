@@ -9,6 +9,7 @@ from transformers import (
     Gemma4TextConfig,
     Gemma4UnifiedConfig,
     Gemma4UnifiedTextConfig,
+    GenerationConfig,
 )
 
 from genealogy_artifacts.posttrain_updates import token_logps
@@ -62,6 +63,18 @@ def test_gemma_released_layout_and_portable_text_reload(tmp_path, unified):
         save_file(released, tmp_path / "model.safetensors")
     else:
         write_weights(tmp_path, released.items(), len(released))
+
+    if torch.cuda.is_available():
+        from scripts.qualify_gemma_served_policy import released_model
+
+        generation = GenerationConfig(eos_token_id=[3, 9], pad_token_id=0)
+        generation.save_pretrained(tmp_path)
+        diagnostic_model = released_model(tmp_path)
+        assert diagnostic_model.generation_config.eos_token_id == [3, 9]
+        from genealogy_artifacts.posttrain_rollouts import check_response_quantum
+
+        check_response_quantum(diagnostic_model)
+        del diagnostic_model
 
     config = read_config(tmp_path)
     files = TensorFiles(tmp_path, config)

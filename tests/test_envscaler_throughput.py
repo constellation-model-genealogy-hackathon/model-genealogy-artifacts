@@ -264,9 +264,7 @@ def test_gemma_packed_scoring_distributes_existing_packs_by_synchronous_round():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled BF16 Gemma scorer")
 @pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
-def test_compiled_gemma_policy_loss_preserves_clipped_gradients(family, monkeypatch):
-    from genealogy_artifacts import posttrain_updates as updates
-
+def test_compiled_gemma_policy_loss_preserves_clipped_gradients(family):
     model = student(family, "cuda").to(torch.bfloat16)
     task = Task("sample", [])
     rows = [
@@ -285,9 +283,9 @@ def test_compiled_gemma_policy_loss_preserves_clipped_gradients(family, monkeypa
             k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None
         }
 
-    actual, optimized = gradients()
-    monkeypatch.setattr(updates, "_compiled_token_nll", updates._token_nll)
     expected, reference = gradients()
+    spec["compile_policy_loss"] = True
+    actual, optimized = gradients()
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
     assert optimized.keys() == reference.keys()
     for name in reference:
@@ -1108,7 +1106,10 @@ def test_native_tool_observation_uses_released_role_and_preserves_prefix(monkeyp
     assert parser.observation("check", "result", 2, 12) == [50, 71, 72]
 
 
-def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits():
+@pytest.mark.parametrize("slice_to_shortest", [False, True])
+def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits(
+    slice_to_shortest,
+):
     from transformers import GenerationConfig
 
     from genealogy_artifacts.posttrain_data import Task
@@ -1162,6 +1163,7 @@ def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits()
         )
         if quantum:
             spec["rollout_response_quantum"] = quantum
+            spec["rollout_slice_to_shortest"] = slice_to_shortest
         result = rollout(
             SimpleNamespace(eval=lambda: None, generation_config=GenerationConfig()),
             None,
@@ -1186,6 +1188,45 @@ def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits()
     assert any(capped and len(action) == 12 for _, _, action, capped in sliced[1])
     assert any(capped and len(action) < 12 for _, _, action, capped in sliced[1])
     assert sliced[3] != expected[3]
+
+
+def test_shortest_slice_batches_a_terminal_row_with_longer_native_responses():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from genealogy_artifacts.posttrain_rollouts import interleave_responses
+
+    items = [
+        Trajectory(Task(str(i), []), [i + 1] * n, [False] * n)
+        for i, n in enumerate((15, 10, 8))
+    ]
+    waves, actions = [], {}
+
+    def generate(prompts, cap):
+        waves.append(([p[0] for p in prompts], cap))
+        assert all(len(p) + cap <= 16 for p in prompts)
+        return [([7] * cap, True) for _ in prompts]
+
+    def advance(item, tokens, capped, turn):
+        assert capped and turn == 1 and item.task.key not in actions
+        actions[item.task.key] = list(tokens)
+        return True
+
+    with ThreadPoolExecutor(3) as pool:
+        interleave_responses(
+            items,
+            SimpleNamespace(),
+            generate,
+            advance,
+            pool,
+            None,
+            quantum=4,
+            width=3,
+            context=16,
+            max_tokens=4,
+            slice_to_shortest=True,
+        )
+    assert waves == [([1, 2, 3], 1), ([2, 3], 3)]
+    assert actions == {"0": [7], "1": [7] * 4, "2": [7] * 4}
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -1773,6 +1814,25 @@ def test_gemma_fused_geglu_keeps_native_intermediate_bf16_rounding():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 fused Gemma rollout")
+@pytest.mark.parametrize("width", [256, 512, 5376])
+def test_fused_gemma_norm_matches_pinned_reduction_and_scale(width):
+    from genealogy_artifacts.posttrain_decode_kernel import bf16_gemma_rms
+
+    generator = torch.Generator(device="cuda").manual_seed(width)
+    values = torch.randn(4, 3, width, generator=generator, device="cuda").bfloat16()
+    learned = torch.randn(width, generator=generator, device="cuda").bfloat16()
+    for inputs in (values, values.transpose(0, 1)):
+        state = inputs.float()
+        normalized = state * torch.pow(
+            state.square().mean(-1, keepdim=True) + 1e-6, -0.5
+        )
+        for weight in (None, learned):
+            expected = normalized if weight is None else normalized * weight.float()
+            actual = bf16_gemma_rms(inputs, weight, 1e-6)
+            torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 fused Gemma rollout")
 @pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
 @torch.no_grad()
 def test_gemma_fused_rollout_preserves_model_and_restores_training_forwards(family):
@@ -1786,15 +1846,13 @@ def test_gemma_fused_rollout_preserves_model_and_restores_training_forwards(fami
     expected = model(ids, use_cache=True)
     with gemma_rollout_pointwise(model):
         actual = model(ids, use_cache=True)
-        torch.testing.assert_close(
-            actual.logits, expected.logits, atol=0.005, rtol=0.02
-        )
+        torch.testing.assert_close(actual.logits, expected.logits, atol=0, rtol=0)
         for layer, ref in zip(
             actual.past_key_values.layers, expected.past_key_values.layers, strict=True
         ):
             for field in ("keys", "values"):
                 torch.testing.assert_close(
-                    getattr(layer, field), getattr(ref, field), atol=0.025, rtol=0.02
+                    getattr(layer, field), getattr(ref, field), atol=0, rtol=0
                 )
     assert [m.forward for m in modules] == forwards
     assert [p.data_ptr() for p in model.parameters()] == params

@@ -162,7 +162,9 @@ def compiled_fa4(backend="FLASH", *, probe=False):
 
 
 @cache
-def probe_gemma_layer(device, heads, kv_heads, width, window):
+def probe_gemma_layer(
+    device, heads, kv_heads, width, window, *, fused_global_backward=False
+):
     """Select a packed training kernel on this rank, including GQA backward."""
     import torch
 
@@ -210,13 +212,22 @@ def probe_gemma_layer(device, heads, kv_heads, width, window):
         failures = {}
         backends = ("FLASH", "TRITON")
         if width == 512 and window is None:
+            if fused_global_backward:
+                backends += ("TRITON_FUSED_BMM_BACKWARD",)
             backends += ("TRITON_BMM_BACKWARD",)
         for backend in backends:
             try:
-                if backend == "TRITON_BMM_BACKWARD":
+                if backend in {"TRITON_FUSED_BMM_BACKWARD", "TRITON_BMM_BACKWARD"}:
                     from .gemma_global_attention import packed_global_bmm_backward
 
-                    result = packed_global_bmm_backward(q, k, v, mask, 1.0)
+                    result = packed_global_bmm_backward(
+                        q,
+                        k,
+                        v,
+                        mask,
+                        1.0,
+                        fused_weights=backend == "TRITON_FUSED_BMM_BACKWARD",
+                    )
                 else:
                     result = compiled_fa4(backend, probe=True)(
                         q, k, v, mask, 1.0, heads != kv_heads, False
@@ -285,7 +296,7 @@ def flex_fa4_forward(
     if not isinstance(attention_mask, BlockMask):
         raise ValueError("flex_fa4 requires a packed BlockMask")
     backend = getattr(module, "_packed_backend", "FLASH")
-    if backend == "TRITON_BMM_BACKWARD":
+    if backend in {"TRITON_FUSED_BMM_BACKWARD", "TRITON_BMM_BACKWARD"}:
         from .gemma_global_attention import packed_global_bmm_backward
 
         if s_aux is not None or query.shape[-1] != 512:
@@ -294,7 +305,12 @@ def flex_fa4_forward(
             "distill.gemma_global_bmm_backward"
         ):
             output = packed_global_bmm_backward(
-                query, key, value, attention_mask, scaling
+                query,
+                key,
+                value,
+                attention_mask,
+                scaling,
+                fused_weights=backend == "TRITON_FUSED_BMM_BACKWARD",
             )
         return output.transpose(1, 2).contiguous(), None
     scope = (

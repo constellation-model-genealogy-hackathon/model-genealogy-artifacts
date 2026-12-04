@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 def bf16_gelu_table(device):
@@ -27,6 +28,64 @@ def bf16_geglu(gate, up, table):
     output = torch.empty_like(gate)
     _bf16_geglu[(triton.cdiv(gate.numel(), 256),)](
         gate, up, table, output, gate.numel(), BLOCK=256
+    )
+    return output
+
+
+@triton.jit
+def _fp32_squares(x, squares, count, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(x + offsets, mask=offsets < count, other=0).to(tl.float32)
+    tl.store(squares + offsets, value * value, mask=offsets < count)
+
+
+@triton.jit
+def _scale_normalized(
+    x,
+    mean_square,
+    weight,
+    out,
+    count,
+    width: tl.constexpr,
+    weighted: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < count
+    value = tl.load(x + offsets, mask=valid, other=0).to(tl.float32)
+    mean = tl.load(mean_square + offsets // width, mask=valid, other=0)
+    normalized = value * libdevice.rsqrt(mean + eps)
+    if weighted:
+        normalized *= tl.load(weight + offsets % width).to(tl.float32)
+    tl.store(out + offsets, normalized, mask=valid)
+
+
+def bf16_gemma_rms(x, weight, eps):
+    """Keep PyTorch's FP32 reduction order and inverse RMS for the pinned policy."""
+    if not x.is_contiguous() or (weight is not None and not weight.is_contiguous()):
+        state = x.float()
+        normalized = state * torch.pow(
+            state.square().mean(-1, keepdim=True) + eps, -0.5
+        )
+        return (normalized if weight is None else normalized * weight.float()).to(
+            x.dtype
+        )
+    squares = torch.empty_like(x, dtype=torch.float32)
+    grid = (triton.cdiv(x.numel(), 256),)
+    _fp32_squares[grid](x, squares, x.numel(), BLOCK=256)
+    means = squares.mean(-1, keepdim=True)
+    output = torch.empty_like(x)
+    _scale_normalized[grid](
+        x,
+        means,
+        weight,
+        output,
+        x.numel(),
+        x.size(-1),
+        weight is not None,
+        eps,
+        BLOCK=256,
     )
     return output
 

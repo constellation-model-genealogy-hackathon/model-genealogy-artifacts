@@ -16,18 +16,19 @@ def _query_blocks(boundaries, heads):
             yield left, start, min(start + width, right)
 
 
-def _probabilities(q, k, heads, rows, scale, past):
-    scores = torch.bmm(q, k.transpose(1, 2), out_dtype=torch.float32) * scale
-    scores = scores.view(heads, rows, -1)
-    keys = torch.arange(scores.shape[-1], device=q.device)
-    queries = torch.arange(past, past + rows, device=q.device)
+def _backward_weights(scores, dp, heads, rows, scale, past):
+    scores = (scores * scale).view(heads, rows, -1)
+    keys = torch.arange(scores.shape[-1], device=scores.device)
+    queries = torch.arange(past, past + rows, device=scores.device)
     scores.masked_fill_(keys[None, :] > queries[:, None], -torch.inf)
-    return scores.softmax(-1).view(q.shape[0], q.shape[1], -1)
+    p = scores.softmax(-1).view_as(dp)
+    ds = (p * (dp - (p * dp).sum(-1, keepdim=True)) * scale).to(torch.bfloat16)
+    return ds, p.to(torch.bfloat16)
 
 
 class _PackedGlobalAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, key, value, mask, scale):
+    def forward(ctx, query, key, value, mask, scale, fused_weights):
         from .attention import compiled_fa4
 
         assert query.dtype == key.dtype == value.dtype == torch.bfloat16
@@ -42,6 +43,7 @@ class _PackedGlobalAttention(torch.autograd.Function):
         ctx.save_for_backward(query, key, value)
         ctx.boundaries = mask.pack_boundaries
         ctx.scale = scale
+        ctx.fused_weights = fused_weights
         return out.detach()
 
     @staticmethod
@@ -52,26 +54,34 @@ class _PackedGlobalAttention(torch.autograd.Function):
         dq = torch.empty_like(query)
         dk = torch.zeros_like(key, dtype=torch.float32)
         dv = torch.zeros_like(value, dtype=torch.float32)
+        weights = _backward_weights
+        if ctx.fused_weights:
+            from .gemma_global_backward_kernel import fused_backward_weights
+
+            weights = fused_backward_weights
         for left, start, end in _query_blocks(ctx.boundaries, heads):
             q = query[0, :, start:end].reshape(kv, -1, dim)
             k = key[0, :, left:end]
             v = value[0, :, left:end]
             dy = grad[0, :, start:end].reshape(kv, -1, dim)
-            p = _probabilities(q, k, heads, end - start, ctx.scale, start - left)
+            scores = torch.bmm(q, k.transpose(1, 2), out_dtype=torch.float32)
             dp = torch.bmm(dy, v.transpose(1, 2), out_dtype=torch.float32)
-            ds = (p * (dp - (p * dp).sum(-1, keepdim=True)) * ctx.scale).to(q.dtype)
+            ds, p = weights(
+                scores, dp, heads, end - start, ctx.scale, start - left
+            )
+            del scores, dp
             dq[0, :, start:end] = torch.bmm(ds, k).view(heads, -1, dim)
             dk[0, :, left:end] += torch.bmm(
                 ds.transpose(1, 2), q, out_dtype=torch.float32
             )
             dv[0, :, left:end] += torch.bmm(
-                p.to(dy.dtype).transpose(1, 2), dy, out_dtype=torch.float32
+                p.transpose(1, 2), dy, out_dtype=torch.float32
             )
-        return dq, dk.to(key.dtype), dv.to(value.dtype), None, None
+        return dq, dk.to(key.dtype), dv.to(value.dtype), None, None, None
 
 
-def packed_global_bmm_backward(query, key, value, mask, scale):
+def packed_global_bmm_backward(query, key, value, mask, scale, *, fused_weights=False):
     """Apply only to the global causal mask built by packed_block_mask."""
     if mask.pack_window is not None:
         raise ValueError("The wide-head GQA kernel implements causal global attention")
-    return _PackedGlobalAttention.apply(query, key, value, mask, scale)
+    return _PackedGlobalAttention.apply(query, key, value, mask, scale, fused_weights)

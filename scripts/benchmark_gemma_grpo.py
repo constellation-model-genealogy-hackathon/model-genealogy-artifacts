@@ -192,6 +192,7 @@ def model_check():
     spec = dict(
         kind="rl",
         logprob_backend="selected",
+        compile_policy_loss=True,
         temperature=0.8,
         clip_ratio=0.2,
         samples_per_prompt=2,

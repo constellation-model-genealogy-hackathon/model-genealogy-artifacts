@@ -3,21 +3,27 @@
 import argparse
 import json
 import math
-from contextlib import contextmanager
+import random
+import sys
+from collections import Counter
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
+from threading import Lock
+from time import perf_counter
 from unittest.mock import patch
 
 import requests
 import torch
 
-from genealogy_artifacts import posttrain_vllm_rollout as rollout
-from genealogy_artifacts.posttrain_weights import (
-    TensorFiles,
-    construct_sharded_model,
-    layout,
-    read_config,
-    read_parameter,
-)
+with redirect_stdout(sys.stderr):
+    from genealogy_artifacts import posttrain_vllm_rollout as rollout
+    from genealogy_artifacts.posttrain_weights import (
+        TensorFiles,
+        construct_sharded_model,
+        layout,
+        read_config,
+        read_parameter,
+    )
 
 
 @torch.no_grad()
@@ -143,29 +149,339 @@ def checked_weight_updates():
         yield
 
 
-def main():
+@torch.no_grad()
+def released_model(checkpoint):
+    from transformers import GenerationConfig
     from transformers.initialization import no_init_weights
 
+    config = read_config(checkpoint)
+    files = TensorFiles(checkpoint, config)
+    config.transformers_weights = None
+    with no_init_weights(), torch.device("cuda"):
+        model = construct_sharded_model(config)
+    model.tie_weights()
+    for tensor, names in layout(model, files):
+        tensor.copy_(read_parameter(files, names, tensor.shape, tensor.dtype))
+    if (Path(checkpoint) / "generation_config.json").is_file():
+        model.generation_config = GenerationConfig.from_pretrained(
+            checkpoint, local_files_only=True
+        )
+    return model.eval()
+
+
+def probability_delta(expected, actual):
+    top = expected.topk(8).indices
+    ref, served = (
+        torch.log_softmax(x.double() / 0.8, dim=-1) for x in (expected, actual)
+    )
+    p = ref.exp()
+    return dict(
+        argmax_match=actual.argmax().item() == top[0].item(),
+        max_top8=(actual - expected)[top].abs().max().item(),
+        tv=(actual.exp() - expected.exp()).abs().sum().item() / 2,
+        sampling_tv=(p - served.exp()).abs().sum().item() / 2,
+        sampling_kl=(p * (ref - served)).sum().item(),
+    )
+
+
+@torch.inference_mode()
+def fp32_controls(checkpoint, references, served):
+    """Compare BF16 paths to FP32 arithmetic on the same released tensor values."""
+    if served is not None and len(references) != len(served):
+        raise ValueError("Expected serving scores for every reference prompt")
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    torch.backends.cudnn.conv.fp32_precision = "ieee"
+    model = released_model(checkpoint).float()
+    checks = []
+    for index, (prompt, scores) in enumerate(references):
+        tokens = torch.tensor([prompt], device=model.device)
+        logits = model(tokens, use_cache=False, logits_to_keep=1).logits[0, -1]
+        expected = logits.float().log_softmax(-1).cpu()
+        row = dict(prefix=len(prompt), trainer_bf16=probability_delta(expected, scores))
+        if served is not None:
+            row["paged_bf16"] = probability_delta(expected, served[index])
+        checks.append(row)
+    return checks
+
+
+@torch.inference_mode()
+def native_controls(model, references):
+    """Measure the variation from batching and KV reuse in the pinned trainer itself."""
+    checks = {}
+    for batch_size in (1, 2):
+        for cached in (False, True):
+            key = (
+                f"batch_{batch_size}_{'cached_last_token' if cached else 'full_prompt'}"
+            )
+            rows = []
+            for prompt, expected in references:
+                tokens = torch.tensor([prompt], device=model.device).repeat(
+                    batch_size, 1
+                )
+                torch.cuda.synchronize(model.device)
+                started = perf_counter()
+                if cached:
+                    past = model(
+                        tokens[:, :-1], use_cache=True, logits_to_keep=1
+                    ).past_key_values
+                    result = model(
+                        tokens[:, -1:],
+                        past_key_values=past,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    del past
+                else:
+                    result = model(tokens, use_cache=False, logits_to_keep=1)
+                actual = result.logits[0, -1].float().log_softmax(-1).cpu()
+                del result
+                rows.append(
+                    dict(
+                        prefix=len(prompt),
+                        **probability_delta(expected, actual),
+                        seconds=perf_counter() - started,
+                    )
+                )
+            checks[key] = rows
+    return checks
+
+
+def bound_native_tasks(bundle, source, workers, count):
+    """Select repeatable training tasks after checking each worker and roster."""
+    from genealogy_artifacts.posttrain_data import Task
+    from genealogy_artifacts.posttrain_rollouts import request_worker
+    from genealogy_artifacts.recipe import checksum, identity
+
+    if source["kind"] != "envscaler" or source["partition"] != "rl":
+        raise ValueError("Expected the bound EnvScaler training partition")
+    path = bundle / "tasks.json"
+    tasks = json.loads(path.read_text())
+    digest = checksum(path)
+    agents = [dict(source, url=url, timeout=30) for url in workers]
+    with requests.Session() as client:
+        client.trust_env = False
+        for agent in agents:
+            info = request_worker(client, agent, "info")
+            if (
+                identity(info) != source["worker_sha256"]
+                or info["bundle"]["tasks.json"] != digest
+                or len(tasks) != source["num_samples"]
+            ):
+                raise ValueError(
+                    "The training roster and worker must match the bound template"
+                )
+    selected = random.Random(7101).sample(range(len(tasks)), count)
+    return [
+        (index, Task(tasks[index]["task_id"], [], agent=agents[row % len(agents)]))
+        for row, index in enumerate(selected)
+    ]
+
+
+@torch.inference_mode()
+def native_references(checkpoint, bundle, template, worker):
+    """Score four native prompts and their eight-token policy continuations."""
+    import yaml
+    from transformers import AutoTokenizer
+
+    from genealogy_artifacts.posttrain_rollouts import initial_trajectory
+
+    source = yaml.safe_load(template.read_text())["datasets"]["rl"]
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    selected = bound_native_tasks(bundle, source, [worker], 4)
+    prompts = []
+    with requests.Session() as client:
+        client.trust_env = False
+        for index, task in selected:
+            with ExitStack() as lifetime:
+                trajectory = initial_trajectory(
+                    task, tokenizer, client, lifetime, 8102 + index
+                )
+                prompts.append(trajectory.tokens)
+    model = released_model(checkpoint)
+    reference_rows = []
+    for prompt in prompts:
+        tokens = torch.tensor([prompt], device=model.device)
+        original = model(tokens, use_cache=False, logits_to_keep=1).logits[0, -1]
+        reference_rows.append((prompt, original.float().log_softmax(-1).cpu()))
+        cached = model(tokens, use_cache=True, logits_to_keep=1)
+        continuation = list(prompt)
+        for _ in range(8):
+            next_id = cached.logits[0, -1].argmax().reshape(1, 1)
+            continuation.append(next_id.item())
+            cached = model(
+                next_id,
+                past_key_values=cached.past_key_values,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+        del cached
+        tokens = torch.tensor([continuation], device=model.device)
+        extended = model(tokens, use_cache=False, logits_to_keep=1).logits[0, -1]
+        reference_rows.append((continuation, extended.float().log_softmax(-1).cpu()))
+    return reference_rows
+
+
+def native_rollout(checkpoint, bundle, recipe_path, workers, seconds):
+    """Run two groups through the same pipelined generation and native tools as GRPO."""
+    import yaml
+    from transformers import AutoTokenizer
+
+    from genealogy_artifacts import posttrain_rollouts as episodes
+    from genealogy_artifacts.posttrain_graph_decode import (
+        GraphSampler,
+        gemma_rollout_pointwise,
+    )
+
+    if seconds <= 0:
+        raise ValueError("The native benchmark time limit must be positive")
+    recipe = yaml.safe_load(recipe_path.read_text())
+    source = recipe["datasets"]["rl"]
+    (stage,) = recipe["stages"]
+    if (
+        stage["rollout_decode"] != "cuda_graph_pipelined"
+        or stage["rollout_backend"] != "replicated_envscaler"
+    ):
+        raise ValueError(
+            "The single-GPU rollout benchmark requires pipelined replicated EnvScaler"
+        )
+    selected = bound_native_tasks(bundle, source, workers, 2)
+    group_size = stage["samples_per_prompt"]
+    tasks = [task for _, task in selected for _ in range(group_size)]
+    model = released_model(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    sampler = GraphSampler.from_stage(episodes.eos_ids(model, tokenizer), stage)
+    counts = Counter()
+    lock = Lock()
+    request = episodes.request_worker
+
+    def counted(client, agent, method, **kwargs):
+        response = request(client, agent, method, **kwargs)
+        with lock:
+            counts[method] += 1
+        return response
+
+    torch.manual_seed(7101)
+    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.synchronize()
+    start = perf_counter()
+
+    def check_deadline():
+        if perf_counter() - start > seconds:
+            raise TimeoutError("Native rollout benchmark exceeded its time limit")
+
+    timings = {"environment_phase_seconds": 0.0}
+    with (
+        patch.object(episodes, "request_worker", counted),
+        (
+            gemma_rollout_pointwise(model)
+            if stage.get("rollout_fused_pointwise")
+            else nullcontext()
+        ),
+    ):
+        items = episodes.rollout(
+            model,
+            tokenizer,
+            tasks,
+            stage,
+            temperature=stage["temperature"],
+            seed=7101,
+            group_size=group_size,
+            timings=timings,
+            sampler=sampler,
+            check_cancelled=check_deadline,
+        )
+    torch.cuda.synchronize()
+    elapsed = perf_counter() - start
+    rewards = [row.reward for row in items]
+    if (
+        len(rewards) != len(tasks)
+        or counts["reset"] != len(tasks)
+        or counts["close"] != len(tasks)
+    ):
+        raise ValueError("The native episode count is incomplete")
+    if not counts["step"] or not all(0 <= reward <= 1 for reward in rewards):
+        raise ValueError("Expected native tool activity and valid rewards")
+    actions = sum(sum(row.mask) for row in items)
+    return dict(
+        episodes=len(tasks),
+        optimizer_updates=0,
+        counts=dict(counts),
+        actions=actions,
+        rollout_seconds=elapsed,
+        action_tokens_per_second=actions / elapsed,
+        positive_episodes=sum(reward > 0 for reward in rewards),
+        mixed_reward_groups=sum(
+            len(set(rewards[i : i + group_size])) > 1
+            for i in range(0, len(tasks), group_size)
+        ),
+        peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
+        decoder_metrics=sampler.metrics,
+        **timings,
+    )
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("reference")
     capture.add_argument("checkpoint", type=Path)
     capture.add_argument("out", type=Path)
+    native = commands.add_parser("native-reference")
+    native.add_argument("checkpoint", type=Path)
+    native.add_argument("bundle", type=Path)
+    native.add_argument("template", type=Path)
+    native.add_argument("out", type=Path)
+    native.add_argument("--worker", default="http://127.0.0.1:18869")
+    episodes = commands.add_parser("native-rollout")
+    episodes.add_argument("checkpoint", type=Path)
+    episodes.add_argument("bundle", type=Path)
+    episodes.add_argument("recipe", type=Path)
+    episodes.add_argument("--workers", nargs="+", required=True)
+    episodes.add_argument("--seconds", type=int, default=255)
+    controls = commands.add_parser("native-controls")
+    controls.add_argument("checkpoint", type=Path)
+    controls.add_argument("reference", type=Path)
+    oracle = commands.add_parser("fp32-controls")
+    oracle.add_argument("checkpoint", type=Path)
+    oracle.add_argument("reference", type=Path)
+    oracle.add_argument("--served-scores", type=Path)
     check = commands.add_parser("compare")
     check.add_argument("reference", type=Path)
     check.add_argument("--port", type=int, default=19887)
     args = parser.parse_args()
     if args.command == "reference":
-        config = read_config(args.checkpoint)
-        files = TensorFiles(args.checkpoint, config)
-        config.transformers_weights = None
-        with no_init_weights(), torch.device("cuda"):
-            model = construct_sharded_model(config)
-        model.tie_weights()
-        with torch.no_grad():
-            for tensor, names in layout(model, files):
-                tensor.copy_(read_parameter(files, names, tensor.shape, tensor.dtype))
-        torch.save(reference(model), args.out)
+        torch.save(reference(released_model(args.checkpoint)), args.out)
+    elif args.command == "native-reference":
+        torch.save(
+            native_references(args.checkpoint, args.bundle, args.template, args.worker),
+            args.out,
+        )
+    elif args.command == "native-rollout":
+        print(
+            json.dumps(
+                native_rollout(
+                    args.checkpoint,
+                    args.bundle,
+                    args.recipe,
+                    args.workers,
+                    args.seconds,
+                ),
+                indent=2,
+            )
+        )
+    elif args.command == "native-controls":
+        rows = torch.load(args.reference, weights_only=True)
+        print(
+            json.dumps(native_controls(released_model(args.checkpoint), rows), indent=2)
+        )
+    elif args.command == "fp32-controls":
+        rows = torch.load(args.reference, weights_only=True)
+        served = (
+            torch.load(args.served_scores, weights_only=True)
+            if args.served_scores
+            else None
+        )
+        print(json.dumps(fp32_controls(args.checkpoint, rows, served), indent=2))
     else:
         with requests.Session() as client:
             client.trust_env = False

@@ -133,11 +133,13 @@ def packed_sft_window(config):
     )
 
 
-def packed_attention_runtime(config, device):
+def packed_attention_runtime(config, device, *, fused_global_backward=False):
     window = packed_sft_window(config)
     runtime = fa4_runtime(device)
     text = config.get_text_config()
     if text.model_type not in GEMMA_TEXT:
+        if fused_global_backward:
+            raise ValueError("Fused global backward requires packed Gemma attention")
         return runtime
     layers = {}
     for i, kind in enumerate(text.layer_types):
@@ -148,6 +150,7 @@ def packed_attention_runtime(config, device):
             cfg.num_key_value_heads,
             cfg.head_dim,
             window if kind == "sliding_attention" else None,
+            fused_global_backward=fused_global_backward and kind == "full_attention",
         )
         if selected != layers.setdefault(kind, selected):
             raise ValueError(f"Inconsistent Gemma head geometry for {kind}")
@@ -160,11 +163,13 @@ def packed_attention_runtime(config, device):
 
 
 @contextmanager
-def sft_attention(model, *, fused_loss=False):
+def sft_attention(model, *, fused_loss=False, fused_global_backward=False):
     if model.device.type != "cuda":
         yield
         return
-    runtime = packed_attention_runtime(model.config, model.device)
+    runtime = packed_attention_runtime(
+        model.config, model.device, fused_global_backward=fused_global_backward
+    )
     register_packed_attention(FLEX_FA4)
     previous = model.config._attn_implementation
     original_forward = model.forward
@@ -466,13 +471,15 @@ def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
     items = [item for item, _ in minibatch]
     # Gemma has already soft-capped these logits. Fuse the FP32
     # temperature scaling, normalization and label lookup across the vocab.
-    nll = (
-        _compiled_token_nll
-        if model.device.type == "cuda"
-        and model.config.model_type in GEMMA_TEXT
-        and model.dtype == torch.bfloat16
-        else _token_nll
-    )
+    nll = _token_nll
+    if spec.get("compile_policy_loss", False):
+        if (
+            model.device.type != "cuda"
+            or model.config.model_type not in GEMMA_TEXT
+            or model.dtype != torch.bfloat16
+        ):
+            raise ValueError("Compiled policy loss requires a CUDA BF16 Gemma policy")
+        nll = _compiled_token_nll
     if spec["logprob_backend"] == "packed":
         rows = [
             Example(

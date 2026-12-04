@@ -411,17 +411,7 @@ class CollectiveRollouts:
             if spec.get("rollout_decode") in {"cuda_graph", "cuda_graph_pipelined"}:
                 from .posttrain_graph_decode import GraphSampler
 
-                sampler = GraphSampler(
-                    stops,
-                    pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
-                    split_sliding=spec.get("rollout_sliding_attention") == "split",
-                    lookup_tokens=spec.get("rollout_prompt_lookup_tokens", 0),
-                    lookup_backend=spec.get("rollout_lookup_backend", "transformers"),
-                    lookup_rows=spec.get("rollout_lookup_rows", 1),
-                    prefix_batches=spec.get("rollout_prefix_batches", 1),
-                    bucket_prefill=spec.get("rollout_bucket_prefill", False),
-                    rollout_context=spec["context"],
-                )
+                sampler = GraphSampler.from_stage(stops, spec)
             started = perf_counter()
             items = rollout(
                 self.model,
@@ -667,7 +657,11 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
     backward_seconds = optimizer_seconds = 0.0
     packed_rl = rl and stage["logprob_backend"] == "packed"
     with (
-        sft_attention(model, fused_loss=not rl)
+        sft_attention(
+            model,
+            fused_loss=not rl,
+            fused_global_backward=stage.get("fused_global_backward", False),
+        )
         if iterations and (not rl or packed_rl)
         else nullcontext()
     ):
@@ -1435,12 +1429,20 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     ) or any(recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations):
         from transformers import AutoConfig
 
-        attention_runtime = packed_attention_runtime(
-            AutoConfig.from_pretrained(
-                recipe.model["checkpoint"], local_files_only=True
-            ),
-            torch.device("cuda", torch.cuda.current_device()),
+        config = AutoConfig.from_pretrained(
+            recipe.model["checkpoint"], local_files_only=True
         )
+        device = torch.device("cuda", torch.cuda.current_device())
+        attention_runtime = packed_attention_runtime(config, device)
+        overrides = {
+            stage["name"]: packed_attention_runtime(
+                config, device, fused_global_backward=True
+            )
+            for stage in recipe.stages
+            if stage.get("fused_global_backward")
+        }
+        if overrides:
+            attention_runtime["stage_overrides"] = overrides
     deepspeed.init_distributed(dist_backend="nccl")
     pointer = path / "resume-zero3.json"
     owner = path / ".zero3-run.json"

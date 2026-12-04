@@ -145,6 +145,8 @@ def validate_stage(step, datasets):
                 "rollout_session_batch_size",
                 "rollout_response_quantum",
                 "score_pack_tokens",
+                "compile_policy_loss",
+                "fused_global_backward",
                 "rollout_prompt_lookup_tokens",
                 "rollout_lookup_backend",
                 "rollout_lookup_rows",
@@ -153,6 +155,7 @@ def validate_stage(step, datasets):
                 "zero3_cpu_parameter_shards",
                 "rollout_fused_pointwise",
                 "rollout_refill_sessions",
+                "rollout_slice_to_shortest",
                 "rollout_action_format",
                 "rollout_vllm_url",
             }
@@ -340,6 +343,16 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "Sharded rollout requires device-resident parameter partitions"
                 )
+        if (
+            "compile_policy_loss" in step
+            and type(step["compile_policy_loss"]) is not bool
+        ):
+            raise ValueError("compile_policy_loss must be a boolean")
+        if "fused_global_backward" in step:
+            if type(step["fused_global_backward"]) is not bool:
+                raise ValueError("fused_global_backward must be a boolean")
+            if step["fused_global_backward"] and step["logprob_backend"] != "packed":
+                raise ValueError("Fused global backward requires packed policy scoring")
         if "rollout_fused_pointwise" in step:
             if type(step["rollout_fused_pointwise"]) is not bool:
                 raise ValueError("rollout_fused_pointwise must be a boolean")
@@ -349,6 +362,16 @@ def validate_stage(step, datasets):
             }:
                 raise ValueError(
                     "Fused pointwise rollout requires a gathered EnvScaler replica"
+                )
+        if "rollout_slice_to_shortest" in step:
+            if type(step["rollout_slice_to_shortest"]) is not bool:
+                raise ValueError("rollout_slice_to_shortest must be a boolean")
+            if (
+                step["rollout_slice_to_shortest"]
+                and "rollout_response_quantum" not in step
+            ):
+                raise ValueError(
+                    "Batching different response limits requires sliced decode"
                 )
         if "rollout_refill_sessions" in step:
             if type(step["rollout_refill_sessions"]) is not bool:

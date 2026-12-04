@@ -513,6 +513,7 @@ def interleave_responses(
     context,
     max_tokens,
     refill=None,
+    slice_to_shortest=False,
 ):
     """Share decode slots between long actions and other native episodes."""
     ready = [PendingResponse(item) for item in batch]
@@ -541,17 +542,21 @@ def interleave_responses(
                 continue
 
             limit = quantum if len(ready) + len(pending) > 1 else max_tokens
-            cap = min(limit, ready[0].remaining(context, max_tokens))
-            group, waiting = [], []
-            for state in ready:
-                if (
-                    len(group) < width
-                    and min(limit, state.remaining(context, max_tokens)) == cap
-                ):
-                    group.append(state)
-                else:
-                    waiting.append(state)
-            ready = waiting
+            if slice_to_shortest:
+                group, ready = ready[:width], ready[width:]
+                cap = min(limit, *(s.remaining(context, max_tokens) for s in group))
+            else:
+                cap = min(limit, ready[0].remaining(context, max_tokens))
+                group, waiting = [], []
+                for state in ready:
+                    if (
+                        len(group) < width
+                        and min(limit, state.remaining(context, max_tokens)) == cap
+                    ):
+                        group.append(state)
+                    else:
+                        waiting.append(state)
+                ready = waiting
 
             def sample_group():
                 prompts = [state.trajectory.tokens + state.tokens for state in group]
@@ -797,6 +802,7 @@ def rollout(
                         context=context,
                         max_tokens=max_new_tokens,
                         refill=refill if refilling else None,
+                        slice_to_shortest=spec.get("rollout_slice_to_shortest", False),
                     )
                     continue
                 turn = 0

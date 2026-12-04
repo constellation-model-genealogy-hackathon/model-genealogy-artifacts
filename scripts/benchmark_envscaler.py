@@ -134,6 +134,12 @@ def fixture(args):
         stage["zero3_cpu_parameter_shards"] = True
     if args.fused_pointwise:
         stage["rollout_fused_pointwise"] = True
+    if getattr(args, "slice_to_shortest", False):
+        stage["rollout_slice_to_shortest"] = True
+    if getattr(args, "fused_global_backward", False):
+        stage["fused_global_backward"] = True
+    if getattr(args, "compile_policy_loss", False):
+        stage["compile_policy_loss"] = True
     if args.refill_sessions:
         stage["rollout_refill_sessions"] = True
     if args.lookup_backend is not None:
@@ -431,6 +437,8 @@ def verify(args):
         "export_at",
         "checkpoint_every",
         "logprob_backend",
+        "compile_policy_loss",
+        "fused_global_backward",
         "rollout_backend",
         "rollout_decode",
         "rollout_sliding_attention",
@@ -445,6 +453,7 @@ def verify(args):
         "zero3_cpu_parameter_shards",
         "rollout_fused_pointwise",
         "rollout_refill_sessions",
+        "rollout_slice_to_shortest",
         "rollout_response_quantum",
         "rollout_action_format",
         "rollout_vllm_url",
@@ -789,9 +798,24 @@ def main():
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
     f.add_argument(
+        "--compile-policy-loss",
+        action="store_true",
+        help="Qualify compiled FP32 token normalization after Gemma soft-capping",
+    )
+    f.add_argument(
+        "--slice-to-shortest",
+        action="store_true",
+        help="Batch ready episodes at their shortest remaining response limit",
+    )
+    f.add_argument(
         "--refill-sessions",
         action="store_true",
         help="Replace completed native episodes within the session limit",
+    )
+    f.add_argument(
+        "--fused-global-backward",
+        action="store_true",
+        help="Probe the fused BF16 Gemma global attention gradient for packed scoring",
     )
     f.add_argument(
         "--fused-pointwise",

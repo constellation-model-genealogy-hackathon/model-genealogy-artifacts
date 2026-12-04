@@ -63,7 +63,8 @@ def test_synthetic_long_target_has_32768_labels_and_a_prompt():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 CUDA grouped GEMMs")
-def test_gemma_global_tiled_backward_matches_independent_documents():
+@pytest.mark.parametrize("fused_weights", [False, True])
+def test_gemma_global_tiled_backward_matches_independent_documents(fused_weights):
     from genealogy_artifacts.gemma_global_attention import packed_global_bmm_backward
 
     device = torch.device("cuda")
@@ -87,7 +88,7 @@ def test_gemma_global_tiled_backward_matches_independent_documents():
     k, v = (sample(kv_heads).requires_grad_() for _ in range(2))
     dy = sample(heads) * width**-0.5
     mask = packed_block_mask(bounds, device, (128, 128))
-    packed = packed_global_bmm_backward(q, k, v, mask, 1.0)
+    packed = packed_global_bmm_backward(q, k, v, mask, 1.0, fused_weights=fused_weights)
     actual = torch.autograd.grad(packed, (q, k, v), dy)
     separate = []
     for left, right in zip(bounds[:-1], bounds[1:], strict=True):

@@ -28,9 +28,7 @@ from .posttrain_weights import GEMMA_TEXT
 @contextmanager
 def gemma_rollout_pointwise(model):
     """Fuse native BF16 Gemma norm and tanh GeGLU during gathered inference."""
-    from liger_kernel.transformers.functional import liger_rms_norm
-
-    from .posttrain_decode_kernel import bf16_geglu, bf16_gelu_table
+    from .posttrain_decode_kernel import bf16_geglu, bf16_gelu_table, bf16_gemma_rms
 
     if (
         model.config.model_type not in GEMMA_TEXT
@@ -45,13 +43,7 @@ def gemma_rollout_pointwise(model):
     gelu_table = bf16_gelu_table(model.device)
 
     def norm(module, x):
-        return liger_rms_norm(
-            x,
-            getattr(module, "weight", None),
-            module.eps,
-            casting_mode="gemma",
-            in_place=False,
-        )
+        return bf16_gemma_rms(x, getattr(module, "weight", None), module.eps)
 
     def mlp(module, x):
         return module.down_proj(
@@ -334,6 +326,21 @@ def repeated_live_prefixes(graph, sequences, live_rows, active, slot):
 
 class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
+
+    @classmethod
+    def from_stage(cls, stops, spec):
+        """Use the trainer's graph and prompt-cache settings for this stage."""
+        return cls(
+            stops,
+            pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
+            split_sliding=spec.get("rollout_sliding_attention") == "split",
+            lookup_tokens=spec.get("rollout_prompt_lookup_tokens", 0),
+            lookup_backend=spec.get("rollout_lookup_backend", "transformers"),
+            lookup_rows=spec.get("rollout_lookup_rows", 1),
+            prefix_batches=spec.get("rollout_prefix_batches", 1),
+            bucket_prefill=spec.get("rollout_bucket_prefill", False),
+            rollout_context=spec["context"],
+        )
 
     def __init__(
         self,

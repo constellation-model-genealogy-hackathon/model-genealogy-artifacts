@@ -12,7 +12,6 @@ from time import perf_counter
 # import. Keep the machine-readable timing receipt's stdout channel clean.
 with redirect_stdout(sys.stderr):
     import torch
-    from transformers.initialization import no_init_weights
 
     from genealogy_artifacts.posttrain_graph_decode import (
         DecodeGraph,
@@ -20,13 +19,100 @@ with redirect_stdout(sys.stderr):
         gemma_rollout_pointwise,
     )
     from genealogy_artifacts.posttrain_prefill import PromptPrefill
-    from genealogy_artifacts.posttrain_weights import (
-        GEMMA_TEXT,
-        TensorFiles,
-        construct_sharded_model,
-        layout,
-        read_config,
-        read_parameter,
+    from genealogy_artifacts.posttrain_weights import GEMMA_TEXT, read_config
+    from scripts.qualify_gemma_served_policy import released_model
+
+
+@torch.no_grad()
+def compare_response_limits(model, *, batch, prompt, repeats):
+    """Measure the native scheduler with fixed tokens and one context-limited row."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from genealogy_artifacts.posttrain_data import Task
+    from genealogy_artifacts.posttrain_rollouts import Trajectory, interleave_responses
+
+    context = 2 * prompt
+    if batch < 2 or prompt < 16 or context > model.config.max_position_embeddings:
+        raise ValueError("Invalid mixed response length fixture")
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=2)
+    lengths = [context - 3, *([prompt] * (batch - 1))]
+    parents = [
+        [32 + (13 * i + 73 * row) % 10000 for i in range(n - 1)]
+        for row, n in enumerate(lengths)
+    ]
+    expected = {
+        "0": ([7] * 3, True, 1),
+        **{str(i): ([7] * 16, True, 1) for i in range(1, batch)},
+    }
+    measurements = {False: [], True: []}
+    work = {}
+    for repeat in range(repeats + 1):
+        for shared in (False, True) if repeat % 2 == 0 else (True, False):
+            sampler = GraphSampler(
+                [2],
+                pipeline_tools=True,
+                rollout_context=context,
+                bucket_prefill=True,
+                synchronize_draws=lambda tokens: tokens.fill_(7),
+            )
+            sampler(model, tokenizer, parents, 1, 0)
+            items = [
+                Trajectory(Task(str(i), []), row + [51], [False] * (len(row) + 1))
+                for i, row in enumerate(parents)
+            ]
+            before = sampler.metrics.copy()
+            actions, waves = {}, []
+
+            def generate(prompts, cap, sampler=sampler):
+                waves.append((len(prompts), cap))
+                return sampler(model, tokenizer, prompts, cap, 0)
+
+            def advance(item, tokens, capped, turn):
+                actions[item.task.key] = (tokens, capped, turn)
+                return True
+
+            torch.cuda.synchronize()
+            start = perf_counter()
+            with ThreadPoolExecutor(batch) as pool:
+                interleave_responses(
+                    items,
+                    sampler,
+                    generate,
+                    advance,
+                    pool,
+                    None,
+                    quantum=16,
+                    width=batch,
+                    context=context,
+                    max_tokens=16,
+                    slice_to_shortest=shared,
+                )
+            torch.cuda.synchronize()
+            elapsed = perf_counter() - start
+            if actions != expected:
+                raise ValueError("Response limits or terminal actions changed")
+            if repeat:
+                measurements[shared].append(elapsed)
+            work[shared] = dict(
+                waves=waves,
+                prefill_padded=sampler.metrics["prefill_padded_tokens"]
+                - before["prefill_padded_tokens"],
+            )
+            del sampler
+    return dict(
+        gpu=torch.cuda.get_device_name(),
+        batch=batch,
+        context=context,
+        forced_action_tokens=3 + (batch - 1) * 16,
+        variants={
+            label: dict(
+                **work[key],
+                seconds=measurements[key],
+                median_seconds=statistics.median(measurements[key]),
+            )
+            for key, label in ((False, "equal_limits"), (True, "shortest_limit"))
+        },
     )
 
 
@@ -164,6 +250,73 @@ def compare_prefill(model, args):
 
 
 @torch.no_grad()
+def compare_native_groups(model, reference, repeats):
+    """Time the same four native reset prompts and 32 fixed draws as paged serving."""
+    from types import SimpleNamespace
+
+    rows = torch.load(reference, weights_only=True)
+    if len(rows) != 8 or any(
+        extended[:-8] != prompt
+        for (prompt, _), (extended, _) in zip(rows[::2], rows[1::2], strict=True)
+    ):
+        raise ValueError(
+            "Expected four native prompts and their eight-token continuations"
+        )
+    tokenizer = SimpleNamespace(pad_token_id=model.generation_config.pad_token_id)
+    prompts = [ids for ids, _ in rows[::2] for _ in range(8)]
+    reference_actions, measurements = [], {}
+    for variant in ("native", "fused"):
+        sampler = GraphSampler([], bucket_prefill=True)
+        seconds, matches = [], []
+        with gemma_rollout_pointwise(model) if variant == "fused" else nullcontext():
+            for repetition in range(repeats + 1):
+                # Keep the captured graph across trials. Recompute the reset prompts.
+                sampler.history = PromptPrefill(bucket_prefill=True)
+                torch.manual_seed(8102 + repetition)
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                started = perf_counter()
+                generated = sampler(model, tokenizer, prompts, 64, 0.8)
+                torch.cuda.synchronize()
+                elapsed = perf_counter() - started
+                if (
+                    any(len(tokens) != 64 or not capped for tokens, capped in generated)
+                    or len(generated) != 32
+                ):
+                    raise ValueError("Incomplete fixed-work native generation")
+                if repetition:
+                    seconds.append(elapsed)
+                if variant == "native":
+                    reference_actions.append(generated)
+                else:
+                    matches.append(
+                        sum(
+                            a == b
+                            for a, b in zip(
+                                reference_actions[repetition], generated, strict=True
+                            )
+                        )
+                    )
+        measurements[variant] = dict(
+            seconds=seconds,
+            generated_tokens_per_second=2048 / statistics.median(seconds),
+            peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
+        )
+        if matches:
+            measurements[variant]["identical_draws_per_trial"] = matches
+        del sampler
+    return dict(
+        gpu=torch.cuda.get_device_name(),
+        prompts=4,
+        draws_per_prompt=8,
+        generated_tokens=2048,
+        includes_prefill=True,
+        optimizer_updates=0,
+        variants=measurements,
+    )
+
+
+@torch.no_grad()
 def run(args):
     if min(args.batch, args.prompt, args.tokens, args.repeats) < 1:
         raise ValueError(
@@ -183,15 +336,14 @@ def run(args):
         raise ValueError(
             "Cache capacity must cover the trace and fit the model context"
         )
-    files = TensorFiles(args.checkpoint, config)
-    config.transformers_weights = None
-    with no_init_weights(), torch.device("cuda"):
-        model = construct_sharded_model(config)
-    model.tie_weights()
-    model.eval()
-    for tensor, names in layout(model, files):
-        tensor.copy_(read_parameter(files, names, tensor.shape, tensor.dtype))
+    model = released_model(args.checkpoint)
 
+    if args.native_reference:
+        return compare_native_groups(model, args.native_reference, args.repeats)
+    if args.compare_response_limits:
+        return compare_response_limits(
+            model, batch=args.batch, prompt=args.prompt, repeats=args.repeats
+        )
     if args.compare_terminal_refill:
         return compare_terminal_refill(
             model, batch=args.batch, prompt=args.prompt, repeats=args.repeats
@@ -286,7 +438,12 @@ if __name__ == "__main__":
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-prefill", action="store_true")
     comparison.add_argument("--compare-terminal-refill", action="store_true")
+    comparison.add_argument("--compare-response-limits", action="store_true")
     comparison.add_argument("--compare-pointwise", action="store_true")
+    comparison.add_argument(
+        "--native-reference",
+        help="Compare native and fused draws on four bound task prompts",
+    )
     with redirect_stdout(sys.stderr):
         receipt = run(parser.parse_args())
     print(json.dumps(receipt, indent=2))
