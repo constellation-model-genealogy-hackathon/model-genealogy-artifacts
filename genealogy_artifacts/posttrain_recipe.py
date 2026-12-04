@@ -265,6 +265,7 @@ def validate_stage(step, datasets):
         if step.get("rollout_action_format", "json") not in (
             "json",
             "gemma_native_or_json",
+            "gemma_native_dialogue",
         ):
             raise ValueError("Unknown EnvScaler rollout action format")
         if "rollout_sliding_attention" in step and (

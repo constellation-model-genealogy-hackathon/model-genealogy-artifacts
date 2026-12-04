@@ -162,6 +162,9 @@ def benchmark(args):
         with lock:
             calls[method] += 1
             if method == "step":
+                calls["worker_invalid_actions"] += int(
+                    result.get("invalid_action", False)
+                )
                 if result.get("done"):
                     calls["terminal"] += 1
                     calls["positive_terminal"] += int(result.get("reward", 0) > 0)
@@ -175,8 +178,13 @@ def benchmark(args):
         input_tokens = sum(map(len, prompts))
         started = perf_counter()
         result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
+        with lock:
+            native_steps = calls["step"]
+            native_terminals = calls["terminal"]
         emit(
             "generation",
+            native_steps_so_far=native_steps,
+            native_terminals_so_far=native_terminals,
             episodes=len(prompts),
             input_tokens=input_tokens,
             cap=cap,
@@ -620,7 +628,10 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
-    f.add_argument("--action-format", choices=("json", "gemma_native_or_json"))
+    f.add_argument(
+        "--action-format",
+        choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
+    )
     f.add_argument(
         "--lookup-tokens",
         type=int,
@@ -667,7 +678,10 @@ def main():
         help="Stop the next rollout once both midpoint artifacts are durable",
     )
     check = sub.add_parser("verify")
-    check.add_argument("--action-format", choices=("json", "gemma_native_or_json"))
+    check.add_argument(
+        "--action-format",
+        choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
+    )
     check.add_argument(
         "--bf16-tflops-per-gpu",
         type=float,

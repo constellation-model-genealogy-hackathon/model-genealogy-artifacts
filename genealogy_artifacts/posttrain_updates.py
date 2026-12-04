@@ -410,7 +410,7 @@ def rollout_statistics(batch, generated, width):
         stats["truncated"] += sum(item.truncated for item in group)
         stats["mixed_reward_groups"] += len({item.reward for item in group}) > 1
         for key in ("invalid_actions", "native_envelope_actions"):
-            count = sum(getattr(item, key) for item in group)
+            count = sum(getattr(item, key, 0) for item in group)
             if count:
                 stats[key] = stats.get(key, 0) + count
 

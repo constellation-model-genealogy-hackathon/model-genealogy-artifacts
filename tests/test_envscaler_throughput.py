@@ -929,3 +929,25 @@ def test_gemma_tool_envelope_submits_exactly_one_native_action(monkeypatch):
         assert item.invalid_actions == int(not accepted)
         assert item.reward == (0.75 if accepted else 0.0)
     assert calls == [("one", action)]
+
+
+def test_native_tool_observation_uses_released_role_and_preserves_prefix(monkeypatch):
+    from genealogy_artifacts import posttrain_rollouts as roll
+
+    tokenizer = SimpleNamespace(
+        response_template={"type": "object"},
+        convert_tokens_to_ids=lambda names: [11, 12] if isinstance(names, list) else 50,
+        encode=lambda text, add_special_tokens: [21, 22, 23],
+        decode=lambda ids, skip_special_tokens: "".join(map(str, ids)),
+    )
+
+    def render(tok, messages, *, generate):
+        assert tok is tokenizer and generate
+        assert messages[-1] == {"role": "tool", "name": "check", "content": "2122"}
+        assert messages[-2]["tool_calls"][0]["function"]["name"] == "check"
+        return [5, 11, 19, 12, 50, 71, 72]
+
+    monkeypatch.setattr(roll, "chat_ids", render)
+    parser = roll.GemmaToolAction(tokenizer, native_feedback=True)
+    assert parser.observation("check", "result", 2, 50) == [71, 72]
+    assert parser.observation("check", "result", 2, 12) == [50, 71, 72]

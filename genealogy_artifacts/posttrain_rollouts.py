@@ -241,9 +241,13 @@ def initial_trajectory(task, tokenizer, client, stack, seed):
     return Trajectory(task, tokens, [False] * len(tokens), session=session)
 
 
-def observation_tokens(tokenizer, text, max_tokens, stops, previous):
+def observation_text(tokenizer, text, max_tokens):
     content = tokenizer.encode(text, add_special_tokens=False)
-    content = tokenizer.decode(content[:max_tokens], skip_special_tokens=True)
+    return tokenizer.decode(content[:max_tokens], skip_special_tokens=True)
+
+
+def observation_tokens(tokenizer, text, max_tokens, stops, previous):
+    content = observation_text(tokenizer, text, max_tokens)
     sample = [{"role": "user", "content": "."}, {"role": "assistant", "content": "."}]
     completed = chat_ids(tokenizer, sample)
     marker = max((i for i, token in enumerate(completed) if token in stops), default=-1)
@@ -266,8 +270,9 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
 class GemmaToolAction:
     """Decode one complete released Gemma tool-call envelope."""
 
-    def __init__(self, tokenizer):
+    def __init__(self, tokenizer, *, native_feedback=False):
         self.tokenizer = tokenizer
+        self.native_feedback = native_feedback
         self.open, self.close = tokenizer.convert_tokens_to_ids(
             ["<|tool_call>", "<tool_call|>"]
         )
@@ -308,6 +313,21 @@ class GemmaToolAction:
             raise ValueError("Invalid Gemma function arguments")
         return {"name": action["name"], "arguments": action["arguments"]}
 
+    def observation(self, name, text, max_tokens, previous):
+        content = observation_text(self.tokenizer, text, max_tokens)
+        call = {"type": "function", "function": {"name": name, "arguments": {}}}
+        messages = [
+            {"role": "user", "content": "."},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "name": name, "content": content},
+        ]
+        rendered = chat_ids(self.tokenizer, messages, generate=True)
+        suffix = rendered[rendered.index(self.close) + 1 :]
+        opening = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
+        if not suffix or suffix[0] != opening:
+            raise ValueError("Gemma's template did not open a native tool response")
+        return suffix[1:] if previous == opening else suffix
+
 
 def stop_or_advance(
     trajectory,
@@ -331,6 +351,7 @@ def stop_or_advance(
         return True
     agent = trajectory.task.agent
     action = None
+    native = False
     try:
         fenced = re.fullmatch(
             r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
@@ -350,6 +371,7 @@ def stop_or_advance(
             except (ValueError, KeyError, TypeError):
                 pass
             else:
+                native = True
                 trajectory.native_envelope_actions += 1
     if action is None:
         trajectory.invalid_actions += 1
@@ -367,12 +389,12 @@ def stop_or_advance(
     if turn >= agent["max_turns"]:
         trajectory.truncated = True
         return True
-    continuation = observation_tokens(
-        tokenizer,
-        str(result["observation"]),
-        agent["max_observation_tokens"],
-        stops,
-        generated[-1],
+    text = str(result["observation"])
+    limit = agent["max_observation_tokens"]
+    continuation = (
+        native_parser.observation(action["name"], text, limit, generated[-1])
+        if native and native_parser.native_feedback
+        else observation_tokens(tokenizer, text, limit, stops, generated[-1])
     )
     if len(trajectory.tokens) + len(continuation) >= context:
         trajectory.truncated = True
@@ -472,12 +494,16 @@ def rollout(
     stops = adapter.stops if adapter else eos_ids(model, tokenizer)
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
-    if spec.get("rollout_action_format") == "gemma_native_or_json":
+    action_format = spec.get("rollout_action_format", "json")
+    if action_format in ("gemma_native_or_json", "gemma_native_dialogue"):
         from .posttrain_weights import GEMMA_TEXT
 
         if model.config.model_type not in GEMMA_TEXT or adapter is not None:
             raise ValueError("Gemma native actions require a Gemma text policy")
-        advance = partial(stop_or_advance, native_parser=GemmaToolAction(tokenizer))
+        parser = GemmaToolAction(
+            tokenizer, native_feedback=action_format == "gemma_native_dialogue"
+        )
+        advance = partial(stop_or_advance, native_parser=parser)
     context = spec["context"]
     result = [None] * len(tasks)
     if episode_indices is None:
