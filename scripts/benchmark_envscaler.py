@@ -115,6 +115,10 @@ def benchmark(args):
 
     recipe = read_posttrain_recipe(args.recipe)
     (stage,) = recipe.stages
+    cutoff = None
+    if args.stop_on_gate_miss:
+        student = checkpoint_student(Path(recipe.model["checkpoint"]))
+        cutoff = 0.80 * cohort_targets()[student]
     if (
         stage["kind"] != "rl"
         or stage["checkpoint_every"] != 1
@@ -236,9 +240,30 @@ def benchmark(args):
                 json.dumps(row, indent=2) + "\n"
             )
 
-        mesh.root(record)
+            if cutoff is None:
+                return False
+            ok = valid_native_update(
+                row,
+                entry["step"],
+                stage["batch_size"],
+                stage["batch_size"] * stage["samples_per_prompt"],
+            )
+            if ok and row["seconds_since_previous_receipt"] <= cutoff:
+                return False
+            stop = {
+                "step": entry["step"],
+                "valid_update": ok,
+                "cutoff_seconds": cutoff,
+                "seconds": row["seconds_since_previous_receipt"],
+            }
+            (args.out / "qualification-stopped.json").write_text(
+                json.dumps(stop, indent=2) + "\n"
+            )
+            return True
+
+        stopped = mesh.root(record)
         calls.clear()
-        if entry["step"] == stage["steps"]:
+        if stopped or entry["step"] == stage["steps"]:
             raise Finished
 
     from genealogy_artifacts import posttrain_graph_decode
@@ -265,6 +290,25 @@ def benchmark(args):
         emit("midpoint_published", path=marker)
         return
     raise RuntimeError("The trainer exited before recording an update")
+
+
+def valid_native_update(step, i, groups, expected_episodes):
+    data = step["sources"]["rl"]
+    workers = step["worker_by_rank"]
+    norm = step["grad_norm"]
+    return (
+        step["step"] == i
+        and step["policy_updates"] == 1
+        and len(norm) == 1
+        and math.isfinite(norm[0])
+        and norm[0] > 0
+        and data["episodes"] == expected_episodes
+        and data["prompt_groups"] == groups
+        and data["mixed_reward_groups"] > 0
+        and sum(w.get("reset", 0) for w in workers) == expected_episodes
+        and sum(w.get("close", 0) for w in workers) == expected_episodes
+        and sum(w.get("step", 0) for w in workers) > 0
+    )
 
 
 def verify(args):
@@ -339,8 +383,14 @@ def verify(args):
         )
     expected_episodes = stage["batch_size"] * stage["samples_per_prompt"]
     cutoff = target * (1 - args.margin)
+    stopped = args.run / "qualification-stopped.json"
+    last = (
+        json.loads(stopped.read_text())["step"] if stopped.exists() else stage["steps"]
+    )
+    if not 1 <= last <= stage["steps"]:
+        raise ValueError("Invalid early-stop receipt")
     rows = []
-    for i in range(1, stage["steps"] + 1):
+    for i in range(1, last + 1):
         step = json.loads((args.run / f"step-{i:03d}.json").read_text())
         data = step["sources"]["rl"]
         workers = step["worker_by_rank"]
@@ -348,19 +398,7 @@ def verify(args):
             "seconds_since_previous_receipt", step["step_seconds_before_checkpoint"]
         )
         norm = step["grad_norm"]
-        ok = (
-            step["step"] == i
-            and step["policy_updates"] == 1
-            and len(norm) == 1
-            and math.isfinite(norm[0])
-            and norm[0] > 0
-            and data["episodes"] == expected_episodes
-            and data["prompt_groups"] == stage["batch_size"]
-            and data["mixed_reward_groups"] > 0
-            and sum(w.get("reset", 0) for w in workers) == expected_episodes
-            and sum(w.get("close", 0) for w in workers) == expected_episodes
-            and sum(w.get("step", 0) for w in workers) > 0
-        )
+        ok = valid_native_update(step, i, stage["batch_size"], expected_episodes)
         scoring_tokens = step["update_tokens"]
         rank_metrics = step.get("rollout_by_rank", [])
         prefill = (
@@ -421,11 +459,15 @@ def verify(args):
                 within_margin=seconds <= cutoff,
             )
         )
-    passed = all(row["valid_update"] and row["within_margin"] for row in rows)
+    passed = len(rows) == stage["steps"] and all(
+        row["valid_update"] and row["within_margin"] for row in rows
+    )
     measured_seconds = sum(row["seconds"] for row in rows)
     projected_hours = expected["steps"] * measured_seconds / (3600 * len(rows))
     result = {
         "passed": passed,
+        "planned_updates": stage["steps"],
+        "observed_updates": len(rows),
         "student": student,
         "action_format": action_format,
         "target_seconds": target,
@@ -684,6 +726,11 @@ def main():
     run = sub.add_parser("step")
     run.add_argument("recipe", type=Path)
     run.add_argument("out", type=Path)
+    run.add_argument(
+        "--stop-on-gate-miss",
+        action="store_true",
+        help="Stop after the first full update that misses its model-specific gate",
+    )
     run.add_argument(
         "--until-midpoint",
         action="store_true",
