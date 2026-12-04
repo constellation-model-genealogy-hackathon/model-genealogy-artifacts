@@ -472,6 +472,104 @@ def pipelined_turn(sampler, generate, group, advance, pool, timings):
     return [pending[index].result() for index in range(len(group))]
 
 
+@dataclass
+class PendingResponse:
+    trajectory: Trajectory
+    turn: int = 1
+    tokens: list = field(default_factory=list)
+
+    def remaining(self, context, max_tokens):
+        return min(max_tokens, context - len(self.trajectory.tokens)) - len(self.tokens)
+
+
+def interleave_responses(
+    batch,
+    sampler,
+    generate,
+    advance,
+    pool,
+    timings,
+    *,
+    quantum,
+    width,
+    context,
+    max_tokens,
+):
+    """Share decode slots between long actions and other native episodes."""
+    ready = [PendingResponse(item) for item in batch]
+    while ready:
+        # Once a single session remains, it can use its full response allowance.
+        limit = quantum if len(ready) > 1 else max_tokens
+        cap = min(limit, ready[0].remaining(context, max_tokens))
+        group, waiting = [], []
+        for state in ready:
+            if (
+                len(group) < width
+                and min(limit, state.remaining(context, max_tokens)) == cap
+            ):
+                group.append(state)
+            else:
+                waiting.append(state)
+
+        def sample_group():
+            prompts = [
+                state.trajectory.tokens + state.tokens
+                if state.tokens
+                else state.trajectory.tokens
+                for state in group
+            ]
+            return generate(prompts, cap)
+
+        def accept(pair):
+            state, (tokens, capped) = pair
+            allowance = state.remaining(context, max_tokens)
+            if not tokens or len(tokens) > cap or (capped and len(tokens) != cap):
+                raise ValueError("Decoder returned an invalid response slice")
+            state.tokens.extend(tokens)
+            if capped and len(tokens) < allowance:
+                return False
+            done = advance(state.trajectory, state.tokens, capped, state.turn)
+            state.turn += 1
+            state.tokens = []
+            return done
+
+        done = pipelined_turn(sampler, sample_group, group, accept, pool, timings)
+        waiting.extend(
+            state for state, ended in zip(group, done, strict=True) if not ended
+        )
+        ready = waiting
+
+
+def check_response_quantum(model):
+    # Restarting generate mid-response changes processors conditioned on the
+    # initial prompt length (e.g. min_new_tokens or a forced last token).
+    # Accept only model generation settings whose semantics survive a split.
+    from transformers import GenerationConfig
+
+    allowed = {
+        "bos_token_id",
+        "pad_token_id",
+        "eos_token_id",
+        "do_sample",
+        "temperature",
+        "top_k",
+        "top_p",
+        "suppress_tokens",
+        "transformers_version",
+        "_from_model_config",
+    }
+    defaults = GenerationConfig().to_dict()
+    unsupported = sorted(
+        k
+        for k, v in model.generation_config.to_dict().items()
+        if k not in allowed and v != defaults.get(k)
+    )
+    if unsupported:
+        raise ValueError(
+            f"Response slicing is unqualified for generation settings {unsupported}"
+        )
+
+
 def rollout(
     model,
     tokenizer,
@@ -505,6 +603,9 @@ def rollout(
         )
         advance = partial(stop_or_advance, native_parser=parser)
     context = spec["context"]
+    quantum = spec.get("rollout_response_quantum")
+    if quantum is not None:
+        check_response_quantum(model)
     result = [None] * len(tasks)
     if episode_indices is None:
         episode_indices = range(episode_offset, episode_offset + len(tasks))
@@ -577,6 +678,35 @@ def rollout(
                     decode_width = min(
                         decode_width, spec.get("agent_rollout_batch_size", 4)
                     )
+                if quantum is not None and tasks[indices[0]].agent and len(batch) > 1:
+                    if pool is None or not getattr(sampler, "pipeline_tools", False):
+                        raise ValueError(
+                            "Response slicing requires a pipelined native sampler"
+                        )
+                    interleave_responses(
+                        batch,
+                        sampler,
+                        lambda prompts, cap: sampler(
+                            model, tokenizer, prompts, cap, temperature
+                        ),
+                        lambda item, tokens, capped, turn: advance(
+                            item,
+                            tokenizer,
+                            clients[id(item)],
+                            tokens,
+                            capped,
+                            turn,
+                            context,
+                            stops,
+                        ),
+                        pool,
+                        timings,
+                        quantum=quantum,
+                        width=decode_width,
+                        context=context,
+                        max_tokens=max_new_tokens,
+                    )
+                    continue
                 turn = 0
                 while active:
                     turn += 1

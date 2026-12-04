@@ -143,6 +143,7 @@ def validate_stage(step, datasets):
                 "rollout_sliding_attention",
                 "rollout_group_shard_size",
                 "rollout_session_batch_size",
+                "rollout_response_quantum",
                 "score_pack_tokens",
                 "rollout_prompt_lookup_tokens",
                 "rollout_action_format",
@@ -255,6 +256,15 @@ def validate_stage(step, datasets):
             ):
                 raise ValueError(
                     "A replicated native session batch must cover its decode batch"
+                )
+        if "rollout_response_quantum" in step:
+            integer(step["rollout_response_quantum"], "rollout_response_quantum")
+            if (
+                step["rollout_decode"] != "cuda_graph_pipelined"
+                or step["rollout_response_quantum"] > step["max_new_tokens"]
+            ):
+                raise ValueError(
+                    "Response quantum requires pipelined decode within the token cap"
                 )
         if "rollout_prompt_lookup_tokens" in step:
             integer(

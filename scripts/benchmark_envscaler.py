@@ -97,6 +97,8 @@ def fixture(args):
         stage["rollout_session_batch_size"] = args.session_batch
     if args.score_pack_tokens is not None:
         stage["score_pack_tokens"] = args.score_pack_tokens
+    if args.response_quantum is not None:
+        stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
     if args.action_format is not None:
@@ -290,6 +292,7 @@ def verify(args):
         "rollout_session_batch_size",
         "score_pack_tokens",
         "rollout_prompt_lookup_tokens",
+        "rollout_response_quantum",
         "rollout_action_format",
         "micro_batch_size",
         "agent_micro_batch_size",
@@ -631,6 +634,11 @@ def main():
     f.add_argument(
         "--action-format",
         choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
+    )
+    f.add_argument(
+        "--response-quantum",
+        type=int,
+        help="Maximum tokens before sharing decode slots with other live episodes",
     )
     f.add_argument(
         "--lookup-tokens",

@@ -951,3 +951,134 @@ def test_native_tool_observation_uses_released_role_and_preserves_prefix(monkeyp
     parser = roll.GemmaToolAction(tokenizer, native_feedback=True)
     assert parser.observation("check", "result", 2, 50) == [71, 72]
     assert parser.observation("check", "result", 2, 12) == [50, 71, 72]
+
+
+def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits():
+    from transformers import GenerationConfig
+
+    from genealogy_artifacts.posttrain_data import Task
+    from genealogy_artifacts.posttrain_rollouts import Trajectory, rollout
+
+    def run(quantum):
+        calls, closes, waves = [], [], []
+        tasks = [Task(str(i), [], agent={"max_turns": 2}) for i in range(4)]
+
+        def initial(task, tokenizer, client, stack, seed):
+            stack.callback(closes.append, task.key)
+            return Trajectory(task, [20 + int(task.key)], [False])
+
+        def advance(item, tokenizer, client, ids, truncated, turn, context, stops):
+            calls.append((item.task.key, turn, tuple(ids), truncated))
+            item.tokens.extend(ids)
+            item.mask.extend([True] * len(ids))
+            if turn == 2 or len(item.tokens) + 1 >= context:
+                item.reward = float(ids[-1] == 2)
+                return True
+            item.tokens.append(9)
+            item.mask.append(False)
+            return False
+
+        def sampler(model, tokenizer, prompts, cap, temperature):
+            waves.append(tuple(row[0] for row in prompts))
+            results = []
+            for index, prompt in enumerate(prompts):
+                task = prompt[0] - 20
+                begin = 1 + max(
+                    (i for i, token in enumerate(prompt) if token == 9), default=0
+                )
+                generated = len(prompt) - begin
+                response = [7] * ([16, 2, 11, 4][task] if 9 not in prompt else 4) + [2]
+                part = response[generated : generated + cap]
+                result = (part, part[-1] != 2)
+                if sampler.on_response and not result[1]:
+                    sampler.on_response(index, result)
+                results.append(result)
+            return results
+
+        sampler.pipeline_tools = True
+        sampler.on_response = None
+        spec = dict(
+            max_new_tokens=12,
+            context=18,
+            rollout_backend="replicated_envscaler",
+            rollout_batch_size=2,
+            agent_rollout_batch_size=2,
+            rollout_session_batch_size=4,
+        )
+        if quantum:
+            spec["rollout_response_quantum"] = quantum
+        result = rollout(
+            SimpleNamespace(eval=lambda: None, generation_config=GenerationConfig()),
+            None,
+            tasks,
+            spec,
+            temperature=0.8,
+            seed=13,
+            adapter=SimpleNamespace(initial=initial, advance=advance, stops=[2]),
+            sampler=sampler,
+        )
+        return (
+            [(r.tokens, r.mask, r.reward) for r in result],
+            sorted(calls),
+            sorted(closes),
+            waves,
+        )
+
+    expected = run(None)
+    sliced = run(4)
+    assert expected[:3] == sliced[:3]
+    assert len(sliced[1]) == 8 and sliced[2] == ["0", "1", "2", "3"]
+    assert any(capped and len(action) == 12 for _, _, action, capped in sliced[1])
+    assert any(capped and len(action) < 12 for _, _, action, capped in sliced[1])
+    assert sliced[3] != expected[3]
+
+
+def test_response_slicing_rejects_length_dependent_generation():
+    from transformers import GenerationConfig
+
+    from genealogy_artifacts.posttrain_rollouts import check_response_quantum
+
+    config = GenerationConfig(eos_token_id=[2, 4], suppress_tokens=[7])
+    check_response_quantum(SimpleNamespace(generation_config=config))
+    config.forced_eos_token_id = 2
+    with pytest.raises(ValueError, match="forced_eos_token_id"):
+        check_response_quantum(SimpleNamespace(generation_config=config))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Gemma graph response slicing"
+)
+@torch.no_grad()
+def test_gemma_sliced_graph_verifies_policy_continuations_after_other_tool_turns():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+    from genealogy_artifacts.posttrain_rollouts import Trajectory, interleave_responses
+
+    model = student(Gemma4UnifiedTextConfig, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [
+        i for i in range(model.config.vocab_size) if i != 7
+    ]
+    sampler = GraphSampler([2], pipeline_tools=True)
+    items = [Trajectory(None, [4] * n, [False] * n) for n in (5, 10, 15)]
+    submitted = []
+
+    def advance(item, ids, capped, turn):
+        assert capped and turn == 1
+        submitted.append((len(item.tokens), ids))
+        return True
+
+    with ThreadPoolExecutor(2) as pool:
+        interleave_responses(
+            items,
+            sampler,
+            lambda prompts, cap: sampler(model, TOKENIZER, prompts, cap, 0.8),
+            advance,
+            pool,
+            None,
+            quantum=4,
+            width=2,
+            context=21,
+            max_tokens=12,
+        )
+    assert sorted(submitted) == [(5, [7] * 12), (10, [7] * 11), (15, [7] * 6)]
