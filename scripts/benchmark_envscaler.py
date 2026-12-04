@@ -120,6 +120,8 @@ def fixture(args):
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
     if args.prefix_batches is not None:
         stage["rollout_prefix_batches"] = args.prefix_batches
+    if args.bucket_prefill:
+        stage["rollout_bucket_prefill"] = True
     if args.lookup_backend is not None:
         stage["rollout_lookup_backend"] = args.lookup_backend
     if args.action_format is not None:
@@ -371,6 +373,7 @@ def verify(args):
         "rollout_prompt_lookup_tokens",
         "rollout_lookup_backend",
         "rollout_prefix_batches",
+        "rollout_bucket_prefill",
         "rollout_response_quantum",
         "rollout_action_format",
         "micro_batch_size",
@@ -717,6 +720,11 @@ def main():
     )
     f.add_argument(
         "--prefix-batches", type=int, help="Reuse KV across this many interleaved waves"
+    )
+    f.add_argument(
+        "--bucket-prefill",
+        action="store_true",
+        help="Split uneven prompt suffix lengths before batched graph decode",
     )
     f.add_argument("--lookup-backend", choices=("transformers", "batched"))
     f.add_argument(

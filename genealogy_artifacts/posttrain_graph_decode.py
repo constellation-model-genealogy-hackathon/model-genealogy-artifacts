@@ -270,6 +270,7 @@ class GraphSampler:
         lookup_tokens=0,
         lookup_backend="transformers",
         prefix_batches=1,
+        bucket_prefill=False,
     ):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
@@ -279,9 +280,11 @@ class GraphSampler:
         self.on_response = None
         self.graph = None
         self.smaller = {}
-        self.history = PromptPrefill(prefix_batches)
+        self.history = PromptPrefill(prefix_batches, bucket_prefill=bucket_prefill)
         self.metrics = {
             "prefill_tokens_computed": 0,
+            "prefill_padded_tokens": 0,
+            "prefill_split_waves": 0,
             "prefix_tokens_reused": 0,
             "prefix_kv_offloads": 0,
             "prefix_kv_offload_bytes": 0,
@@ -339,6 +342,8 @@ class GraphSampler:
         pad = generation_config.pad_token_id
         width = input_ids.size(1)
         past, unique_logits = self.history(model, self.unique, pad)
+        self.metrics["prefill_padded_tokens"] += self.history.padded_tokens
+        self.metrics["prefill_split_waves"] += int(self.history.split_wave)
         self.metrics["prefix_tokens_reused"] += self.history.reused_tokens
         self.metrics["prefill_tokens_computed"] += (
             sum(map(len, self.unique)) - self.history.reused_tokens

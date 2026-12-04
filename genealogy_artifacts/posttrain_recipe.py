@@ -148,6 +148,7 @@ def validate_stage(step, datasets):
                 "rollout_prompt_lookup_tokens",
                 "rollout_lookup_backend",
                 "rollout_prefix_batches",
+                "rollout_bucket_prefill",
                 "rollout_action_format",
             }
             if rl
@@ -263,6 +264,14 @@ def validate_stage(step, datasets):
             integer(step["rollout_prefix_batches"], "rollout_prefix_batches")
             if step["rollout_decode"] == "transformers":
                 raise ValueError("Multiple prefix batches require CUDA graph rollout")
+        if "rollout_bucket_prefill" in step:
+            if type(step["rollout_bucket_prefill"]) is not bool:
+                raise ValueError("rollout_bucket_prefill must be a boolean")
+            if (
+                step["rollout_bucket_prefill"]
+                and step["rollout_decode"] == "transformers"
+            ):
+                raise ValueError("Bucketed prefill requires CUDA graph rollout")
         if "rollout_response_quantum" in step:
             integer(step["rollout_response_quantum"], "rollout_response_quantum")
             if (

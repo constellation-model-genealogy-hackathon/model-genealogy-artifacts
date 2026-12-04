@@ -15,6 +15,7 @@ with redirect_stdout(sys.stderr):
     from transformers.initialization import no_init_weights
 
     from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
     from genealogy_artifacts.posttrain_weights import (
         GEMMA_TEXT,
         TensorFiles,
@@ -23,6 +24,63 @@ with redirect_stdout(sys.stderr):
         read_config,
         read_parameter,
     )
+
+
+def compare_prefill(model, args):
+    if args.batch < 2:
+        raise ValueError("The prefill comparison needs a cached row and a fresh row")
+    vocab = model.config.vocab_size - 32
+    parent = tuple(32 + i % vocab for i in range(args.prompt))
+    prompts = [
+        parent + tuple(32 + (row * 7 + i) % vocab for i in range(args.tokens))
+        for row in range(args.batch - 1)
+    ]
+    prompts.insert(args.batch // 2, tuple(reversed(parent[: max(1, args.prompt // 2)])))
+    times = {False: [], True: []}
+    measurements = {}
+    reference = None
+    for repeat in range(args.repeats + 1):
+        for bucket in (True, False) if repeat % 2 else (False, True):
+            history = PromptPrefill(batches=2, bucket_prefill=bucket)
+            history(model, [parent], 0)
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            start = perf_counter()
+            cache, logits = history(model, prompts, 0)
+            torch.cuda.synchronize()
+            if repeat:
+                times[bucket].append(perf_counter() - start)
+            peak = torch.cuda.max_memory_allocated() / 2**30
+            observed = logits.float().cpu()
+            if reference is None:
+                reference = observed
+            diff = observed - reference
+            measurements[bucket] = {
+                "bucket_prefill": bucket,
+                "split_wave": history.split_wave,
+                "prefix_tokens_reused": history.reused_tokens,
+                "padded_prefill_tokens": history.padded_tokens,
+                "peak_allocated_gib": peak,
+                "relative_logit_l2": diff.norm().item()
+                / max(reference.norm().item(), 1e-30),
+                "matching_argmax_rows": int(
+                    (observed.argmax(-1) == reference.argmax(-1)).sum()
+                ),
+            }
+            del history, logits, cache
+    for bucket, row in measurements.items():
+        row["median_seconds"] = statistics.median(times[bucket])
+    return {
+        "gpu": torch.cuda.get_device_name(),
+        "text_model": model.config.model_type,
+        "precision": str(model.dtype),
+        "batch": args.batch,
+        "cached_prompt_tokens": args.prompt,
+        "cached_suffix_tokens_per_row": args.tokens,
+        "fresh_prompt_tokens": max(1, args.prompt // 2),
+        "timed_repeats": args.repeats,
+        "measurements": list(measurements.values()),
+    }
 
 
 @torch.no_grad()
@@ -50,6 +108,8 @@ def run(args):
     for tensor, names in layout(model, files):
         tensor.copy_(read_parameter(files, names, tensor.shape, tensor.dtype))
 
+    if args.compare_prefill:
+        return compare_prefill(model, args)
     device = model.device
     prompt = (
         torch.arange(args.prompt, device=device)[None, :] % (text.vocab_size - 32) + 32
@@ -65,7 +125,7 @@ def run(args):
     ) % text.vocab_size
     reference = None
     results = []
-    for backend in (("grouped", "split") if gemma else ("grouped",)):
+    for backend in ("grouped", "split") if gemma else ("grouped",):
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -128,6 +188,7 @@ if __name__ == "__main__":
     parser.add_argument("--capacity", type=int, default=4096)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--compare-prefill", action="store_true")
     with redirect_stdout(sys.stderr):
         receipt = run(parser.parse_args())
     print(json.dumps(receipt, indent=2))

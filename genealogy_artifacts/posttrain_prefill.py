@@ -100,13 +100,32 @@ def selected_prefix_cache(config, groups, lengths, prefix, device):
     return past
 
 
+def prefill_partitions(tail_lengths):
+    """Split an uneven wave when doing so avoids substantial padded decoder work."""
+    if len(tail_lengths) < 2:
+        return None
+    order = sorted(range(len(tail_lengths)), key=tail_lengths.__getitem__)
+    widest = tail_lengths[order[-1]]
+    # The rows in the shorter batch save one padding gap each. Keep one
+    # model forward when the extra cache assembly buys less than a chunk.
+    saved, cut = max(
+        ((widest - tail_lengths[order[i - 1]]) * i, i) for i in range(1, len(order))
+    )
+    if saved < 512 or 3 * saved < len(order) * widest:
+        return None
+    return order[:cut], order[cut:]
+
+
 class PromptPrefill:
-    def __init__(self, batches=1):
+    def __init__(self, batches=1, *, bucket_prefill=False):
         self.batches = batches
+        self.bucket_prefill = bucket_prefill
         self.earlier = []
         self.past = None
         self.prompts = []
         self.reused_tokens = 0
+        self.padded_tokens = 0
+        self.split_wave = False
 
     def __call__(self, model, prompts, pad_id):
         snapshots = self.earlier + (
@@ -115,8 +134,40 @@ class PromptPrefill:
         groups, lengths = prefix_parents(snapshots, prompts)
         self.earlier = snapshots[-(self.batches - 1) :] if self.batches > 1 else []
         self.past = None
-        del snapshots
         self.reused_tokens = 0
+        self.padded_tokens = 0
+        partitions = None
+        if self.bucket_prefill:
+            tails = [len(p) - n for p, n in zip(prompts, lengths, strict=True)]
+            partitions = prefill_partitions(tails)
+        self.split_wave = bool(partitions)
+        if partitions:
+            groups.clear()
+            parts = {}
+            logits = None
+            for number, rows in enumerate(partitions):
+                subset = [prompts[i] for i in rows]
+                parents, sizes = prefix_parents(snapshots, subset)
+                cache, values = self.prefill_rows(model, subset, parents, sizes, pad_id)
+                parts[number] = (cache, list(range(len(rows))), rows)
+                if logits is None:
+                    logits = values.new_empty((len(prompts), values.size(-1)))
+                logits.index_copy_(0, torch.tensor(rows, device=model.device), values)
+            del snapshots, parents, cache
+            widths = list(map(len, prompts))
+            past = selected_prefix_cache(
+                model.config, parts, widths, max(widths), model.device
+            )
+            # Completed caches need only their right-aligned K/V tensors.
+            past.sliding.clear()
+        else:
+            del snapshots
+            past, logits = self.prefill_rows(model, prompts, groups, lengths, pad_id)
+        self.past = past
+        self.prompts = list(prompts)
+        return past, logits
+
+    def prefill_rows(self, model, prompts, groups, lengths, pad_id):
         if groups and 0 in lengths:
             # A fresh row attends only its suffix. Reusing other rows helps only
             # if the longest padded suffix takes less work than a fresh prefill.
@@ -128,6 +179,7 @@ class PromptPrefill:
                 groups.clear()
         if not groups:
             ids, mask = padded(prompts, pad_id, model.device, left=True)
+            self.padded_tokens += ids.numel()
             positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
             past = None
             for begin in range(0, ids.size(1), 512):
@@ -143,10 +195,8 @@ class PromptPrefill:
                 past = out.past_key_values
             logits = out.logits[:, -1]
         else:
-            self.reused_tokens = sum(lengths)
+            self.reused_tokens += sum(lengths)
             past, logits = self.append(model, prompts, groups, lengths, pad_id)
-        self.past = past
-        self.prompts = list(prompts)
         return past, logits
 
     def append(self, model, prompts, groups, lengths, pad_id):
@@ -160,6 +210,7 @@ class PromptPrefill:
         groups.clear()
         tails = [p[length:] for p, length in zip(prompts, lengths, strict=True)]
         ids, tail_mask = padded(tails, pad_id, device)
+        self.padded_tokens += ids.numel()
         mask = torch.cat((prefix_mask, tail_mask), dim=-1)
         positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)[:, prefix:]
         last = [len(t) - 1 for t in tails]

@@ -1305,3 +1305,50 @@ def test_decode_reuses_shared_graph_storage_across_changing_wave_widths(
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_: (0, 1))
     assert sampler(model, TOKENIZER, base[:2], 9, 0) == reference
     assert sampler.shape == (2, 1024) and not sampler.smaller
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_split_prefill_preserves_row_order_kv_and_following_turn(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    history = PromptPrefill(batches=2, bucket_prefill=True)
+    parent = (7, 9) * 8
+    history(model, [parent], 0)
+    prompts = [
+        parent + (14,),
+        (6,) * 173,
+        parent + (12, 9),
+        parent + (7, 9, 8),
+        parent + (5,),
+        parent + (16, 19),
+    ]
+    for turn in range(2):
+        cache, actual = history(model, prompts, 0)
+        ids, mask = padded(prompts, 0, model.device, left=True)
+        ref = model(
+            input_ids=ids,
+            position_ids=(mask.cumsum(-1) - 1).clamp(min=0),
+            attention_mask=mask,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        torch.testing.assert_close(actual, ref.logits[:, -1], atol=4e-5, rtol=2e-4)
+        for got, expected in zip(cache.layers, ref.past_key_values.layers, strict=True):
+            if got.is_initialized:
+                for row, prompt in enumerate(prompts):
+                    keep = min(len(prompt), got.keys.size(2))
+                    for field in ("keys", "values"):
+                        torch.testing.assert_close(
+                            getattr(got, field)[row, :, -keep:],
+                            getattr(expected, field)[row, :, -keep:],
+                            atol=4e-5,
+                            rtol=2e-4,
+                        )
+        if turn == 0:
+            assert history.split_wave and history.padded_tokens == 173 + 5 * 3
+            assert history.reused_tokens == 5 * len(parent)
+        else:
+            assert not history.split_wave and history.padded_tokens == len(prompts)
+        prompts = [p + (i + 3,) for i, p in enumerate(prompts)]
