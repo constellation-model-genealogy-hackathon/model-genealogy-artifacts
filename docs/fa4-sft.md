@@ -88,14 +88,42 @@ Step 4 is the single 32,768-token measurement. The metrics command
 reconstructs each rank's pack from the trainer's recorded sample IDs and
 checks both token counts before calculating rates.
 
-| Student | Pack tokens per GPU | Input tokens/s | Supervised tokens/s | Peak allocated GiB | Peak reserved GiB |
-|---|---:|---:|---:|---:|---:|
-| 12B | 4,096 | 2,769 | 1,348 | 16.0 | 17.0 |
-| 12B | 32,768 | 4,986 | 2,485 | 37.0 | 37.7 |
-| 12B | 65,536 | 4,280 | 2,137 | 64.0 | 65.4 |
-| 31B | 4,096 | 1,216 | 592 | 28.1 | 29.7 |
-| 31B | 32,768 | 2,074 | 1,033 | 66.0 | 67.4 |
-| 31B | 65,536 | 1,707 | 852 | 111.3 | 113.5 |
+##### SFT time and cost estimates
+
+Both SFT and RL estimates use the qualification rental's **$20.7723/hour for
+the four-H200 node**, including its attached disk. For SFT, the train rate
+covers forward, backward and AdamW. The wall rate also includes batch
+preparation and step bookkeeping. Estimated hours equal the supervised-token
+target divided by the unrounded wall rate and by 3,600. Estimated cost is those
+hours times the node rate. [Measured counts, timings and node rate](gemma-4-qualification.json)
+
+| Student | Pack tokens/GPU | Input tokens/s (train) | Supervised tokens/s (train / wall) | Peak GiB/GPU (allocated / reserved) | Est. hours per 100M supervised tokens | Est. cost per 100M |
+|---|---:|---:|---:|---:|---:|---:|
+| 12B | 4,096 | 2,769 | 1,348 / 1,343 | 16.0 / 17.0 | 20.7 | $430 |
+| 12B | 32,768 | 4,986 | 2,485 / 2,482 | 37.0 / 37.7 | 11.2 | $233 |
+| 12B | 65,536 | 4,280 | 2,137 / 2,135 | 64.0 / 65.4 | 13.0 | $270 |
+| 31B | 4,096 | 1,216 | 592 / 523 | 28.1 / 29.7 | 53.1 | $1,103 |
+| 31B | 32,768 | 2,074 | 1,033 / 962 | 66.0 / 67.4 | 28.9 | $600 |
+| 31B | 65,536 | 1,707 | 852 / 777 | 111.3 / 113.5 | 35.8 | $743 |
+
+At the 65,536-token pack limit, the approved SFT targets give the following
+per-run estimates. Each 12B parent is trained once and shared by four branches.
+The branch row covers the additional 100M tokens from that parent. [12B recipes](../configs/distillation/gemma-4-12b-it.yaml) · [31B recipes](../configs/distillation/gemma-4-31b-it.yaml)
+
+| Student and stage | Runs | Supervised tokens per run | Est. time per run | Est. node cost per run |
+|---|---:|---:|---:|---:|
+| 12B shared parent | 2 | 1B | 130.1 h | $2,702 |
+| 12B branch | 8 | 100M | 13.0 h | $270 |
+| 31B, 50M per component | 1 | 200M | 71.5 h | $1,486 |
+| 31B, 100M per component | 1 | 400M | 143.1 h | $2,972 |
+| 31B, 250M per component | 1 | 1B | 357.7 h | $7,430 |
+
+Across all 4.4B supervised tokens, that gives **936.6 node-hours and $19,455**
+before setup, checkpoints, exports, evaluation and transfers. The fixture
+supervised about half its input tokens and used one pack per rank per update.
+The approved recipe targets 2,097,152 input tokens per update. Its actual
+packing, supervised fraction and checkpoint cadence will affect elapsed time.
+The checkpoint-inclusive measurements follow. [Shared training settings](../configs/distillation/common.yaml)
 
 Both releases completed six optimizer updates and an independent-process
 restart at update one. Before training, all four ranks matched the released
@@ -137,6 +165,38 @@ approved EnvScaler interface asks for a JSON action. Some sampled Gemma
 responses used Gemma's special tool-call envelope and triggered the existing
 invalid-action response. These are optimizer and integration checks. The full
 64-update continuation and held-out task performance require separate runs.
+
+##### EnvScaler GRPO time and cost estimates
+
+Each smoke measured one full policy update with 2 prompts × 8 samples
+(16 episodes). One approved continuation uses 64 updates of 32 prompts ×
+8 samples, or **16,384 episodes per final SFT endpoint**. These projections
+assume the average rollout and policy-scoring work per episode stays at the
+measured level for that model. [EnvScaler recipe](../configs/distillation/rl/envscaler.yaml) · [Measured RL timings](gemma-4-qualification.json)
+
+| Student | Measured rollout incl. tools | Measured policy forward/backward | Measured AdamW step | Peak allocated GiB/GPU | Est. time per 64-update run | Est. node cost per run |
+|---|---:|---:|---:|---:|---:|---:|
+| 12B | 203.3 s | 63.7 s | 3.9 s | 37.7 | 76.1 h | $1,582 |
+| 31B | 313.8 s | 71.3 s | 10.7 s | 97.3 | 110.0 h | $2,286 |
+
+Including its native checkpoint write, the measured smoke update took 5.48 min
+for 12B and 9.19 min for 31B, equivalent to $1.90 and $3.18 of node time.
+
+For each projected update, multiply the measured rollout and policy
+forward/backward times by 16 (256 episodes / 16). Add the rest of the measured
+step time once, including AdamW. Multiply by 64 and add two native checkpoint
+writes at their measured durations (52.3 s for 12B and 143.8 s for 31B).
+Setup, initial checkpointing, portable exports, the 299-task evaluation and
+transfer are additional. At these assumptions, one continuation for each of
+the eight 12B branch endpoints and three 31B endpoints totals **939.2
+node-hours and $19,510**.
+
+The smoke allowed 128 new tokens per turn and capped episodes at 12 turns
+for 12B and 16 for 31B. Production allows 1,024 tokens per turn and 24 turns.
+Episode length, reward variance and batching can change both rollout and
+scoring time. If those two times per episode double, the same calculation
+gives **152.1 h / $3,159** per 12B continuation and **219.6 h / $4,561**
+per 31B continuation. The full-recipe runtime remains unmeasured.
 
 The local suite passed 307 tests with 38 skips. H200 checks covered both Gemma
 geometries and 22 existing packed-kernel tests. Reduced Apertus, Llama and

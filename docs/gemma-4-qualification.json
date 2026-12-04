@@ -8,7 +8,8 @@
     "flash_attn_4": "4.0.0b41",
     "transformers_revision": "0c5e12f18a5ff5c93cb1ef755aebbd557e26e884",
     "deepspeed": "0.20.0",
-    "liger": "0.8.5"
+    "liger": "0.8.5",
+    "running_node_usd_per_hour_including_disk": 20.772258771929824
   },
   "students": {
     "12B": {
@@ -228,7 +229,14 @@
           "positions": 8,
           "vocabulary": 262144,
           "maximum_error": 0.0
-        }
+        },
+        "prompt_groups": 2,
+        "generation_seconds": 203.29535516898613,
+        "backward_seconds": 63.690210596018005,
+        "optimizer_seconds": 3.872449796006549,
+        "step_seconds_before_checkpoint": 276.5838633410167,
+        "checkpoint_seconds": 52.268994459998794,
+        "peak_allocated_GiB": 37.70646381378174
       },
       "branch": {
         "grad_norms": [
@@ -512,7 +520,14 @@
           "positions": 8,
           "vocabulary": 262144,
           "maximum_error": 0.0
-        }
+        },
+        "prompt_groups": 2,
+        "generation_seconds": 313.7867270100105,
+        "backward_seconds": 71.34498493300634,
+        "optimizer_seconds": 10.742680620984174,
+        "step_seconds_before_checkpoint": 407.80655354299233,
+        "checkpoint_seconds": 143.77793600401492,
+        "peak_allocated_GiB": 97.3459038734436
       },
       "packed_vs_separate": {
         "gemma_geometry": "31B",
