@@ -23,7 +23,10 @@
         "rl_runs": 3,
         "assumed_node_hourly_usd": 22.130372807,
         "budget_seconds": 273.2727058349364,
-        "cutoff_seconds": 218.61816466794915
+        "cutoff_seconds": 218.61816466794915,
+        "hours_per_64_at_margin": 3.886545149652429,
+        "usd_per_64_at_margin": 86.01069309304586,
+        "usd_all_continuations_at_margin": 258.0320792791376
       },
       "gemma-12b": {
         "nominal_parameter_billions": 12,
@@ -31,7 +34,10 @@
         "rl_runs": 8,
         "assumed_node_hourly_usd": 22.130372807,
         "budget_seconds": 409.9090587524046,
-        "cutoff_seconds": 327.92724700192366
+        "cutoff_seconds": 327.92724700192366,
+        "hours_per_64_at_margin": 5.829817724478643,
+        "usd_per_64_at_margin": 129.0160396395688,
+        "usd_all_continuations_at_margin": 1032.1283171165503
       },
       "gemma-31b": {
         "nominal_parameter_billions": 31,
@@ -39,7 +45,10 @@
         "rl_runs": 3,
         "assumed_node_hourly_usd": 22.130372807,
         "budget_seconds": 1058.9317351103787,
-        "cutoff_seconds": 847.145388088303
+        "cutoff_seconds": 847.145388088303,
+        "hours_per_64_at_margin": 15.060362454903164,
+        "usd_per_64_at_margin": 333.29143573555274,
+        "usd_all_continuations_at_margin": 999.8743072066582
       },
       "gpt-oss-20b": {
         "nominal_parameter_billions": 20,
@@ -47,7 +56,10 @@
         "rl_runs": 1,
         "assumed_node_hourly_usd": 22.130372807,
         "budget_seconds": 683.181764587341,
-        "cutoff_seconds": 546.5454116698728
+        "cutoff_seconds": 546.5454116698728,
+        "hours_per_64_at_margin": 9.716362874131072,
+        "usd_per_64_at_margin": 215.02673273261465,
+        "usd_all_continuations_at_margin": 215.02673273261465
       },
       "llama-70b": {
         "nominal_parameter_billions": 70,
@@ -55,7 +67,10 @@
         "rl_runs": 1,
         "assumed_node_hourly_usd": 40.87,
         "budget_seconds": 1195.5680880278467,
-        "cutoff_seconds": 956.4544704222774
+        "cutoff_seconds": 956.4544704222774,
+        "hours_per_64_at_margin": 17.003635029729377,
+        "usd_per_64_at_margin": 694.9385636650396,
+        "usd_all_continuations_at_margin": 694.9385636650396
       }
     }
   },
@@ -1125,6 +1140,51 @@
           "prompt_lookup_seconds": 138.94040356598998
         }
       ]
+    },
+    "gemma-12b-dialogue-incomplete": {
+      "checked_utc": "2026-12-04T10:19:55.645236+00:00",
+      "completed_update_receipts": 0,
+      "rank_traces": [
+        {
+          "rank": 0,
+          "waves": 26,
+          "sampled_tokens": 35107,
+          "native_calls_observed": 272,
+          "terminals_observed": 2,
+          "seconds_to_latest_generation": 262.7699151939996
+        },
+        {
+          "rank": 1,
+          "waves": 24,
+          "sampled_tokens": 33187,
+          "native_calls_observed": 334,
+          "terminals_observed": 1,
+          "seconds_to_latest_generation": 258.38045166899974
+        },
+        {
+          "rank": 2,
+          "waves": 28,
+          "sampled_tokens": 42264,
+          "native_calls_observed": 158,
+          "terminals_observed": 0,
+          "seconds_to_latest_generation": 268.20497431200056
+        },
+        {
+          "rank": 3,
+          "waves": 20,
+          "sampled_tokens": 26385,
+          "native_calls_observed": 181,
+          "terminals_observed": 0,
+          "seconds_to_latest_generation": 217.00583006500165
+        }
+      ],
+      "action_format": "gemma_native_dialogue",
+      "session_batch": 64,
+      "decode_batch": 32,
+      "prefix_batches": 1,
+      "passed": false,
+      "stopped_at_rental_limit": true,
+      "verified_inventory_absent_utc": "2026-12-04T10:20:04.991569+00:00"
     }
   },
   "repaired_worker_h200_limits": {
@@ -1142,24 +1202,24 @@
     }
   },
   "current_rl_qualification_spending": {
-    "as_of_utc": "2026-12-04T10:11:37.696074+00:00",
+    "as_of_utc": "2026-12-04T10:20:05.285255+00:00",
     "paid_provider": "Vast.ai",
     "instance": "64038604",
     "original_rl_authorization_usd": 64,
     "current_rl_campaign_cap_usd": 200,
-    "resource_released": false,
-    "elapsed_hours": 1.4363044650024839,
+    "resource_released": true,
+    "elapsed_hours": 1.5772198802895017,
     "rate_usd_per_hour": 22.130372807017547,
-    "estimated_compute_and_disk": 31.785953274888854,
+    "estimated_compute_and_disk": 34.90446394944626,
     "provider_posted_usd": {
-      "total": 31.893,
-      "gpu": 30.454,
-      "disk": 0.985,
+      "total": 35.062,
+      "gpu": 33.523,
+      "disk": 1.085,
       "bwd": 0.45,
       "bwu": 0.004
     },
     "prior_rl_posted_usd": 25.948,
-    "current_rl_posted_usd": 57.841,
+    "current_rl_posted_usd": 61.01,
     "free_engaging_usd": 0,
     "previous_separate_gemma_qualification_usd": 40.544
   },
