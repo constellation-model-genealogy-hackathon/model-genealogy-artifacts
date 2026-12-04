@@ -5767,6 +5767,53 @@
       "shared_parameters": 27264,
       "all_pointers_restored": true
     },
-    "released_multinode_gpu_updates": 0
+    "released_multinode_gpu_updates": 0,
+    "pinned_geometry": {
+      "pin": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+      "text_parameters": 30697345280,
+      "global_ranks": 16,
+      "geometry_checks": [
+        {
+          "tp_width": 2,
+          "replicas": 8,
+          "matrix_projections": 410,
+          "gqa_slices": 0,
+          "attention_layers": 60,
+          "replica_weight_bytes_per_gpu": 32107962880,
+          "weight_load_preflight_bytes": 32454779392
+        },
+        {
+          "tp_width": 4,
+          "replicas": 4,
+          "matrix_projections": 410,
+          "gqa_slices": 0,
+          "attention_layers": 60,
+          "replica_weight_bytes_per_gpu": 17464599040,
+          "weight_load_preflight_bytes": 17638007296
+        },
+        {
+          "tp_width": 8,
+          "replicas": 2,
+          "matrix_projections": 400,
+          "gqa_slices": 10,
+          "attention_layers": 60,
+          "replica_weight_bytes_per_gpu": 10335592960,
+          "weight_load_preflight_bytes": 10422297088
+        }
+      ]
+    },
+    "fixture": {
+      "recipe_sha256": "706363b473e70d88fc21e73fedfda5549582867b8caed8356fc6e9a99c456b04",
+      "steps": 3,
+      "samples": 8,
+      "prompts": 32,
+      "tp_width": 2,
+      "host": "local validation"
+    },
+    "local_suite": {
+      "passed": 391,
+      "skipped": 96,
+      "cuda_visible": false
+    }
   }
 }
