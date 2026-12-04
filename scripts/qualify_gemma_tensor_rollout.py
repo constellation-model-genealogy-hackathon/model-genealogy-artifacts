@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import socket
 from datetime import timedelta
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -14,11 +16,50 @@ from genealogy_artifacts.posttrain_tensor_rollout import tensor_partitions, tens
 from genealogy_artifacts.posttrain_zero3 import Mesh
 
 
+def measure_allreduce(mesh, device, mib):
+    """Time the full training communicator that redistributes the ZeRO shards."""
+    buffer = torch.empty(mib * (1 << 18), dtype=torch.float32, device=device)
+    rank = mesh.rank
+    seconds = []
+    for _ in range(4):
+        buffer.fill_(rank + 1)
+        dist.barrier()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        start = perf_counter()
+        dist.all_reduce(buffer)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        seconds.append(perf_counter() - start)
+        if not buffer.eq(mesh.world * (mesh.world + 1) // 2).all().item():
+            raise RuntimeError("The full-world reduction returned the wrong values")
+    rows = mesh.gather(
+        {
+            "rank": rank,
+            "hostname": socket.gethostname(),
+            "seconds": seconds,
+            "gpu_uuid": str(torch.cuda.get_device_properties(device).uuid)
+            if device.type == "cuda"
+            else None,
+        }
+    )
+    if rank == 0:
+        return {
+            "backend": dist.get_backend(),
+            "payload_mib": mib,
+            "ranks": rows,
+            "slowest_warm_seconds": [
+                max(row["seconds"][i] for row in rows) for i in range(1, 4)
+            ],
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-tp-size", type=int)
     parser.add_argument("--cpu-parameter-shards", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--time-allreduce-mib", type=int, choices=(1, 64))
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -34,6 +75,11 @@ def main():
         "nccl" if dev.type == "cuda" else "gloo", timeout=timedelta(seconds=60)
     )
     mesh = Mesh()
+    fabric = (
+        measure_allreduce(mesh, dev, args.time_allreduce_mib)
+        if args.time_allreduce_mib
+        else None
+    )
     grouped = (
         args.native_tp_size is not None
         or dev.type == "cpu"
@@ -157,6 +203,7 @@ def main():
                 json.dumps(
                     {
                         "world": world,
+                        "allreduce": fabric,
                         "device": dev.type,
                         "tensor_parallel_size": size,
                         "rollout_replicas": world // size,
