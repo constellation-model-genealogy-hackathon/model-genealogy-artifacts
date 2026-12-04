@@ -4,20 +4,25 @@ import argparse
 import gc
 import json
 import statistics
+import sys
+from contextlib import redirect_stdout
 from time import perf_counter
 
-import torch
-from transformers.initialization import no_init_weights
+# The pinned Transformers build can print documentation diagnostics during
+# import. Keep the machine-readable timing receipt's stdout channel clean.
+with redirect_stdout(sys.stderr):
+    import torch
+    from transformers.initialization import no_init_weights
 
-from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
-from genealogy_artifacts.posttrain_weights import (
-    GEMMA_TEXT,
-    TensorFiles,
-    construct_sharded_model,
-    layout,
-    read_config,
-    read_parameter,
-)
+    from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+    from genealogy_artifacts.posttrain_weights import (
+        GEMMA_TEXT,
+        TensorFiles,
+        construct_sharded_model,
+        layout,
+        read_config,
+        read_parameter,
+    )
 
 
 @torch.no_grad()
@@ -101,23 +106,18 @@ def run(args):
             }
         )
         del graph, logits
-    print(
-        json.dumps(
-            {
-                "gpu": torch.cuda.get_device_name(),
-                "text_model": text.model_type,
-                "text_parameters": sum(p.numel() for p in model.parameters()),
-                "precision": "BF16",
-                "batch": args.batch,
-                "prompt_tokens": args.prompt,
-                "forced_decode_tokens_per_row": args.tokens,
-                "capacity": args.capacity,
-                "timed_repeats": args.repeats,
-                "measurements": results,
-            },
-            indent=2,
-        )
-    )
+    return {
+        "gpu": torch.cuda.get_device_name(),
+        "text_model": text.model_type,
+        "text_parameters": sum(p.numel() for p in model.parameters()),
+        "precision": "BF16",
+        "batch": args.batch,
+        "prompt_tokens": args.prompt,
+        "forced_decode_tokens_per_row": args.tokens,
+        "capacity": args.capacity,
+        "timed_repeats": args.repeats,
+        "measurements": results,
+    }
 
 
 if __name__ == "__main__":
@@ -128,4 +128,6 @@ if __name__ == "__main__":
     parser.add_argument("--capacity", type=int, default=4096)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
-    run(parser.parse_args())
+    with redirect_stdout(sys.stderr):
+        receipt = run(parser.parse_args())
+    print(json.dumps(receipt, indent=2))
