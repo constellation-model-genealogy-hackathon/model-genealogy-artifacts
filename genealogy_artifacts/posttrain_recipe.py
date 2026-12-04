@@ -578,7 +578,7 @@ def read_posttrain_recipe(path):
     fields(
         model,
         ("checkpoint",),
-        ("lora", "activation_checkpointing", "tokenizer"),
+        ("lora", "activation_checkpointing", "tokenizer", "replicated_initializer"),
         scope="model",
     )
     model = {"lora": None, "activation_checkpointing": False, **model}
@@ -591,6 +591,8 @@ def read_posttrain_recipe(path):
         model["tokenizer"] = str((path.parent / model["tokenizer"]).resolve())
     if type(model["activation_checkpointing"]) is not bool:
         raise ValueError("activation_checkpointing must be boolean")
+    if type(model.get("replicated_initializer", False)) is not bool:
+        raise ValueError("model.replicated_initializer must be boolean")
     if (lora := model["lora"]) is not None:
         if not isinstance(lora, dict):
             raise ValueError("model.lora must be a mapping or null")
@@ -760,6 +762,8 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
     if backend == "single":
+        if recipe.model.get("replicated_initializer"):
+            raise ValueError("A replicated initializer requires the ZeRO-3 backend")
         if any(stage.get("zero3_cpu_parameter_shards") for stage in recipe.stages):
             raise ValueError("CPU parameter shards require the ZeRO-3 backend")
         if any(stage.get("logprob_backend") == "packed" for stage in recipe.stages):

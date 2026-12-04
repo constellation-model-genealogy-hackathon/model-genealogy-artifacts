@@ -1,15 +1,19 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from transformers import (
+    Apertus1p5TextConfig,
     AutoModelForCausalLM,
     Gemma4Config,
     Gemma4TextConfig,
     Gemma4UnifiedConfig,
     Gemma4UnifiedTextConfig,
     GenerationConfig,
+    GptOssConfig,
+    LlamaConfig,
 )
 
 from genealogy_artifacts.posttrain_updates import token_logps
@@ -127,3 +131,150 @@ def test_gemma_checks_all_tied_aliases(bad):
         read_parameter(
             files, ["model.embed_tokens.weight", "lm_head.weight"], good.shape
         )
+
+
+def _replicated_zero3_rank(rank, world, root, rendezvous):
+    import os
+
+    import deepspeed
+    import torch.distributed as dist
+    from deepspeed.accelerator import set_accelerator
+    from deepspeed.accelerator.cpu_accelerator import CPU_Accelerator
+
+    from genealogy_artifacts.lora import base_identity
+    from genealogy_artifacts.posttrain_weights import (
+        load_sharded,
+        replicated_initializer_identity,
+    )
+    from genealogy_artifacts.posttrain_zero3 import Mesh, engine_config
+
+    os.environ.update(
+        RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK="0", LOCAL_WORLD_SIZE="1"
+    )
+    set_accelerator(CPU_Accelerator())
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world)
+    try:
+        mesh = Mesh()
+        cfg = engine_config(
+            dict(
+                lr=1e-5,
+                weight_decay=0,
+                max_grad_norm=1,
+                zero3_cpu_parameter_shards=True,
+            ),
+            world,
+        )
+        # Use Gloo for the emulated hosts, including plain BF16 tensor collectives.
+        with patch.dict(deepspeed.ops.__compatible_ops__, deepspeed_shm_comm=False):
+            deepspeed.init_distributed(dist_backend="gloo")
+        for family in (
+            "apertus1p5_text",
+            "gpt_oss",
+            "llama",
+            "gemma4_text",
+            "gemma4_unified_text",
+        ):
+            path = root / str(rank) / family
+            assert replicated_initializer_identity(path, mesh) == base_identity(path)
+            with (
+                patch.object(
+                    deepspeed.zero,
+                    "GatheredParameters",
+                    side_effect=AssertionError("initializer gathered weights"),
+                ),
+                patch.object(
+                    deepspeed.comm,
+                    "broadcast",
+                    side_effect=AssertionError("initializer broadcast weights"),
+                ),
+            ):
+                model = load_sharded(
+                    path,
+                    cfg,
+                    mesh=mesh,
+                    activation_checkpointing=False,
+                    replicated=True,
+                )
+            hints = (
+                dict(attn_implementation="eager", experts_implementation="grouped_mm")
+                if family == "gpt_oss"
+                else dict(attn_implementation="sdpa")
+            )
+            ref = AutoModelForCausalLM.from_pretrained(path, **hints)
+            assert (
+                model.get_input_embeddings().weight
+                is model.get_output_embeddings().weight
+            ) == ref.config.tie_word_embeddings
+            assert any(p.ds_numel % world for p in model.parameters())
+            for param in model.parameters():
+                width = param.partition_numel()
+                valid = min(width, max(0, param.ds_numel - rank * width))
+                assert param.ds_tensor[valid:].count_nonzero() == 0
+            with deepspeed.zero.GatheredParameters(list(model.parameters())):
+                reference = ref.state_dict()
+                for name, tensor in model.state_dict().items():
+                    torch.testing.assert_close(tensor, reference[name], rtol=0, atol=0)
+                ids = torch.tensor([[2, 5, 10, 12]])
+                torch.testing.assert_close(
+                    model(ids).logits, ref(ids).logits, atol=0, rtol=0
+                )
+
+        if rank == world - 1:
+            with (path / "config.json").open("a") as config:
+                config.write("\n")
+        dist.barrier()
+        with pytest.raises(
+            RuntimeError, match=f"initializer differs on host {world - 1}"
+        ):
+            replicated_initializer_identity(path, mesh)
+        assert mesh.all(lambda: 7) == 7
+    finally:
+        dist.destroy_process_group()
+
+
+def test_replicated_initializer_matches_hf_on_three_zero3_partitions(tmp_path):
+    import shutil
+
+    pytest.importorskip("deepspeed")
+    common = dict(
+        vocab_size=131,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        eos_token_id=2,
+        pad_token_id=1,
+    )
+    configs = [
+        LlamaConfig(**common),
+        Apertus1p5TextConfig(**common, output_vocab_size=32),
+        GptOssConfig(**common, head_dim=16, num_local_experts=4, num_experts_per_tok=2),
+    ]
+    configs.extend(
+        family(
+            **common,
+            num_global_key_value_heads=1,
+            num_kv_shared_layers=0,
+            hidden_size_per_layer_input=0,
+            head_dim=256,
+            global_head_dim=512,
+            attention_k_eq_v=True,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+            final_logit_softcapping=2.0,
+        )
+        for family in (Gemma4TextConfig, Gemma4UnifiedTextConfig)
+    )
+    for config in configs:
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+        path = tmp_path / "0" / config.model_type
+        model.save_pretrained(path)
+        for rank in (1, 2):
+            shutil.copytree(path, tmp_path / str(rank) / config.model_type)
+    torch.multiprocessing.spawn(
+        _replicated_zero3_rank,
+        args=(3, tmp_path, (tmp_path / "rdzv").as_uri()),
+        nprocs=3,
+    )

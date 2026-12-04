@@ -81,6 +81,7 @@ from .posttrain_weights import (
     construct_sharded_model,
     load_sharded,
     read_config,
+    replicated_initializer_identity,
     save_sidecars,
 )
 from .recipe import checksum, identity, new_directory, read_json, write_json
@@ -1407,7 +1408,7 @@ def export(
         return mesh.root(commit)
 
 
-def run_contract(recipe, world, recorded_workers=None):
+def run_contract(recipe, world, recorded_workers=None, *, base=None):
     validate_source_counts(recipe.datasets)
     workers = environment_contracts(recipe.datasets, recorded_workers)
     packages = {
@@ -1417,7 +1418,7 @@ def run_contract(recipe, world, recorded_workers=None):
     return {
         "recipe": recipe.digest,
         "world_size": world,
-        "base": base_identity(recipe.model["checkpoint"]),
+        "base": base if base is not None else base_identity(recipe.model["checkpoint"]),
         "datasets": {
             name: source_identity(source) for name, source in recipe.datasets.items()
         },
@@ -1837,7 +1838,14 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         return manifest
 
     cache = mesh.root(resolve_cache)
-    contract = mesh.root(run_contract, recipe, mesh.world, recorded_workers)
+    replicated_base = (
+        replicated_initializer_identity(recipe.model["checkpoint"], mesh)
+        if recipe.model.get("replicated_initializer")
+        else None
+    )
+    contract = mesh.root(
+        run_contract, recipe, mesh.world, recorded_workers, base=replicated_base
+    )
     if mesh.host_count > 1:
         contract["ranks_per_host"] = mesh.local_world
         contract["node_local_output"] = mesh.node_local_output
@@ -2047,11 +2055,21 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         stage_report.setdefault("preflight", resources)
         if stage["kind"] == "sft" or stage.get("logprob_backend") == "packed":
             stage_report.setdefault("packed_attention", attention_runtime)
+        replicated = i == 0 and replicated_base is not None
+        load_start = perf_counter()
         model = load_sharded(
             source,
             config,
             mesh=mesh,
             activation_checkpointing=recipe.model["activation_checkpointing"],
+            replicated=replicated,
+        )
+        stage_report.setdefault(
+            "initializer",
+            {
+                "source": "replicated" if replicated else "rank_zero",
+                "load_seconds": perf_counter() - load_start,
+            },
         )
         engine, _, _, _ = deepspeed.initialize(model=model, config=config)
         del model
