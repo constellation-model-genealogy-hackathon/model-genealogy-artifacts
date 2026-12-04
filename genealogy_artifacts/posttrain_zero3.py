@@ -120,6 +120,7 @@ class Mesh:
     def __init__(self):
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
+        self.rollout_sequence = 0
         # The coordinator may spend time grading or writing a large artifact.
         self.control = dist.new_group(backend="gloo", timeout=timedelta(hours=2))
 
@@ -158,6 +159,31 @@ class Mesh:
         if any(errors):
             raise RuntimeError("; ".join(item for item in errors if item))
         return result
+
+    def live_rollouts(self, function):
+        """Stop independent decoders at the next wave after a peer fails."""
+        # Each Mesh owns a distinct Gloo group and its prefixed rendezvous store.
+        store = dist.distributed_c10d._get_process_group_store(self.control)
+        self.rollout_sequence += 1
+        key = f"envscaler-rollout-failed/{self.rollout_sequence}"
+
+        def check():
+            if store.check([key]):
+                raise RuntimeError("Another rank failed its native rollout")
+
+        def run():
+            try:
+                return function(check)
+            except Exception:
+                store.set(key, b"1")
+                raise
+
+        try:
+            return self.all(run)
+        finally:
+            # all() synchronizes successes and exceptions before the next update.
+            if self.rank == 0:
+                store.delete_key(key)
 
     def gather(self, row):
         results = [None] * self.world if self.rank == 0 else None
@@ -292,7 +318,7 @@ class CollectiveRollouts:
         episode_indices, tasks = mesh.scatter(shards)
         tasks = [task_on_replica(task, mesh.rank) for task in tasks]
 
-        def local_rollouts():
+        def local_rollouts(check_cancelled):
             metrics = {"environment_phase_seconds": 0.0, "episodes": len(tasks)}
             if not tasks:
                 return [], metrics
@@ -331,6 +357,7 @@ class CollectiveRollouts:
                 group_size=width,
                 episode_indices=episode_indices,
                 timings=metrics,
+                check_cancelled=check_cancelled,
                 adapter=self.adapter,
                 sampler=sampler,
             )
@@ -344,7 +371,7 @@ class CollectiveRollouts:
                 metrics.update(sampler.metrics)
             return items, metrics
 
-        results = mesh.gather(mesh.all(local_rollouts))
+        results = mesh.gather(mesh.live_rollouts(local_rollouts))
         if mesh.rank == 0:
             self.replica_metrics = [metrics for _, metrics in results]
             ordered = [None] * (len(batch) * width)

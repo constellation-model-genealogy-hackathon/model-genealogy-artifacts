@@ -1,5 +1,6 @@
 """Policy sampling with exact token IDs and masks for policy updates."""
 
+import hashlib
 import json
 import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -621,6 +622,7 @@ def rollout(
     episode_offset=0,
     episode_indices=None,
     timings=None,
+    check_cancelled=None,
     sampler=None,
     adapter=None,
 ):
@@ -645,6 +647,12 @@ def rollout(
     quantum = spec.get("rollout_response_quantum")
     if quantum is not None:
         check_response_quantum(model)
+
+    def generate_rows(prompts, cap):
+        if check_cancelled is not None:
+            check_cancelled()
+        return sampler(model, tokenizer, prompts, cap, temperature)
+
     result = [None] * len(tasks)
     if episode_indices is None:
         episode_indices = range(episode_offset, episode_offset + len(tasks))
@@ -705,6 +713,27 @@ def rollout(
                 initialized = ordered(begin, indices)
                 batch = [item for item, _ in initialized]
                 clients = {id(item): local for item, local in initialized}
+
+                def advance_episode(item, tokens, capped, turn):
+                    try:
+                        return advance(
+                            item,
+                            tokenizer,
+                            clients[id(item)],
+                            tokens,
+                            capped,
+                            turn,
+                            context,
+                            stops,
+                        )
+                    except requests.HTTPError as error:
+                        fingerprint = hashlib.sha256(item.task.key.encode()).hexdigest()
+                        status = error.response.status_code
+                        raise RuntimeError(
+                            f"Native turn {turn} returned HTTP {status} "
+                            f"for task SHA-256 {fingerprint}"
+                        ) from error
+
                 if any(not 0 < len(item.tokens) < context for item in batch):
                     raise ValueError(
                         "A rollout prompt leaves no room within the configured context"
@@ -725,19 +754,8 @@ def rollout(
                     interleave_responses(
                         batch,
                         sampler,
-                        lambda prompts, cap: sampler(
-                            model, tokenizer, prompts, cap, temperature
-                        ),
-                        lambda item, tokens, capped, turn: advance(
-                            item,
-                            tokenizer,
-                            clients[id(item)],
-                            tokens,
-                            capped,
-                            turn,
-                            context,
-                            stops,
-                        ),
+                        generate_rows,
+                        advance_episode,
                         pool,
                         timings,
                         quantum=quantum,
@@ -756,26 +774,11 @@ def rollout(
                     for cap, group in groups:
 
                         def generate():
-                            return sampler(
-                                model,
-                                tokenizer,
-                                [item.tokens for item in group],
-                                cap,
-                                temperature,
-                            )
+                            return generate_rows([item.tokens for item in group], cap)
 
                         def advance_one(pair):
                             item, (tokens, truncated) = pair
-                            return advance(
-                                item,
-                                tokenizer,
-                                clients[id(item)],
-                                tokens,
-                                truncated,
-                                turn,
-                                context,
-                                stops,
-                            )
+                            return advance_episode(item, tokens, truncated, turn)
 
                         if pool is not None and getattr(
                             sampler, "pipeline_tools", False

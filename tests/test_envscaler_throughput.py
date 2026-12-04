@@ -62,6 +62,42 @@ def student(family, device="cpu"):
     return model.eval().to(device)
 
 
+def _native_abort_rank(rank, rendezvous):
+    import time
+
+    import torch.distributed as dist
+
+    from genealogy_artifacts.posttrain_zero3 import Mesh
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        mesh = Mesh()
+
+        def fail_or_wait(check):
+            if rank == 0:
+                raise ValueError("native qualification failure")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                check()
+                time.sleep(0.01)
+            raise AssertionError("Peer decoder missed the failure signal")
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError) as exc:
+                mesh.live_rollouts(fail_or_wait)
+            assert "native qualification failure" in str(exc.value)
+            assert "Another rank failed" in str(exc.value)
+            assert mesh.live_rollouts(lambda check: (check(), rank)[1]) == rank
+    finally:
+        dist.destroy_process_group()
+
+
+def test_native_failure_stops_other_ranks_and_clears_between_updates(tmp_path):
+    torch.multiprocessing.spawn(
+        _native_abort_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
+
+
 @pytest.mark.parametrize("width", [4, 8, 12])
 @pytest.mark.parametrize("indices", [None, [2, 0, 2, 1]])
 def test_graph_prefill_copies_contiguous_ring_segments(width, indices):
