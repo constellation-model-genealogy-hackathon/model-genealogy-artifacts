@@ -9,6 +9,16 @@ from time import perf_counter
 import torch
 
 
+def pinned_rms_forward(module, inputs):
+    state = inputs.float()
+    normed = state * torch.pow(
+        state.square().mean(-1, keepdim=True) + module.variance_epsilon, -0.5
+    )
+    if module.has_weight:
+        normed = normed * module.weight.float()
+    return normed.to(inputs.dtype)
+
+
 def run(args):
     from vllm import LLM, SamplingParams
     from vllm.model_executor.models import gemma4
@@ -30,17 +40,11 @@ def run(args):
                     "Expected a native prompt followed by its eight-token extension"
                 )
 
-    class PinnedRMSNorm(gemma4.RMSNorm):
-        def forward(self, inputs):
-            state = inputs.float()
-            normed = state * torch.pow(
-                state.square().mean(-1, keepdim=True) + self.variance_epsilon, -0.5
-            )
-            if self.has_weight:
-                normed = normed * self.weight.float()
-            return normed.to(inputs.dtype)
-
     if args.pinned_norm:
+
+        class PinnedRMSNorm(gemma4.RMSNorm):
+            forward = pinned_rms_forward
+
         gemma4.RMSNorm = PinnedRMSNorm
     llm = LLM(
         model=str(args.checkpoint),

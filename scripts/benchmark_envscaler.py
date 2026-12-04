@@ -262,6 +262,8 @@ def benchmark(args):
     start = perf_counter()
     lock = Lock()
     calls = Counter()
+    served = Counter()
+    last_serving_receipt = start
 
     def emit(event, **values):
         with lock, trace.open("a") as stream:
@@ -350,6 +352,38 @@ def benchmark(args):
         )
         return result
 
+    serving_trace = nullcontext()
+    if stage["rollout_backend"] == "vllm_envscaler":
+        from genealogy_artifacts import posttrain_vllm_rollout as paged
+
+        complete = paged.complete
+
+        def instrumented_completion(client, url, tokens, cap, stops, temperature, seed):
+            nonlocal last_serving_receipt
+            result = complete(client, url, tokens, cap, stops, temperature, seed)
+            generated, _, fresh = result
+            now = perf_counter()
+            with lock:
+                served["responses"] += 1
+                served["generated_tokens"] += len(generated)
+                served["prompt_tokens"] += len(tokens)
+                if fresh is not None:
+                    served["responses_with_cache_counts"] += 1
+                    served["fresh_prompt_tokens"] += fresh
+                write = served["responses"] == 1 or now - last_serving_receipt >= 5
+                if write:
+                    last_serving_receipt = now
+                    snapshot = dict(
+                        served,
+                        native_steps=calls["step"],
+                        closed_episodes=calls["close"],
+                    )
+            if write:
+                emit("paged_generation", **snapshot)
+            return result
+
+        serving_trace = patch.object(paged, "complete", instrumented_completion)
+
     class Finished(Exception):
         pass
 
@@ -382,6 +416,7 @@ def benchmark(args):
             scoring_tokens=info[3],
             rollout_and_planning_seconds=perf_counter() - previous_receipt,
             worker=dict(calls),
+            **({"paged_generation": dict(served)} if served else {}),
             **local_plan,
         )
         trace_rounds = nullcontext()
@@ -458,6 +493,7 @@ def benchmark(args):
 
         stopped = mesh.root(record)
         calls.clear()
+        served.clear()
         if stopped or entry["step"] == stage["steps"]:
             raise Finished
 
@@ -477,7 +513,7 @@ def benchmark(args):
         # A checkpoint timing fixture still needs the full production workspace.
         zero.preflight = partial(preflight, writes_checkpoints=False)
     try:
-        with policy_checks:
+        with policy_checks, serving_trace:
             posttrain.run(
                 recipe,
                 args.out / "trainer",
