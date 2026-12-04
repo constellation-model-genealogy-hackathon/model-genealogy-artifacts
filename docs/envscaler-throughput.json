@@ -967,6 +967,164 @@
           "mixed_reward_groups": 0
         }
       }
+    },
+    "gemma-12b-native": {
+      "student": "gemma-12b",
+      "initial_weights": "pinned released Gemma IT",
+      "action_format": "gemma_native_or_json",
+      "completed_full_updates": 1,
+      "valid_updates": 1,
+      "three_update_gate": false,
+      "target_seconds": 327.927,
+      "qualification_node_usd_per_hour": 22.130372807,
+      "forecast_from_one_observation": {
+        "hours_per_64": 8.267467611715547,
+        "usd_per_64": 182.96214041706298
+      },
+      "report": {
+        "step": 1,
+        "seconds": 465.0450531589995,
+        "rollout_seconds": 370.20580926299954,
+        "scoring_seconds": 85.96743849500126,
+        "optimizer_seconds": 5.521006213999499,
+        "seconds_to_last_generation_by_rank": [
+          256.1350208110016,
+          367.89777815100024,
+          153.9265417200004,
+          360.2780714560031
+        ],
+        "last_generation_spread_seconds": 213.97123643099985,
+        "rollout_action_tokens_s": 727.7789631026413,
+        "end_to_end_action_tokens_s": 579.3589205385703,
+        "episodes_per_hour": 1981.7434756905236,
+        "peak_allocated_gib": 72.46422052383423,
+        "native_episodes": 256,
+        "resets": 256,
+        "closes": 256,
+        "worker_steps": 1780,
+        "reservation_calls": 0,
+        "early_response_dispatches": 4510,
+        "mixed_reward_groups": 12,
+        "mean_reward": 0.102835546875,
+        "grad_norm": 5.7626495361328125,
+        "new_prefill_tokens": 689947,
+        "action_tokens": 269428,
+        "scored_transcript_tokens": 595481,
+        "end_to_end_parameter_mfu": 0.03554393946934383,
+        "scoring_parameter_mfu": 0.12509617165664358,
+        "below_budget_cutoff": false,
+        "max_rank_exposed_environment_seconds": 29.409851947999414
+      },
+      "reward": {
+        "prompt_groups": 32,
+        "episodes": 256,
+        "transcript_tokens": 1706792,
+        "generated_tokens": 269428,
+        "reward_sum": 26.3259,
+        "truncated": 216,
+        "mixed_reward_groups": 12,
+        "invalid_actions": 3909,
+        "native_envelope_actions": 1780
+      },
+      "worker_steps_by_rank": [
+        {
+          "info": 4,
+          "reset": 64,
+          "step": 466,
+          "terminal": 10,
+          "positive_terminal": 10,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "step": 650,
+          "terminal": 25,
+          "positive_terminal": 25,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "step": 226,
+          "terminal": 4,
+          "positive_terminal": 3,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "step": 438,
+          "terminal": 1,
+          "positive_terminal": 1,
+          "close": 64
+        }
+      ],
+      "packed_scoring_attention": {
+        "implementation": "FlexAttention",
+        "kernel_backend": "per_layer",
+        "kernel_family": "FlexAttention",
+        "flash_attn_4": "4.0.0b41",
+        "torch": "2.14.1+cu130",
+        "cuda": "13.0",
+        "transformers": "5.18.0.dev0",
+        "device": "NVIDIA H200",
+        "compute_capability": [
+          9,
+          0
+        ],
+        "block_size": [
+          128,
+          128
+        ],
+        "layers": {
+          "sliding_attention": {
+            "backend": "FLASH",
+            "head_dim": 256,
+            "query_heads": 16,
+            "kv_heads": 8,
+            "window": 1024,
+            "block_size": [
+              128,
+              64
+            ],
+            "rejected": {}
+          },
+          "full_attention": {
+            "backend": "TRITON",
+            "head_dim": 512,
+            "query_heads": 16,
+            "kv_heads": 1,
+            "window": null,
+            "block_size": [
+              128,
+              128
+            ],
+            "rejected": {
+              "FLASH": "AssertionError: (head_dim, head_dim_v)=(512, 512) is not supported on SM90. head_dim and head_dim_v must be between 8 and 256 and divisible by 8."
+            }
+          }
+        }
+      },
+      "prompt_lookup_by_rank": [
+        {
+          "prompt_lookup_responses": 6,
+          "prompt_lookup_tokens": 5376,
+          "prompt_lookup_seconds": 81.10012273300163
+        },
+        {
+          "prompt_lookup_responses": 11,
+          "prompt_lookup_tokens": 9518,
+          "prompt_lookup_seconds": 157.22277665600268
+        },
+        {
+          "prompt_lookup_responses": 0,
+          "prompt_lookup_tokens": 0,
+          "prompt_lookup_seconds": 0.0
+        },
+        {
+          "prompt_lookup_responses": 11,
+          "prompt_lookup_tokens": 9354,
+          "prompt_lookup_seconds": 138.94040356598998
+        }
+      ]
     }
   },
   "repaired_worker_h200_limits": {
@@ -984,24 +1142,24 @@
     }
   },
   "current_rl_qualification_spending": {
-    "as_of_utc": "2026-12-04T09:53:36.323480+00:00",
+    "as_of_utc": "2026-12-04T10:11:37.696074+00:00",
     "paid_provider": "Vast.ai",
     "instance": "64038604",
     "original_rl_authorization_usd": 64,
     "current_rl_campaign_cap_usd": 200,
     "resource_released": false,
-    "elapsed_hours": 1.1359231888585621,
+    "elapsed_hours": 1.4363044650024839,
     "rate_usd_per_hour": 22.130372807017547,
-    "estimated_compute_and_disk": 25.13840364957618,
+    "estimated_compute_and_disk": 31.785953274888854,
     "provider_posted_usd": {
-      "total": 25.472,
-      "gpu": 24.234,
-      "disk": 0.784,
+      "total": 31.893,
+      "gpu": 30.454,
+      "disk": 0.985,
       "bwd": 0.45,
       "bwu": 0.004
     },
     "prior_rl_posted_usd": 25.948,
-    "current_rl_posted_usd": 51.42,
+    "current_rl_posted_usd": 57.841,
     "free_engaging_usd": 0,
     "previous_separate_gemma_qualification_usd": 40.544
   },

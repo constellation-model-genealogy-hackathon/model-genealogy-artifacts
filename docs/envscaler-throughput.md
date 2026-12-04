@@ -76,11 +76,12 @@ For the repaired-worker GPU gate, tunnel the trainer’s port 18869 to this work
 
 ## Consecutive native updates on the repaired worker
 
-The four-H200 node costs $22.13037/hour including its qualification disk. Each row covers three successive full-policy updates from released weights. The continuation estimates multiply mean update time by 64 and exclude startup, exports, transfer and held-out evaluation. Token rates divide totals by the corresponding measured wall time.
+The four-H200 node costs $22.13037/hour including its qualification disk. The table gives full-policy update times from released weights and the number of observations available. The continuation estimates multiply mean update time by 64 and exclude startup, exports, transfer and held-out evaluation. Token rates divide totals by the corresponding measured wall time.
 
-| Student and rollout | Three updates (s) | 20%-under ceiling (s) | Action tokens/s, rollout / full update | MFU, full update / scoring | Peak GiB/GPU | Estimated hours / 64 updates | Estimated cost / 64 updates |
+| Student and rollout | Observed full updates (s) | 20%-under ceiling (s) | Action tokens/s, rollout / full update | MFU, full update / scoring | Peak GiB/GPU | Estimated hours / 64 updates | Estimated cost / 64 updates |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apertus 8B, 32 episodes/GPU per wave | 169.8, 213.2, 318.3 | 218.6 | 808 / 688 | 3.35% / 18.69% | 82.9 | 4.16 h | $91.97 |
+| Gemma 12B, native action parsing | 465.0 (one update) | 327.9 | 728 / 579 | 3.55% / 12.51% | 72.5 | 8.27 h | $182.96 |
 
 Apertus generated 482,325 action tokens and completed 768 native resets and closes. The worker returned from eight calls to `reserve_bed`, with six on update 2 and two on update 3. The dedicated paired reservation probe verifies the resulting tool state. Gradient norms were 0.0916, 0.3641 and 0.1944. Update 3 completed after fixing the DeepSpeed timer capture error and exceeded the economic ceiling by 99.7 seconds. The last generation wave finished 168.6 seconds later on the slowest rank than on the fastest. In that rank's long-context waves, batches of nine or ten trajectories took 11.6–12.0 seconds for 55–150 decode steps. Smaller waves of seven below the previous fixed prefix-offload threshold took 1.0–2.6 seconds for 43–150 steps.
 
@@ -93,7 +94,7 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
 | Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | The first 256-episode batch from released weights produced zero native actions and zero updates through the JSON action parser. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | One full update from released IT weights took 465.0 s with native action parsing. The ceiling is 327.9 s. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
@@ -103,6 +104,10 @@ The first full Gemma 12B batch on the released IT weights generated 192,613 toke
 On the same eight native initial prompts, the released Gemma 12B policy emitted tool-call start and end markers eight times through upstream Transformers and eight times through graph replay. Neither decoder emitted a JSON action object. The pinned tokenizer parsed five complete isolated single calls per decoder and the worker returned ten native replies. A separate qualification enables `--action-format gemma_native_or_json` on both the fixture and verifier. It accepts a complete single function call from the pinned response template and sends the function name and argument object through the same native worker endpoint. Multiple calls, truncated envelopes and surrounding prose receive the existing invalid-action feedback. The trial preserves the task manifest, native reward logic, temperature, turn limits and token budgets.
 
 The startup probe selected FlexAttention FA4 for 256-wide sliding policy scoring and FlexAttention Triton for 512-wide global scoring. The pinned FA4 kernel rejected width 512 on SM90. A response handed to the local action parser counts as an early dispatch. The worker's HTTP step counter measures executed submissions.
+
+A full 12B update using the native call parser completed all 256 resets and closes, submitted 1,780 native actions and reached 40 terminal outcomes, including 39 positive rewards. Twelve of the 32 groups supplied reward variance. The distributed update had gradient norm 5.76265. It generated 269,428 action tokens and scored 595,481 transcript tokens. Rollout took 370.21 s, scoring took 85.97 s and the optimizer took 5.52 s. The final generation wave finished at 153.93 s on the quickest rank and 367.90 s on the slowest. At the observed token workload, the 327.93 s budget requires 822 end-to-end generated tokens/s. This update reached 579 and exceeded the ceiling by 137.12 s. Its 64-update projection uses one measurement. The 256-wide sliding scoring layers used FA4, and the 512-wide global scoring layers used FlexAttention Triton.
+
+The optional `--response-quantum 256` gives ready episodes decode slots while another action is still generating. A tool sees the assembled response exactly once, at EOS, its original token limit or its remaining context limit. Regression checks covered partial responses, intervening observations, trajectory ordering, masks and both attention geometries after a cache wrap. A released-size timing result is required to select this scheduler.
 
 GPT-OSS 120B is deferred. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
 
@@ -143,9 +148,9 @@ Moving the portable gather to the CPU writer cut its foreground pause by 62%. It
 
 Vast instance `64027241` was released on December 4, 2026. At 08:27 UTC the provider had posted **$25.95 of the $64.00 authorization**, leaving $38.05. The itemization is $24.606 for compute, $0.908 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.49 across the two authorizations.
 
-The local regression suite covering grouped decode, Gemma replay, native session batching, GPT-OSS attention sinks and routed BF16 projections passed 355 checks with 26 skips. The interleaved native session scheduling check also passed separately.
+The local suite covering grouped decode, Gemma replay, native dialogue, native session batching, GPT-OSS attention sinks and routed BF16 projections passed 363 checks with 26 skips. Three additional checks passed for sliced native responses.
 
-The RL qualification budget is $200. As of 09:53 UTC the provider had posted **$51.42** across both RL rentals, including $25.47 on the active four-H200 node. Engaging allocations have zero rental cost.
+The RL qualification budget is $200. As of 10:11 UTC the provider had posted **$57.84** across both RL rentals, including $31.89 on the active four-H200 node. Engaging allocations have zero rental cost.
 
 ## Reproduction
 
@@ -199,7 +204,7 @@ torchrun --standalone --nproc-per-node=4 scripts/benchmark_envscaler.py step \
   outputs/qualification/gemma.yaml outputs/qualification/gemma
 python scripts/benchmark_envscaler.py verify outputs/qualification/gemma \
   --template "$qual/qualification.yaml" --hourly 22.130372807 --bf16-tflops-per-gpu 989 \
-  --action-format gemma_native_or_json
+  --action-format gemma_native_or_json --student "$STUDENT"
 ```
 
 On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
