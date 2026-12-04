@@ -1700,5 +1700,226 @@
         "prompt_lookup_seconds": 0.0
       }
     ]
+  },
+  "gemma12_h200_nvl_native_dialogue": {
+    "source_commit": "9082e82",
+    "hardware": "4 x H200 NVL",
+    "hourly_compute_and_disk_usd": 19.256944444444446,
+    "dense_bf16_tflops_per_gpu": 835.5,
+    "action_format": "gemma_native_dialogue",
+    "rollout_batch": 32,
+    "session_batch": 64,
+    "group_shard": 2,
+    "response_quantum": 256,
+    "prefix_batches": 2,
+    "lookup_tokens": 32,
+    "lookup_backend": "batched",
+    "score_pack_tokens": 32768,
+    "gate": {
+      "passed": false,
+      "planned_updates": 3,
+      "observed_updates": 1,
+      "student": "gemma-12b",
+      "action_format": "gemma_native_dialogue",
+      "target_seconds": 409.9090587524046,
+      "margin": 0.2,
+      "cutoff_seconds": 327.92724700192366,
+      "weighted_end_to_end_action_tokens_per_second": 813.6176563537759,
+      "projected_training_hours_per_continuation": 5.672355869919993,
+      "projected_compute_and_disk_usd_per_continuation": 109.23224185591553,
+      "steps": [
+        {
+          "step": 1,
+          "seconds": 319.0700176829996,
+          "episodes_per_hour": 2888.394236137919,
+          "generated_tokens_per_second": 925.8040912696101,
+          "action_tokens": 259601,
+          "end_to_end_action_tokens_per_second": 813.6176563537759,
+          "new_prefill_tokens": 1028583,
+          "scoring_tokens": 289001,
+          "scoring_seconds": 34.48794636699313,
+          "rollout_seconds": 280.4059762190009,
+          "optimizer_seconds": 3.7287137520033866,
+          "scoring_tokens_per_second": 8379.768308750037,
+          "end_to_end_parameter_mfu": 0.048132413793082536,
+          "flop_parameters": 11907350272,
+          "scoring_parameter_mfu": 0.17913974228095464,
+          "mean_reward": 0.043640625,
+          "mixed_reward_groups": 6,
+          "grad_norm": [
+            2.0665462017059326
+          ],
+          "peak_allocated_gib": 117.21737384796143,
+          "estimated_compute_usd": 1.70675377899868,
+          "checkpoint_staging_seconds": 0,
+          "valid_update": true,
+          "within_margin": true
+        }
+      ]
+    },
+    "updates": [
+      {
+        "step": 1,
+        "worker_by_rank": [
+          {
+            "info": 4,
+            "reset": 64,
+            "step": 355,
+            "worker_invalid_actions": 0,
+            "terminal": 5,
+            "positive_terminal": 5,
+            "close": 64
+          },
+          {
+            "reset": 64,
+            "step": 394,
+            "worker_invalid_actions": 0,
+            "terminal": 5,
+            "positive_terminal": 5,
+            "close": 64
+          },
+          {
+            "reset": 64,
+            "step": 396,
+            "worker_invalid_actions": 0,
+            "terminal": 5,
+            "positive_terminal": 5,
+            "close": 64
+          },
+          {
+            "reset": 64,
+            "step": 362,
+            "worker_invalid_actions": 1,
+            "terminal": 5,
+            "positive_terminal": 4,
+            "close": 64
+          }
+        ],
+        "rollout_by_rank": [
+          {
+            "environment_phase_seconds": 5.83047503499256,
+            "episodes": 64,
+            "early_tool_dispatches": 1394,
+            "local_rollout_seconds": 187.05571170100302,
+            "prefill_tokens_computed": 253159,
+            "prefix_tokens_reused": 6624304,
+            "prefix_kv_offloads": 0,
+            "prefix_kv_offload_bytes": 0,
+            "decode_token_slots": 85533,
+            "decode_graph_captures": 21,
+            "decode_graph_capture_seconds": 4.818495384970447,
+            "prompt_lookup_responses": 2,
+            "prompt_lookup_tokens": 4,
+            "prompt_lookup_seconds": 0.502164088000427,
+            "prompt_lookup_forwards": 3,
+            "prompt_lookup_proposed": 33,
+            "prompt_lookup_accepted": 1
+          },
+          {
+            "environment_phase_seconds": 5.62361566798063,
+            "episodes": 64,
+            "early_tool_dispatches": 1410,
+            "local_rollout_seconds": 279.89776402999996,
+            "prefill_tokens_computed": 255193,
+            "prefix_tokens_reused": 6723403,
+            "prefix_kv_offloads": 15,
+            "prefix_kv_offload_bytes": 179655671808,
+            "decode_token_slots": 84123,
+            "decode_graph_captures": 21,
+            "decode_graph_capture_seconds": 4.569435057026567,
+            "prompt_lookup_responses": 3,
+            "prompt_lookup_tokens": 189,
+            "prompt_lookup_seconds": 0.8555824579962064,
+            "prompt_lookup_forwards": 14,
+            "prompt_lookup_proposed": 353,
+            "prompt_lookup_accepted": 175
+          },
+          {
+            "environment_phase_seconds": 6.1570140039984835,
+            "episodes": 64,
+            "early_tool_dispatches": 1411,
+            "local_rollout_seconds": 192.68482304700592,
+            "prefill_tokens_computed": 259677,
+            "prefix_tokens_reused": 6980383,
+            "prefix_kv_offloads": 0,
+            "prefix_kv_offload_bytes": 0,
+            "decode_token_slots": 86272,
+            "decode_graph_captures": 21,
+            "decode_graph_capture_seconds": 4.534812398007489,
+            "prompt_lookup_responses": 2,
+            "prompt_lookup_tokens": 26,
+            "prompt_lookup_seconds": 0.14165352200507186,
+            "prompt_lookup_forwards": 2,
+            "prompt_lookup_proposed": 24,
+            "prompt_lookup_accepted": 24
+          },
+          {
+            "environment_phase_seconds": 5.9579329380212585,
+            "episodes": 64,
+            "early_tool_dispatches": 1399,
+            "local_rollout_seconds": 192.12389830600296,
+            "prefill_tokens_computed": 260554,
+            "prefix_tokens_reused": 7311845,
+            "prefix_kv_offloads": 0,
+            "prefix_kv_offload_bytes": 0,
+            "decode_token_slots": 88657,
+            "decode_graph_captures": 21,
+            "decode_graph_capture_seconds": 4.098363966069883,
+            "prompt_lookup_responses": 4,
+            "prompt_lookup_tokens": 37,
+            "prompt_lookup_seconds": 0.7172169359837426,
+            "prompt_lookup_forwards": 6,
+            "prompt_lookup_proposed": 91,
+            "prompt_lookup_accepted": 31
+          }
+        ],
+        "packed_scoring_attention": {
+          "implementation": "FlexAttention",
+          "kernel_backend": "per_layer",
+          "kernel_family": "FlexAttention",
+          "flash_attn_4": "4.0.0b41",
+          "torch": "2.14.1+cu130",
+          "cuda": "13.0",
+          "transformers": "5.18.0.dev0",
+          "device": "NVIDIA H200 NVL",
+          "compute_capability": [
+            9,
+            0
+          ],
+          "block_size": [
+            128,
+            128
+          ],
+          "layers": {
+            "sliding_attention": {
+              "backend": "FLASH",
+              "head_dim": 256,
+              "query_heads": 16,
+              "kv_heads": 8,
+              "window": 1024,
+              "block_size": [
+                128,
+                64
+              ],
+              "rejected": {}
+            },
+            "full_attention": {
+              "backend": "TRITON",
+              "head_dim": 512,
+              "query_heads": 16,
+              "kv_heads": 1,
+              "window": null,
+              "block_size": [
+                128,
+                128
+              ],
+              "rejected": {
+                "FLASH": "AssertionError: (head_dim, head_dim_v)=(512, 512) is not supported on SM90. head_dim and head_dim_v must be between 8 and 256 and divisible by 8."
+              }
+            }
+          }
+        }
+      }
+    ]
   }
 }

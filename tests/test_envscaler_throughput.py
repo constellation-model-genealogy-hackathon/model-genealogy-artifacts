@@ -1352,3 +1352,19 @@ def test_split_prefill_preserves_row_order_kv_and_following_turn(family):
         else:
             assert not history.split_wave and history.padded_tokens == len(prompts)
         prompts = [p + (i + 3,) for i, p in enumerate(prompts)]
+
+
+def test_live_receipts_require_consecutive_published_updates(tmp_path):
+    from scripts.benchmark_envscaler import observed_steps, write_receipt
+
+    write_receipt(tmp_path / "step-001.json", {"step": 1})
+    (tmp_path / "step-002.pending").write_text("{")
+    assert observed_steps(tmp_path, 3) == 1
+    write_receipt(tmp_path / "step-003.json", {"step": 3})
+    with pytest.raises(ValueError, match="contiguous"):
+        observed_steps(tmp_path, 3)
+    write_receipt(tmp_path / "step-002.json", {"step": 2})
+    assert observed_steps(tmp_path, 3) == 3
+    write_receipt(tmp_path / "qualification-stopped.json", {"step": 2})
+    with pytest.raises(ValueError, match="early-stop"):
+        observed_steps(tmp_path, 3)

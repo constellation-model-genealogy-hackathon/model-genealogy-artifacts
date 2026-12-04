@@ -83,6 +83,7 @@ The four-H200 node costs $22.13037/hour including its qualification disk. The ta
 | Apertus 8B, 32 episodes/GPU per wave | 169.8, 213.2, 318.3 | 218.6 | 808 / 688 | 3.35% / 18.69% | 82.9 | 4.16 h | $91.97 |
 | Gemma 12B, native action parsing | 465.0 (one update) | 327.9 | 728 / 579 | 3.55% / 12.51% | 72.5 | 8.27 h | $182.96 |
 | Gemma 12B, sliced actions and verified 32-token drafts, four H200 NVLs | 355.9 (one update) | 327.9 | 957 / 742 | 5.32% / 16.45% | 120.5 | 6.33 h | $121.83 |
+| Gemma 12B, native tool replies and two samples per prompt per GPU, four H200 NVLs | 319.1 (first update) | 327.9 | 926 / 814 | 4.81% / 17.91% | 117.2 | 5.67 h | $109.23 |
 
 Apertus generated 482,325 action tokens and completed 768 native resets and closes. The worker returned from eight calls to `reserve_bed`, with six on update 2 and two on update 3. The dedicated paired reservation probe verifies the resulting tool state. Gradient norms were 0.0916, 0.3641 and 0.1944. Update 3 completed after fixing the DeepSpeed timer capture error and exceeded the economic ceiling by 99.7 seconds. The last generation wave finished 168.6 seconds later on the slowest rank than on the fastest. In that rank's long-context waves, batches of nine or ten trajectories took 11.6–12.0 seconds for 55–150 decode steps. Smaller waves of seven below the previous fixed prefix-offload threshold took 1.0–2.6 seconds for 43–150 steps.
 
@@ -215,6 +216,8 @@ python scripts/benchmark_envscaler.py verify outputs/qualification/gemma \
 ```
 
 The 355.87-second four-H200 NVL run used commit `cc172df`. In the four-worker Gemma command above, use `--gemma-sliding grouped --rollout-batch 32 --score-batch 8 --session-batch 64 --prefix-batches 2 --response-quantum 256 --lookup-backend batched --lookup-tokens 32`, keeping the `gemma_native_or_json` action format. Add `--stop-on-gate-miss` to the trainer command. Use `--hourly 19.2569444444 --bf16-tflops-per-gpu 835.5` for verification.
+
+The first 319.07-second update used commit `9082e82` with the same NVL command, plus `--group-shard 2 --score-pack-tokens 32768` and `--action-format gemma_native_dialogue` for both the fixture and verifier. It generated 259,601 action tokens, performed 1,507 native steps, and obtained positive terminal rewards in 19 episodes. Six mixed-reward groups required scoring 289,001 transcript tokens. The prior 355.87-second update scored 586,617 tokens in 12 mixed groups. This first observation beat the model's ceiling by 8.86 seconds. Qualification requires three consecutive valid updates. The verifier can report every completed update while the trainer continues.
 
 To reproduce the two-B200 speed candidate, use two workers and `torchrun --nproc-per-node=2`. Add `--session-batch 64 --group-shard 4 --prefix-batches 2 --response-quantum 256 --lookup-backend batched --lookup-tokens 8` to the 12B fixture above. The four-B200 candidate uses four workers, the `gemma_native_dialogue` action format and two retained prefix batches for 12B or four for 31B. Its next comparison uses a 256-token slice and a 32-token batched draft. The verifier requires the action-format argument to match each trial. For B200 receipts, pass `--bf16-tflops-per-gpu 2250`.
 

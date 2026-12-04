@@ -129,6 +129,12 @@ def fixture(args):
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
 
 
+def write_receipt(path, value):
+    pending = path.with_suffix(".pending")
+    pending.write_text(json.dumps(value, indent=2) + "\n")
+    pending.replace(path)
+
+
 def benchmark(args):
     from genealogy_artifacts import posttrain, posttrain_harmony, posttrain_rollouts
     from genealogy_artifacts import posttrain_zero3 as zero
@@ -259,12 +265,8 @@ def benchmark(args):
                     stage["name"]
                 ].get("packed_attention"),
             }
-            (args.out / f"step-{entry['step']:03d}.json").write_text(
-                json.dumps(row, indent=2) + "\n"
-            )
-            (args.out / "measured-step.json").write_text(
-                json.dumps(row, indent=2) + "\n"
-            )
+            write_receipt(args.out / f"step-{entry['step']:03d}.json", row)
+            write_receipt(args.out / "measured-step.json", row)
 
             if cutoff is None:
                 return False
@@ -282,9 +284,7 @@ def benchmark(args):
                 "cutoff_seconds": cutoff,
                 "seconds": row["seconds_since_previous_receipt"],
             }
-            (args.out / "qualification-stopped.json").write_text(
-                json.dumps(stop, indent=2) + "\n"
-            )
+            write_receipt(args.out / "qualification-stopped.json", stop)
             return True
 
         stopped = mesh.root(record)
@@ -342,6 +342,21 @@ def valid_native_update(step, i, groups, expected_episodes):
         and sum(w.get("close", 0) for w in workers) == expected_episodes
         and sum(w.get("step", 0) for w in workers) > 0
     )
+
+
+def observed_steps(run, planned):
+    published = {p.name for p in run.glob("step-*.json")}
+    count = len(published)
+    if not 1 <= count <= planned or published != {
+        f"step-{i:03d}.json" for i in range(1, count + 1)
+    }:
+        raise ValueError(
+            "Verification needs a contiguous sequence of completed updates"
+        )
+    stopped = run / "qualification-stopped.json"
+    if stopped.exists() and json.loads(stopped.read_text())["step"] != count:
+        raise ValueError("Invalid early-stop receipt")
+    return count
 
 
 def verify(args):
@@ -418,12 +433,7 @@ def verify(args):
         )
     expected_episodes = stage["batch_size"] * stage["samples_per_prompt"]
     cutoff = target * (1 - args.margin)
-    stopped = args.run / "qualification-stopped.json"
-    last = (
-        json.loads(stopped.read_text())["step"] if stopped.exists() else stage["steps"]
-    )
-    if not 1 <= last <= stage["steps"]:
-        raise ValueError("Invalid early-stop receipt")
+    last = observed_steps(args.run, stage["steps"])
     rows = []
     for i in range(1, last + 1):
         step = json.loads((args.run / f"step-{i:03d}.json").read_text())
