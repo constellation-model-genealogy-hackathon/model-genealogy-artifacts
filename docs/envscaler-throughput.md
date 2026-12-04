@@ -223,6 +223,13 @@ The first 319.07-second update used commit `9082e82` with the same NVL command, 
 
 The second native-dialogue update stopped when two ranks received HTTP 500 during reward verification. The four rank traces contain 244,464 generated action tokens and 719.48 GB of prefix KV copied to host before exit. There is no second optimizer receipt. A private CPU replay of a task from that batch reproduced the missing-key error. The unchanged episode earned 0.1818. A legal image upload created a new ID, the native list operation confirmed it, and terminal verification failed when a check looked up that ID in the initial state. The GPU exceptions carried no task IDs, so the replay establishes a reachable failure in the frozen fixture. The observed speed qualification stands at one of three updates.
 
+Replay the image failure against a separately launched pinned reservation-qualification worker. The command verifies the worker and bundle digests and prints only scalar results and digests.
+
+```bash
+PYTHONPATH=. python scripts/qualify_envscaler_image.py "$qual/rl-bundle" \
+  --worker http://127.0.0.1:18869
+```
+
 To reproduce the two-B200 speed candidate, use two workers and `torchrun --nproc-per-node=2`. Add `--session-batch 64 --group-shard 4 --prefix-batches 2 --response-quantum 256 --lookup-backend batched --lookup-tokens 8` to the 12B fixture above. The four-B200 candidate uses four workers, the `gemma_native_dialogue` action format and two retained prefix batches for 12B or four for 31B. Its next comparison uses a 256-token slice and a 32-token batched draft. The verifier requires the action-format argument to match each trial. For B200 receipts, pass `--bf16-tflops-per-gpu 2250`.
 
 On Engaging, submitting a single Slurm job with `--partition=mit_normal_gpu,mit_preemptable` makes it eligible for either queue. Use persistent shared storage for the trainer output when the checkpoint must survive node loss. An interrupted job resumes from its atomic `resume-zero3.json` pointer using the same recipe, code, world size and `posttrain --resume`.
