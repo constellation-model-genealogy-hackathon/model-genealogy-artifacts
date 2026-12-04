@@ -586,3 +586,13 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 ```
 
 For the first released-weight comparison use the 31B fixture above with `--backend tensor_parallel_envscaler --native-tp-size 2 --rollout-batch 32 --session-batch 32 --group-shard 2 --prefix-batches 4`. Keep `--cpu-parameter-shards --score-best-fit --score-pack-tokens 32768`, the four local worker endpoints, the 32 × 8 prompt schedule and the ordinary scalar verifier. Use a separate output folder for the 16 independent-replica baseline with the same group sharding and prefix retention. The existing 31B acceptance ceiling is 417.68 s per full update.
+
+On the earlier verified 12B update, the trainer scored 288,572 positions. If a new update has that same scoring load, the 104.54 s rollout would leave 55.67 s for scoring after allowing 3.14 s for AdamW and 1.51 s of other overhead from the earlier receipt. That requires 5,184 scoring positions/s. The recalled trial has no final scoring denominator.
+
+For 31B, the previous complete update generated 436,900 actions and scored 1,211,791 transcript positions. The following phase budgets preserve the 417.68 s target and allow 11.60 s for AdamW and 0.31 s for other overhead. They assume sixteen H200 SXMs and the previous trajectory workload.
+
+| Assumed 31B scoring parameter MFU | Estimated scoring time | Available rollout time | Required rollout actions/s |
+| ---: | ---: | ---: | ---: |
+| 9.19% | 153.48 s | 252.29 s | 1,732 |
+| 15.00% | 94.03 s | 311.74 s | 1,401 |
+| 20.00% | 70.52 s | 335.25 s | 1,303 |

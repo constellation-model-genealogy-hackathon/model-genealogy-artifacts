@@ -5815,5 +5815,49 @@
       "skipped": 96,
       "cuda_visible": false
     }
+  },
+  "multinode_grpo_phase_budgets": {
+    "gemma12": {
+      "observed_french_generation_timer_s": 104.54487153599985,
+      "target_s": 164.85672067961593,
+      "prior_receipt_score_positions": 288572,
+      "assumed_optimizer_s": 3.136837227997603,
+      "assumed_other_s": 1.50847661998705,
+      "score_time_available_s": 55.666535295631434,
+      "score_positions_per_s_required": 5183.940377597856,
+      "score_parameter_mfu_required": 0.02340507856365835
+    },
+    "gemma31": [
+      {
+        "target_s": 417.68,
+        "prior_score_positions": 1211791,
+        "assumed_scoring_mfu": 0.0919,
+        "estimated_score_s": 153.47866273649623,
+        "assumed_optimizer_s": 11.597132449038327,
+        "assumed_other_s": 0.3095004027709365,
+        "available_rollout_s": 252.2947044116945,
+        "required_rollout_actions_per_s": 1731.7049956271242
+      },
+      {
+        "target_s": 417.68,
+        "prior_score_positions": 1211791,
+        "assumed_scoring_mfu": 0.15,
+        "estimated_score_s": 94.03126070322669,
+        "assumed_optimizer_s": 11.597132449038327,
+        "assumed_other_s": 0.3095004027709365,
+        "available_rollout_s": 311.74210644496407,
+        "required_rollout_actions_per_s": 1401.4789499638275
+      },
+      {
+        "target_s": 417.68,
+        "prior_score_positions": 1211791,
+        "assumed_scoring_mfu": 0.2,
+        "estimated_score_s": 70.52344552742002,
+        "assumed_optimizer_s": 11.597132449038327,
+        "assumed_other_s": 0.3095004027709365,
+        "available_rollout_s": 335.2499216207707,
+        "required_rollout_actions_per_s": 1303.206866948098
+      }
+    ]
   }
 }
