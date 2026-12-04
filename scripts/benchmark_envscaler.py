@@ -5,6 +5,7 @@ import json
 import math
 import os
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -296,6 +297,11 @@ def benchmark(args):
         instrumented_request
     )
     zero.save_checkpoint = measured_step
+    preflight = zero.preflight
+    if not stage.get("export_at"):
+        # measured_step writes scalar receipts and stops before the final export.
+        # A checkpoint timing fixture still needs the full production workspace.
+        zero.preflight = partial(preflight, writes_checkpoints=False)
     try:
         posttrain.run(
             recipe, args.out / "trainer", backend="zero3", device="cuda", resume=False
@@ -312,6 +318,8 @@ def benchmark(args):
             raise
         emit("midpoint_published", path=marker)
         return
+    finally:
+        zero.preflight = preflight
     raise RuntimeError("The trainer exited before recording an update")
 
 

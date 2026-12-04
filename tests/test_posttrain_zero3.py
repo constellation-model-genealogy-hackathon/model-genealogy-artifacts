@@ -1195,6 +1195,50 @@ def test_120b_gpu_transients_include_full_precision_reduction():
     assert transient >= 6 * largest + 4 * expert_elements
 
 
+def test_scalar_timing_fixture_reserves_live_state_and_production_reserves_writes(
+    tiny_gpt_oss, tmp_path, monkeypatch
+):
+    from genealogy_artifacts import posttrain_zero3 as zero
+
+    mesh = SimpleNamespace(
+        world=1, root=lambda f: f(), all=lambda f: f(), gather=lambda x: [x]
+    )
+    config = {
+        "zero_optimization": {
+            "offload_optimizer": {"ratio": 1},
+            "sub_group_size": 1000000,
+            "reduce_bucket_size": 256,
+        }
+    }
+    host = {"usable_host_headroom_bytes": 2**40, "scratch_available_bytes": 2**40}
+    monkeypatch.setattr(zero, "host_resources", lambda path: host)
+    monkeypatch.setattr(zero, "device_resources", lambda: {"free_bytes": 2**40})
+    monkeypatch.setattr(zero, "gpu_topology", lambda devices: {"GPU0": {}})
+    source, _ = tiny_gpt_oss
+    args = (source, config, tmp_path, mesh)
+    options = {"async_rl": True, "needs_restore": False, "committed_bytes": 0}
+    layout, production = zero.preflight(*args, **options)
+    host["scratch_available_bytes"] = 0
+    same_layout, timing = zero.preflight(*args, **options, writes_checkpoints=False)
+    total = sum(group["elements"] for group in layout)
+    assert same_layout == layout
+    assert timing["scratch_bytes_required"] == 0
+    assert (
+        timing["host_bytes_required"] == production["host_bytes_required"] - 12 * total
+    )
+    assert (
+        timing["gpu_bytes_required_per_rank"]
+        == production["gpu_bytes_required_per_rank"]
+    )
+    with pytest.raises(ValueError, match="Insufficient free scratch"):
+        zero.preflight(*args, **options)
+    with pytest.raises(ValueError, match="checkpoint workspace"):
+        zero.preflight(*args, **options, extra_exports=1, writes_checkpoints=False)
+    host["usable_host_headroom_bytes"] = timing["host_bytes_required"] - 1
+    with pytest.raises(ValueError, match="Insufficient host"):
+        zero.preflight(*args, **options, writes_checkpoints=False)
+
+
 def test_checkpoint_receipt_rejects_same_size_swap(tmp_path):
     from genealogy_artifacts.posttrain_zero3 import (
         checkpoint_receipt,

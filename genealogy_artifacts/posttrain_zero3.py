@@ -1154,7 +1154,10 @@ def preflight(
     committed_bytes,
     extra_exports=0,
     async_rl=False,
+    writes_checkpoints=True,
 ):
+    if not writes_checkpoints and (needs_restore or committed_bytes or extra_exports):
+        raise ValueError("A resume or export requires checkpoint workspace")
     zero = config["zero_optimization"]
     ratio = zero["offload_optimizer"]["ratio"]
 
@@ -1187,7 +1190,7 @@ def preflight(
             + (1 + extra_exports) * mesh.world * 2 * total
         )
         host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
-        if async_rl:
+        if async_rl and writes_checkpoints:
             host_peak += checkpoint_bytes + (
                 2 * total * mesh.world if extra_exports else 0
             )
@@ -1198,6 +1201,8 @@ def preflight(
             raise ValueError("ZeRO-3 ranks must use distinct GPUs")
         if large and not committed_bytes:
             scratch = max(scratch, 4_000_000_000_000)
+        if not writes_checkpoints:
+            scratch = 0
         report = {
             **host,
             "devices": devices,
@@ -1211,6 +1216,7 @@ def preflight(
             "host_bytes_required": host_peak,
             "gpu_bytes_required_per_rank": gpu_floor,
             "scratch_bytes_required": scratch,
+            "writes_checkpoints": writes_checkpoints,
         }
         print(
             json.dumps(
