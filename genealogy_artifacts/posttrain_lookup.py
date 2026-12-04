@@ -10,7 +10,7 @@ def verify_tail(model, prefix, past, budget, draft_width, processors, stops, *, 
     start = seen.size(1)
     end = start + budget
     proposer = PromptLookupCandidateGenerator(
-        eos_token_id=torch.tensor(stops),
+        eos_token_id=torch.tensor(stops, device="cpu", dtype=torch.long),
         num_output_tokens=draft_width,
         max_matching_ngram_size=4,
         max_length=end,

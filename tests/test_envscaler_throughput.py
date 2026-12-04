@@ -1123,7 +1123,8 @@ def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family)
         i for i in range(model.config.vocab_size) if i != 7
     ]
     sampler = GraphSampler([2], lookup_tokens=32, lookup_backend="batched")
-    generated = sampler(model, TOKENIZER, [[7] * 140], 225, 0.8)
+    with torch.device("cuda"):
+        generated = sampler(model, TOKENIZER, [[7] * 140], 225, 0.8)
     assert generated == [([7] * 225, True)]
     assert sampler.metrics["prompt_lookup_tokens"] == 97
     assert (
