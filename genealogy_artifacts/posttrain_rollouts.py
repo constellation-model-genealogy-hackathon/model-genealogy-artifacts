@@ -319,8 +319,19 @@ def rollout_batches(tasks, spec):
         width = spec["rollout_batch_size"]
         if agentic:
             width = min(width, spec.get("agent_rollout_batch_size", 4))
+            width = spec.get("rollout_session_batch_size", width)
         for start in range(0, len(indices), width):
             yield indices[start : start + width]
+
+
+def generation_groups(active, context, max_tokens, width):
+    groups = {}
+    for item in active:
+        cap = min(max_tokens, context - len(item.tokens))
+        groups.setdefault(cap, []).append(item)
+    for cap, items in groups.items():
+        for start in range(0, len(items), width):
+            yield cap, items[start : start + width]
 
 
 class WorkerConnections:
@@ -460,15 +471,19 @@ def rollout(
                 for i, trajectory in zip(indices, batch, strict=True):
                     result[i] = trajectory
                 active = batch
+                decode_width = spec["rollout_batch_size"]
+                if tasks[indices[0]].agent:
+                    decode_width = min(
+                        decode_width, spec.get("agent_rollout_batch_size", 4)
+                    )
                 turn = 0
                 while active:
                     turn += 1
-                    groups = {}
-                    for item in active:
-                        cap = min(max_new_tokens, context - len(item.tokens))
-                        groups.setdefault(cap, []).append(item)
+                    groups = generation_groups(
+                        active, context, max_new_tokens, decode_width
+                    )
                     active = []
-                    for cap, group in groups.items():
+                    for cap, group in groups:
 
                         def generate():
                             return sampler(

@@ -138,7 +138,12 @@ def validate_stage(step, datasets):
         COMMON.keys()
         | {"evaluate_at", "export_at"}
         | (
-            RL.keys() | {"rollout_sliding_attention", "rollout_group_shard_size"}
+            RL.keys()
+            | {
+                "rollout_sliding_attention",
+                "rollout_group_shard_size",
+                "rollout_session_batch_size",
+            }
             if rl
             else {"batch_sizes", "final_draw_targets"}
         ),
@@ -238,6 +243,15 @@ def validate_stage(step, datasets):
             ):
                 raise ValueError(
                     "Rollout group shard size must divide replicated samples per prompt"
+                )
+        if "rollout_session_batch_size" in step:
+            sessions = step["rollout_session_batch_size"]
+            integer(sessions, "rollout_session_batch_size")
+            if step["rollout_backend"] != "replicated_envscaler" or sessions < min(
+                step["rollout_batch_size"], step["agent_rollout_batch_size"]
+            ):
+                raise ValueError(
+                    "A replicated native session batch must cover its decode batch"
                 )
         if "rollout_sliding_attention" in step and (
             step["rollout_decode"] == "transformers"

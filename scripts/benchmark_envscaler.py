@@ -93,6 +93,8 @@ def fixture(args):
         stage["rollout_batch_size"] = stage["agent_rollout_batch_size"] = (
             args.rollout_batch
         )
+    if args.session_batch is not None:
+        stage["rollout_session_batch_size"] = args.session_batch
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
 
 
@@ -271,6 +273,7 @@ def verify(args):
         "rollout_decode",
         "rollout_sliding_attention",
         "rollout_group_shard_size",
+        "rollout_session_batch_size",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -600,6 +603,11 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--session-batch",
+        type=int,
+        help="Open this many native sessions per replica and merge survivors each turn",
+    )
     f.add_argument(
         "--group-shard",
         type=int,

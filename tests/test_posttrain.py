@@ -946,6 +946,61 @@ def test_rollout_bucketing_keeps_agent_prompts_out_of_text_batches():
     ) == [[0, 2, 4], [6], [1, 3], [5]]
 
 
+def test_interleave_native_session_batches_uses_bounded_decode_and_preserves_turns():
+    from types import SimpleNamespace
+
+    from genealogy_artifacts.posttrain_data import Task
+    from genealogy_artifacts.posttrain_rollouts import Trajectory, rollout
+
+    tasks = [Task(str(i), [], agent={"max_turns": 3}) for i in range(4)]
+    closed = []
+    seeds = {}
+    waves = []
+
+    def initial(task, tokenizer, client, stack, seed):
+        i = int(task.key)
+        seeds[i] = seed
+        stack.callback(closed.append, i)
+        return Trajectory(task, [i], [False])
+
+    def generate(model, tokenizer, rows, cap, temperature):
+        waves.append([row[0] for row in rows])
+        return [([5], False) for _ in rows]
+
+    def advance(item, tokenizer, client, tokens, truncated, turn, context, stops):
+        item.tokens.extend(tokens)
+        item.mask.append(True)
+        assert turn == len(item.tokens) - 1
+        done = turn == (1 if int(item.task.key) % 2 == 0 else 3)
+        item.reward = float(done)
+        return done
+
+    result = rollout(
+        torch.nn.Identity(),
+        None,
+        tasks,
+        {
+            "max_new_tokens": 8,
+            "context": 32,
+            "rollout_backend": "replicated_envscaler",
+            "rollout_batch_size": 2,
+            "agent_rollout_batch_size": 2,
+            "rollout_session_batch_size": 4,
+        },
+        temperature=1,
+        seed=17,
+        group_size=2,
+        episode_indices=[6, 7, 10, 11],
+        adapter=SimpleNamespace(initial=initial, advance=advance, stops=[2]),
+        sampler=generate,
+    )
+    assert waves == [[0, 1], [2, 3], [1, 3], [1, 3]]
+    assert [t.task.key for t in result] == ["0", "1", "2", "3"]
+    assert [t.reward for t in result] == [1.0] * 4
+    assert sorted(closed) == [0, 1, 2, 3]
+    assert seeds == {0: 20, 1: 20, 2: 22, 3: 22}
+
+
 def test_evaluation_preserves_rollout_randomness(checkpoint, monkeypatch):
     import random
 
