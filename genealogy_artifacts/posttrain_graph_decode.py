@@ -379,6 +379,7 @@ class GraphSampler:
             "prefill_tokens_computed": 0,
             "prefill_padded_tokens": 0,
             "prefill_split_waves": 0,
+            "prefill_memory_retries": 0,
             "terminal_singleton_cache_bypasses": 0,
             "prefix_tokens_reused": 0,
             "prefix_kv_offloads": 0,
@@ -467,7 +468,31 @@ class GraphSampler:
             # lists and builds independent KV tensors on each call.
             history = copy(history)
             self.metrics["terminal_singleton_cache_bypasses"] += 1
-        past, unique_logits = history(model, self.unique, pad)
+        try:
+            past, unique_logits = history(model, self.unique, pad)
+        except torch.OutOfMemoryError:
+            if (
+                self.synchronize_draws is not None
+                or model.config.model_type not in GEMMA_TEXT
+            ):
+                # TP peers may already be inside the next collective.
+                raise
+            # No token has been sampled and no tool callback has run. Drop
+            # all replaceable KV and graph pools before retrying fresh prefill.
+            history = self.history = PromptPrefill(
+                self.history.batches,
+                bucket_prefill=self.history.bucket_prefill,
+                chunk_tokens=min(128, self.history.chunk_tokens),
+            )
+            self.smaller.clear()
+            self.graph = self.shape = None
+            self.metrics["prefill_memory_retries"] += 1
+            past = unique_logits = None
+        if past is None:
+            # Leave the exception handler first so its traceback no longer
+            # owns the failing prefill's intermediate allocations.
+            torch.cuda.empty_cache()
+            past, unique_logits = history(model, self.unique, pad)
         self.metrics["prefill_padded_tokens"] += history.padded_tokens
         self.metrics["prefill_split_waves"] += int(history.split_wave)
         self.metrics["prefix_tokens_reused"] += history.reused_tokens

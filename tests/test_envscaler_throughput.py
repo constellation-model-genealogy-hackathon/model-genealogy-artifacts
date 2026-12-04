@@ -1032,6 +1032,44 @@ def test_gemma_prefix_kv_resumes_reordered_rows_from_mixed_devices():
                 )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native Gemma CUDA rollout")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_independent_gemma_prefill_oom_retries_before_sampling(family, monkeypatch):
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [2]
+    prompts = [[3, 5, 7, 9], [4, 6, 8]]
+    sampler = GraphSampler([2], prefix_batches=2)
+    sampler(model, TOKENIZER, prompts, 3, 0)
+    stale = sampler.history
+    prompts = [p + [11, 13] for p in prompts]
+    torch.manual_seed(123)
+    reference = GraphSampler([2], prefill_chunk_tokens=128)(
+        model, TOKENIZER, prompts, 5, 0.8
+    )
+    call = PromptPrefill.__call__
+
+    def fail_stale(history, *args):
+        if history is stale:
+            raise torch.OutOfMemoryError("injected prefill allocation failure")
+        return call(history, *args)
+
+    monkeypatch.setattr(PromptPrefill, "__call__", fail_stale)
+    torch.manual_seed(123)
+    assert sampler(model, TOKENIZER, prompts, 5, 0.8) == reference
+    assert sampler.metrics["prefill_memory_retries"] == 1
+    assert sampler.history.chunk_tokens == 128
+    assert sampler.history.batches == 2
+    sampler.history = stale
+    sampler.synchronize_draws = lambda tokens: None
+    with pytest.raises(torch.OutOfMemoryError, match="injected prefill"):
+        sampler(model, TOKENIZER, prompts, 5, 0.8)
+    assert sampler.metrics["prefill_memory_retries"] == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 decode attention")
 def test_gpt_oss_decode_sinks_add_zero_value_mass_per_query_head():
     from genealogy_artifacts.posttrain_decode_kernel import split_decode

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import traceback
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -315,7 +316,21 @@ def benchmark(args):
         decode_metrics = getattr(sampler, "metrics", {})
         before = decode_metrics.copy()
         started = perf_counter()
-        result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
+        try:
+            result = sample(model, tokenizer, prompts, cap, temperature, **kwargs)
+        except Exception as error:
+            emit(
+                "generation_failed",
+                error_type=type(error).__name__,
+                episodes=len(prompts),
+                input_tokens=input_tokens,
+                cap=cap,
+                frames=[
+                    [Path(frame.filename).name, frame.lineno, frame.name]
+                    for frame in traceback.extract_tb(error.__traceback__)[-16:]
+                ],
+            )
+            raise
         with lock:
             native_steps = calls["step"]
             native_terminals = calls["terminal"]
