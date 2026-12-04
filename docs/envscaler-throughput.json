@@ -565,7 +565,7 @@
     "allocated_seconds": 0
   },
   "spending": {
-    "as_of_utc": "2026-12-04T08:25:36.868356+00:00",
+    "as_of_utc": "2026-12-04T08:27:31.161513+00:00",
     "paid_provider": "Vast.ai",
     "instance": "64027241",
     "new_authorization_usd": 64,
@@ -574,9 +574,9 @@
     "rate_usd_per_hour": 21.803947368421053,
     "estimated_compute_and_disk": 25.673601320958976,
     "provider_posted_usd": {
-      "total": 25.71,
-      "gpu": 24.376,
-      "disk": 0.9,
+      "total": 25.948,
+      "gpu": 24.606,
+      "disk": 0.908,
       "bwd": 0.43,
       "bwu": 0.004
     },

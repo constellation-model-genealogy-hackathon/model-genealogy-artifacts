@@ -56,7 +56,7 @@ Moving the portable gather to the CPU writer cut its foreground pause by 62%. It
 
 ## Qualification spend
 
-Vast instance `64027241` was released on December 4, 2026. The provider posted **$25.71 of the $64.00 authorization**. The itemization is $24.376 for compute, $0.900 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.25 across the two authorizations.
+Vast instance `64027241` was released on December 4, 2026. At 08:27 UTC the provider had posted **$25.95 of the $64.00 authorization**, leaving $38.05. The itemization is $24.606 for compute, $0.908 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.49 across the two authorizations.
 
 ## Reproduction
 
