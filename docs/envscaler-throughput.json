@@ -3496,7 +3496,32 @@
         "supervised_sft_targets": 600000000,
         "sft_runs": 2,
         "rl_continuations": 2,
-        "fully_bound_sft_runs": 2
+        "fully_bound_sft_runs": 2,
+        "shared_if_binding": {
+          "activated_manifest_sha256": "761782122f3720352dcbbf1ef6e1532a20fa4021c388d57f89888a9aa1539f19",
+          "eligible_supervised_tokens": 254383875,
+          "eligible_rows": 126868,
+          "stages": {
+            "200M": {
+              "steps": 384,
+              "if_supervised": 50000000,
+              "selected_if_families": 24489,
+              "also_selected_in_gpt20_or_llama70": 12615
+            },
+            "400M": {
+              "steps": 769,
+              "if_supervised": 100000000,
+              "selected_if_families": 49555,
+              "also_selected_in_gpt20_or_llama70": 25410
+            }
+          }
+        },
+        "queue_snapshot": {
+          "as_of_utc": "2026-12-04 18:45 UTC",
+          "sft_candidates_pending": 4,
+          "dependent_rl_candidates_pending": 4,
+          "production_updates_observed": 0
+        }
       },
       "gemma-12b": {
         "supervised_sft_targets": 2800000000,
