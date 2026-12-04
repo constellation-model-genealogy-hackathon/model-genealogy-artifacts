@@ -824,6 +824,149 @@
           ]
         }
       ]
+    },
+    "gemma-12b-json": {
+      "student": "gemma-12b",
+      "initial_weights": "pinned released IT",
+      "action_format": "existing JSON text action",
+      "completed_rollout_batches": 1,
+      "passed": false,
+      "policy_updates": 0,
+      "grad_norms": [],
+      "elapsed_seconds": 355.6787767620008,
+      "rollout_seconds": 355.6573297959985,
+      "action_tokens_per_second": 541.569043749164,
+      "peak_allocated_gib": 65.6330451965332,
+      "packed_scoring_attention": {
+        "implementation": "FlexAttention",
+        "kernel_backend": "per_layer",
+        "kernel_family": "FlexAttention",
+        "flash_attn_4": "4.0.0b41",
+        "torch": "2.14.1+cu130",
+        "cuda": "13.0",
+        "transformers": "5.18.0.dev0",
+        "device": "NVIDIA H200",
+        "compute_capability": [
+          9,
+          0
+        ],
+        "block_size": [
+          128,
+          128
+        ],
+        "layers": {
+          "sliding_attention": {
+            "backend": "FLASH",
+            "head_dim": 256,
+            "query_heads": 16,
+            "kv_heads": 8,
+            "window": 1024,
+            "block_size": [
+              128,
+              64
+            ],
+            "rejected": {}
+          },
+          "full_attention": {
+            "backend": "TRITON",
+            "head_dim": 512,
+            "query_heads": 16,
+            "kv_heads": 1,
+            "window": null,
+            "block_size": [
+              128,
+              128
+            ],
+            "rejected": {
+              "FLASH": "AssertionError: (head_dim, head_dim_v)=(512, 512) is not supported on SM90. head_dim and head_dim_v must be between 8 and 256 and divisible by 8."
+            }
+          }
+        }
+      },
+      "rollout_by_rank": [
+        {
+          "environment_phase_seconds": 15.572505923002609,
+          "episodes": 64,
+          "early_tool_dispatches": 1327,
+          "local_rollout_seconds": 115.55628738299856,
+          "prefill_tokens_computed": 95510,
+          "prefix_tokens_reused": 4869698,
+          "prefix_kv_offloads": 0,
+          "prefix_kv_offload_bytes": 0,
+          "decode_token_slots": 62348,
+          "decode_graph_captures": 12,
+          "decode_graph_capture_seconds": 5.497527557003195
+        },
+        {
+          "environment_phase_seconds": 18.629845046998526,
+          "episodes": 64,
+          "early_tool_dispatches": 1331,
+          "local_rollout_seconds": 354.80684221400224,
+          "prefill_tokens_computed": 162288,
+          "prefix_tokens_reused": 3700419,
+          "prefix_kv_offloads": 0,
+          "prefix_kv_offload_bytes": 0,
+          "decode_token_slots": 71400,
+          "decode_graph_captures": 35,
+          "decode_graph_capture_seconds": 21.103939695010922
+        },
+        {
+          "environment_phase_seconds": 16.12610994600618,
+          "episodes": 64,
+          "early_tool_dispatches": 1198,
+          "local_rollout_seconds": 131.8645558749995,
+          "prefill_tokens_computed": 87430,
+          "prefix_tokens_reused": 3934721,
+          "prefix_kv_offloads": 0,
+          "prefix_kv_offload_bytes": 0,
+          "decode_token_slots": 66501,
+          "decode_graph_captures": 10,
+          "decode_graph_capture_seconds": 7.116990097998496
+        },
+        {
+          "environment_phase_seconds": 17.680060266022338,
+          "episodes": 64,
+          "early_tool_dispatches": 826,
+          "local_rollout_seconds": 89.77897267600201,
+          "prefill_tokens_computed": 73308,
+          "prefix_tokens_reused": 3549969,
+          "prefix_kv_offloads": 0,
+          "prefix_kv_offload_bytes": 0,
+          "decode_token_slots": 46765,
+          "decode_graph_captures": 6,
+          "decode_graph_capture_seconds": 4.051435997997032
+        }
+      ],
+      "worker_by_rank": [
+        {
+          "info": 4,
+          "reset": 64,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "close": 64
+        },
+        {
+          "reset": 64,
+          "close": 64
+        }
+      ],
+      "sources": {
+        "rl": {
+          "prompt_groups": 32,
+          "episodes": 256,
+          "transcript_tokens": 1548397,
+          "generated_tokens": 192613,
+          "reward_sum": 0.0,
+          "truncated": 256,
+          "mixed_reward_groups": 0
+        }
+      }
     }
   },
   "repaired_worker_h200_limits": {

@@ -93,10 +93,14 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
 | Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Fixed-work BF16 replay measured at four batch sizes. The full native update measurement is underway. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | The first 256-episode batch from released weights produced zero native actions and zero updates through the JSON action parser. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
+
+The first full Gemma 12B batch on the released IT weights generated 192,613 tokens in 355.7 s (541.6 rollout tokens/s) and used 65.6 GiB/GPU. The native worker recorded 256 resets and closes and zero submitted actions. All episodes truncated, all 32 prompt groups had uniform zero reward and the trainer correctly skipped the optimizer. Three replicas finished their local rollouts in 89.8–131.9 s. The fourth took 354.8 s, with one response repeatedly reaching the 1,024-token limit. This batch supplies an inference measurement. A full-update MFU, cost per successful continuation and three-update qualification require actual optimizer updates.
+
+The startup probe selected FlexAttention FA4 for 256-wide sliding policy scoring and FlexAttention Triton for 512-wide global scoring. The pinned FA4 kernel rejected width 512 on SM90. A response handed to the local action parser counts as an early dispatch. The worker's HTTP step counter measures executed submissions.
 
 GPT-OSS 120B is deferred. The earlier Gemma smokes have different turn and token caps from this gate. The project has a separate report on Gemma SFT and trained-export RL. [Gemma qualification](fa4-sft.md)
 
