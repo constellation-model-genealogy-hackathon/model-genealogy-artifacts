@@ -9,7 +9,7 @@ from time import perf_counter
 
 import torch
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, Gemma4TextConfig
+from transformers import AutoModelForCausalLM, Gemma4TextConfig, Gemma4UnifiedTextConfig
 
 from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
 from genealogy_artifacts.posttrain_tensor_rollout import tensor_partitions, tensor_views
@@ -57,6 +57,7 @@ def measure_allreduce(mesh, device, mib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-tp-size", type=int)
+    parser.add_argument("--family", choices=("31b", "12b"), default="31b")
     parser.add_argument("--hierarchical-weights", action="store_true")
     parser.add_argument("--cpu-parameter-shards", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -97,7 +98,11 @@ def main():
         )
     tensor_rank = replicas.local_rank if grouped else rank
     torch.manual_seed(8102)
-    config = Gemma4TextConfig(
+    # The 12B unified backbone replicates its single global KV head across TP
+    # ranks. The 31B fixture also exercises partitioned global KV heads.
+    family = Gemma4UnifiedTextConfig if args.family == "12b" else Gemma4TextConfig
+    global_kv_heads = 1 if args.family == "12b" else 2
+    config = family(
         vocab_size=192,
         hidden_size=128,
         intermediate_size=256,
@@ -106,7 +111,7 @@ def main():
         num_key_value_heads=4,
         head_dim=256,
         global_head_dim=512,
-        num_global_key_value_heads=2,
+        num_global_key_value_heads=global_kv_heads,
         hidden_size_per_layer_input=0,
         num_kv_shared_layers=0,
         attention_k_eq_v=True,
@@ -220,6 +225,7 @@ def main():
                         "world": world,
                         "allreduce": fabric,
                         "device": dev.type,
+                        "model_type": config.model_type,
                         "tensor_parallel_size": size,
                         "hierarchical_weights": staging_group is not None,
                         "exact_weight_shards_per_rank": len(expected_weights),
@@ -228,7 +234,7 @@ def main():
                         "by_rank": by_rank,
                         "native_K_equals_V": True,
                         "sliding_kv_heads": 4,
-                        "global_kv_heads": 2,
+                        "global_kv_heads": global_kv_heads,
                         "forced_decode_steps": len(forced),
                         "logits_max_abs": diff.abs().max().item(),
                         "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),

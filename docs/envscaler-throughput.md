@@ -617,3 +617,5 @@ torchrun --nnodes=2 --nproc-per-node="$GPUS_PER_HOST" --node-rank="$NODE_RANK" \
   --master-addr="$MASTER_ADDR" --master-port=29569 scripts/qualify_gemma_tensor_rollout.py \
   --native-tp-size 2 --cpu-parameter-shards --hierarchical-weights --time-allreduce-mib 64
 ```
+
+Use `--family 12b` to run the reduced Gemma unified-text oracle with its single replicated global KV head. On two logical hosts with eight CPU ranks each, the 12B fixture matched 12 BF16 projection shards per rank and all 144 unique greedy decisions. Maximum total variation was 0.000503 at temperature 0.8. For the pinned released 12B text configuration, its 320 TP projections require 87.07 GB of direct cross-host payload or 21.77 GB with local replication on the same 2×8 layout.
