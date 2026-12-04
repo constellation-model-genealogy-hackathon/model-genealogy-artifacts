@@ -5,6 +5,7 @@ from time import perf_counter
 
 import torch
 import torch.nn.functional as F
+from transformers import DynamicCache
 from transformers.generation.logits_process import (
     LogitsProcessorList,
     SuppressTokensLogitsProcessor,
@@ -114,6 +115,26 @@ class DecodeCache:
         k.index_copy_(2, slot, keys)
         v.index_copy_(2, slot, values)
         return k, v
+
+    def native_row(self, config, row, start, end):
+        """Recover one unpadded native prefix ending just before the next input."""
+        past = DynamicCache(config=config)
+        for layer, buffers in zip(past.layers, self.layers, strict=True):
+            if buffers is None:
+                continue
+            length = end - start
+            if layer.is_sliding:
+                length = min(length, layer.sliding_window - 1)
+                cols = torch.arange(end - length, end, device=self.slot.device)
+                cols = cols.remainder(buffers[0].size(2))
+                keys, values = (t[row : row + 1].index_select(2, cols) for t in buffers)
+            else:
+                keys, values = (t[row : row + 1, :, start:end] for t in buffers)
+            layer.lazy_initialization(keys, values)
+            layer.keys, layer.values = keys, values
+            if layer.is_sliding:
+                layer.cumulative_length = end - start
+        return past
 
 
 class DecodeGraph:
@@ -234,10 +255,13 @@ class DecodeGraph:
 class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
 
-    def __init__(self, stops, *, pipeline_tools=False, split_sliding=False):
+    def __init__(
+        self, stops, *, pipeline_tools=False, split_sliding=False, lookup_tokens=0
+    ):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
         self.split_sliding = split_sliding
+        self.lookup_tokens = lookup_tokens
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -250,6 +274,9 @@ class GraphSampler:
             "decode_token_slots": 0,
             "decode_graph_captures": 0,
             "decode_graph_capture_seconds": 0.0,
+            "prompt_lookup_responses": 0,
+            "prompt_lookup_tokens": 0,
+            "prompt_lookup_seconds": 0.0,
         }
         self.shape = None
 
@@ -373,6 +400,45 @@ class GraphSampler:
                         )
                     graph = self.smaller[smaller]
                     graph.starts.copy_(starts)
+            if (
+                self.lookup_tokens
+                and graph.ids.size(0) == 1
+                and slot - width >= 127
+                and (slot - width + 1) % 64 == 0
+                and end - slot >= 65
+            ):
+                row = live_rows.item()
+                start = graph.starts.item()
+                prefix = sequences[row : row + 1, start : slot + 1]
+                # A long repeated suffix with room for a continuation identifies
+                # a candidate for target-model verification on the remaining row.
+                if (
+                    prefix.size(1) >= 128
+                    and (prefix[:, :-64].unfold(1, 64, 1) == prefix[:, None, -64:])
+                    .all(-1)
+                    .any()
+                    .item()
+                ):
+                    past = graph.cache.native_row(model.config, 0, start, slot)
+                    began = perf_counter()
+                    output = model.generate(
+                        prefix,
+                        attention_mask=torch.ones_like(prefix),
+                        generation_config=generation_config,
+                        past_key_values=past,
+                        max_new_tokens=end - slot - 1,
+                        prompt_lookup_num_tokens=self.lookup_tokens,
+                        max_matching_ngram_size=4,
+                        synced_gpus=False,
+                    )
+                    tail = output[:, prefix.size(1) :]
+                    self.metrics["prompt_lookup_responses"] += 1
+                    self.metrics["prompt_lookup_tokens"] += tail.size(1)
+                    self.metrics["prompt_lookup_seconds"] += perf_counter() - began
+                    finish = slot + 1 + tail.size(1)
+                    sequences[:, slot + 1 : finish].fill_(pad)
+                    sequences[row, slot + 1 : finish].copy_(tail[0])
+                    return sequences[:, :finish]
             self.metrics["decode_token_slots"] += graph.ids.size(0)
             current = graph.replay(chosen.index_select(0, live_rows), slot)
             if live_rows.numel() == input_ids.size(0):

@@ -314,6 +314,7 @@ class CollectiveRollouts:
                     stops,
                     pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
                     split_sliding=spec.get("rollout_sliding_attention") == "split",
+                    lookup_tokens=spec.get("rollout_prompt_lookup_tokens", 0),
                 )
             started = perf_counter()
             items = rollout(

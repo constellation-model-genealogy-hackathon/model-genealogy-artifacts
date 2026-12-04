@@ -144,6 +144,7 @@ def validate_stage(step, datasets):
                 "rollout_group_shard_size",
                 "rollout_session_batch_size",
                 "score_pack_tokens",
+                "rollout_prompt_lookup_tokens",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -254,6 +255,12 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "A replicated native session batch must cover its decode batch"
                 )
+        if "rollout_prompt_lookup_tokens" in step:
+            integer(
+                step["rollout_prompt_lookup_tokens"], "rollout_prompt_lookup_tokens"
+            )
+            if step["rollout_decode"] == "transformers":
+                raise ValueError("Tail prompt lookup requires CUDA graph rollout")
         if "rollout_sliding_attention" in step and (
             step["rollout_decode"] == "transformers"
             or step["rollout_sliding_attention"] not in ("grouped", "split")

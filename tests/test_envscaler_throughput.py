@@ -829,3 +829,57 @@ def test_longer_policy_scoring_packs_preserve_episode_context_and_order():
     assert rl_minibatches(rows, spec) == [rows[:3], rows[3:]]
     with pytest.raises(ValueError, match="exceeds configured context"):
         rl_minibatches([pair(5, 17)], spec)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph to native cache")
+@pytest.mark.parametrize("family", FAMILIES[:3])
+@torch.no_grad()
+def test_prompt_lookup_recovers_unpadded_full_and_wrapped_sliding_cache(family):
+    from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+
+    model = student(family, "cuda")
+    prompts = [[4, 7, 5, 11, 8, 6, 10, 19, 5], [5, 9, 3]]
+    ids, mask = padded(prompts, 0, "cuda", left=True)
+    native = model(
+        input_ids=ids,
+        attention_mask=mask,
+        position_ids=(mask.cumsum(1) - 1).clamp_min(0),
+        use_cache=True,
+    ).past_key_values
+    graph = DecodeGraph(model, native, 2, 64)
+    graph.cache.fill(native, torch.arange(2, device="cuda"), ids.size(1))
+    graph.starts.copy_((ids.size(1) - mask.sum(1))[:, None])
+    for slot in range(ids.size(1), ids.size(1) + 9):
+        tokens = torch.tensor([slot, slot + 3], device="cuda")
+        graph.replay(tokens, slot)
+        prompts[1].append(slot + 3)
+    end = ids.size(1) + 9
+    past = graph.cache.native_row(model.config, 1, 6, end)
+    new = torch.tensor([[12, 15, 3, 11]], device="cuda")
+    resumed = model(
+        input_ids=new,
+        attention_mask=torch.ones(
+            1, len(prompts[1]) + 4, device="cuda", dtype=torch.long
+        ),
+        past_key_values=past,
+        use_cache=True,
+    ).logits
+    sequence = torch.cat((torch.tensor([prompts[1]], device="cuda"), new), dim=1)
+    ref = model(input_ids=sequence, use_cache=False).logits[:, -4:]
+    torch.testing.assert_close(resumed, ref, rtol=6e-4, atol=4e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native prompt verification")
+@torch.no_grad()
+def test_prompt_lookup_tail_verifies_tokens_and_preserves_the_generation_cap():
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+
+    model = student(Gemma4UnifiedTextConfig, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [
+        i for i in range(model.config.vocab_size) if i != 7
+    ]
+    sampler = GraphSampler([2], lookup_tokens=8)
+    out = sampler(model, TOKENIZER, [[7] * 100], 224, 0.8)
+    assert out == [([7] * 224, True)]
+    assert sampler.metrics["prompt_lookup_responses"] == 1
+    assert sampler.metrics["prompt_lookup_tokens"] == 96

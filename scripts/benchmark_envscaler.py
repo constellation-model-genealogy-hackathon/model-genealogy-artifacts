@@ -97,6 +97,8 @@ def fixture(args):
         stage["rollout_session_batch_size"] = args.session_batch
     if args.score_pack_tokens is not None:
         stage["score_pack_tokens"] = args.score_pack_tokens
+    if args.lookup_tokens is not None:
+        stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
 
 
@@ -277,6 +279,7 @@ def verify(args):
         "rollout_group_shard_size",
         "rollout_session_batch_size",
         "score_pack_tokens",
+        "rollout_prompt_lookup_tokens",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -606,6 +609,11 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--lookup-tokens",
+        type=int,
+        help="Verify up to this many prompt tokens on a repetitive rollout tail",
+    )
     f.add_argument(
         "--score-pack-tokens", type=int, help="Total transcript tokens per scoring pack"
     )
