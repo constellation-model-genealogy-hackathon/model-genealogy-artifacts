@@ -1236,5 +1236,39 @@
       }
     ],
     "Gemma 12B selected sliding backend": "grouped"
+  },
+  "gemma12_released_action_format_control": {
+    "initial_native_tasks": 8,
+    "response_cap": 256,
+    "worker_fingerprint": "b7f54f54c85b10fb94fb89747874a5da84909705f97970481e9b1a34b22bc2f5",
+    "released_generation_config": true,
+    "measurements": {
+      "transformers": {
+        "other": 3,
+        "truncated": 0,
+        "contains_open_tool_token": 8,
+        "contains_close_tool_token": 8,
+        "starts_with_json_object": 0,
+        "contains_literal_name_key": 0,
+        "empty_decoded_text": 0,
+        "final_stop_token": 8,
+        "single_native_envelope": 5,
+        "native_worker_returns": 5,
+        "native_terminal": 0
+      },
+      "graph": {
+        "other": 3,
+        "truncated": 0,
+        "contains_open_tool_token": 8,
+        "contains_close_tool_token": 8,
+        "starts_with_json_object": 0,
+        "contains_literal_name_key": 0,
+        "empty_decoded_text": 0,
+        "final_stop_token": 8,
+        "single_native_envelope": 5,
+        "native_worker_returns": 5,
+        "native_terminal": 0
+      }
+    }
   }
 }
