@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--family", choices=("31b", "12b", "llama-70b"), default="31b")
     parser.add_argument("--hierarchical-weights", action="store_true")
     parser.add_argument("--cpu-parameter-shards", action="store_true")
+    parser.add_argument("--check-refresh", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--time-allreduce-mib", type=int, choices=(1, 64))
     args = parser.parse_args()
@@ -183,94 +184,124 @@ def main():
                 values.append(graph.replay(token, ids.shape[1] + i).clone())
             return torch.stack(values), past
 
-        ref, ref_past = forward()
-        matrices, shared_kv, groups, shared = tensor_partitions(
-            model, tensor_rank, size, shard_world=world if grouped else None
-        )
-        expected_weights = [
-            linear.weight.detach().chunk(size, dim=axis)[tensor_rank].clone()
-            for linear, axis in matrices
-        ]
-        with tensor_views(
-            matrices,
-            shared_kv,
-            groups,
-            size,
-            data_group,
-            trainer_rank=rank if grouped else None,
-            trainer_world=world if grouped else None,
-            device=dev,
-            staging_group=staging_group,
-        ):
-            for (linear, _), expected in zip(matrices, expected_weights, strict=True):
-                torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
-            y, past = forward()
-            torch.testing.assert_close(y.float(), ref.float(), rtol=0.04, atol=0.015)
-            kv_error = 0.0
-            for a, r in zip(past.layers, ref_past.layers, strict=True):
-                kvheads = r.keys.size(1)
-                local = max(1, kvheads // size)
-                lo = (
-                    tensor_rank * local
-                    if kvheads >= size
-                    else tensor_rank // (size // kvheads)
-                )
-                for t, u in ((a.keys, r.keys), (a.values, r.values)):
-                    expected = u[:, lo : lo + local]
-                    torch.testing.assert_close(t, expected, atol=0.04, rtol=0.04)
-                    kv_error = max(
-                        kv_error, (t.float() - expected.float()).abs().max().item()
-                    )
-        assert before == [(tuple(p.shape), p.data_ptr()) for p in model.parameters()]
-        diff = ref.float() - y.float()
-        expected_lp = torch.log_softmax(ref.float() / 0.8, dim=-1)
-        served_lp = torch.log_softmax(y.float() / 0.8, dim=-1)
-        total_variation = (expected_lp.exp() - served_lp.exp()).abs().sum(dim=-1) / 2
-        kl = (expected_lp.exp() * (expected_lp - served_lp)).sum(dim=-1)
-        by_rank = mesh.gather(
-            {
-                "rank": rank,
-                "max_sampling_tv": total_variation.max().item(),
-                "max_sampling_kl_nats": kl.max().item(),
-                "cache_max_abs": kv_error,
-                "logits_max_abs": diff.abs().max().item(),
-                "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),
-                "matching_argmax": int((y.argmax(-1) == ref.argmax(-1)).sum()),
-            }
-        )
-        if rank == 0:
-            print(
-                json.dumps(
-                    {
-                        "world": world,
-                        "allreduce": fabric,
-                        "device": dev.type,
-                        "model_type": config.model_type,
-                        "tensor_parallel_size": size,
-                        "hierarchical_weights": staging_group is not None,
-                        "exact_weight_shards_per_rank": len(expected_weights),
-                        "rollout_replicas": world // size,
-                        "cpu_parameter_shards": args.cpu_parameter_shards,
-                        "by_rank": by_rank,
-                        "native_K_equals_V": getattr(config, "attention_k_eq_v", False),
-                        "sliding_kv_heads": 4 if args.family != "llama-70b" else None,
-                        "global_kv_heads": getattr(
-                            config,
-                            "num_global_key_value_heads",
-                            config.num_key_value_heads,
-                        ),
-                        "forced_decode_steps": len(forced),
-                        "logits_max_abs": diff.abs().max().item(),
-                        "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),
-                        "rank0_cache_max_abs": kv_error,
-                        "matching_argmax": int((y.argmax(-1) == ref.argmax(-1)).sum()),
-                        "reference_rows": y.size(0) * y.size(1),
-                        "shared_parameters": sum(p.numel() for p in shared),
-                        "all_pointers_restored": True,
-                    }
-                ),
-                flush=True,
+        def check_version(version):
+            ref, ref_past = forward()
+            matrices, shared_kv, groups, shared = tensor_partitions(
+                model, tensor_rank, size, shard_world=world if grouped else None
             )
+            expected_weights = [
+                linear.weight.detach().chunk(size, dim=axis)[tensor_rank].clone()
+                for linear, axis in matrices
+            ]
+            with tensor_views(
+                matrices,
+                shared_kv,
+                groups,
+                size,
+                data_group,
+                trainer_rank=rank if grouped else None,
+                trainer_world=world if grouped else None,
+                device=dev,
+                staging_group=staging_group,
+            ):
+                for (linear, _), expected in zip(
+                    matrices, expected_weights, strict=True
+                ):
+                    torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
+                y, past = forward()
+                torch.testing.assert_close(
+                    y.float(), ref.float(), rtol=0.04, atol=0.015
+                )
+                kv_error = 0.0
+                for a, r in zip(past.layers, ref_past.layers, strict=True):
+                    kvheads = r.keys.size(1)
+                    local = max(1, kvheads // size)
+                    lo = (
+                        tensor_rank * local
+                        if kvheads >= size
+                        else tensor_rank // (size // kvheads)
+                    )
+                    for t, u in ((a.keys, r.keys), (a.values, r.values)):
+                        expected = u[:, lo : lo + local]
+                        torch.testing.assert_close(t, expected, atol=0.04, rtol=0.04)
+                        kv_error = max(
+                            kv_error, (t.float() - expected.float()).abs().max().item()
+                        )
+            assert before == [
+                (tuple(p.shape), p.data_ptr()) for p in model.parameters()
+            ]
+            diff = ref.float() - y.float()
+            expected_lp = torch.log_softmax(ref.float() / 0.8, dim=-1)
+            served_lp = torch.log_softmax(y.float() / 0.8, dim=-1)
+            total_variation = (expected_lp.exp() - served_lp.exp()).abs().sum(
+                dim=-1
+            ) / 2
+            kl = (expected_lp.exp() * (expected_lp - served_lp)).sum(dim=-1)
+            by_rank = mesh.gather(
+                {
+                    "rank": rank,
+                    "max_sampling_tv": total_variation.max().item(),
+                    "max_sampling_kl_nats": kl.max().item(),
+                    "cache_max_abs": kv_error,
+                    "logits_max_abs": diff.abs().max().item(),
+                    "logits_relative_l2": (diff.norm() / ref.float().norm()).item(),
+                    "matching_argmax": int((y.argmax(-1) == ref.argmax(-1)).sum()),
+                }
+            )
+            if rank == 0:
+                print(
+                    json.dumps(
+                        {
+                            "world": world,
+                            "policy_version": version,
+                            "allreduce": fabric,
+                            "device": dev.type,
+                            "model_type": config.model_type,
+                            "tensor_parallel_size": size,
+                            "hierarchical_weights": staging_group is not None,
+                            "exact_weight_shards_per_rank": len(expected_weights),
+                            "rollout_replicas": world // size,
+                            "cpu_parameter_shards": args.cpu_parameter_shards,
+                            "by_rank": by_rank,
+                            "native_K_equals_V": getattr(
+                                config, "attention_k_eq_v", False
+                            ),
+                            "sliding_kv_heads": 4
+                            if args.family != "llama-70b"
+                            else None,
+                            "global_kv_heads": getattr(
+                                config,
+                                "num_global_key_value_heads",
+                                config.num_key_value_heads,
+                            ),
+                            "forced_decode_steps": len(forced),
+                            "logits_max_abs": diff.abs().max().item(),
+                            "logits_relative_l2": (
+                                diff.norm() / ref.float().norm()
+                            ).item(),
+                            "rank0_cache_max_abs": kv_error,
+                            "matching_argmax": int(
+                                (y.argmax(-1) == ref.argmax(-1)).sum()
+                            ),
+                            "reference_rows": y.size(0) * y.size(1),
+                            "shared_parameters": sum(p.numel() for p in shared),
+                            "all_pointers_restored": True,
+                        }
+                    ),
+                    flush=True,
+                )
+            return ref
+
+        first = check_version(0)
+        if args.check_refresh:
+            # Update the unsharded reference and each existing ZeRO shard in
+            # place. Reusing the original view would expose stale weights.
+            for param in model.parameters():
+                param.mul_(0.75)
+                param.ds_tensor.mul_(0.75)
+            second = check_version(1)
+            if torch.equal(first, second):
+                raise RuntimeError("Live weight change did not alter reference logits")
     dist.destroy_process_group()
 
 
