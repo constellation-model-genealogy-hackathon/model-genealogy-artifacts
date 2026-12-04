@@ -1263,3 +1263,35 @@ def test_prefill_reuses_a_cached_row_next_to_a_fresh_episode(family):
                         atol=3e-5,
                         rtol=1e-4,
                     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA graph reuse across waves"
+)
+@pytest.mark.parametrize("family", [Gemma4UnifiedTextConfig, Gemma4TextConfig])
+@torch.no_grad()
+def test_decode_reuses_shared_graph_storage_across_changing_wave_widths(
+    family, monkeypatch
+):
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [2]
+    sampler = GraphSampler([2])
+    base = [[7, 6, 12, 4], [8, 5], [9, 12, 11], [10, 4, 9, 8, 5]]
+    for count, offset in [(4, 1), (2, 4), (4, 9), (2, 11)]:
+        prompts = [[t + offset for t in seq] for seq in base[:count]]
+        assert sampler(model, TOKENIZER, prompts, 9, 0) == GraphSampler([2])(
+            model, TOKENIZER, prompts, 9, 0
+        )
+    assert sampler.metrics["decode_graph_captures"] == 2
+    assert sampler.shape == (4, 1024)
+    for primary, smaller in zip(
+        sampler.graph.cache.layers, sampler.smaller[2].cache.layers, strict=True
+    ):
+        if primary:
+            assert all(a.data_ptr() == b.data_ptr() for a, b in zip(primary, smaller))
+    reference = GraphSampler([2])(model, TOKENIZER, base[:2], 9, 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_: (0, 1))
+    assert sampler(model, TOKENIZER, base[:2], 9, 0) == reference
+    assert sampler.shape == (2, 1024) and not sampler.smaller

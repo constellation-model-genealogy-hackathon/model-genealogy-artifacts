@@ -381,20 +381,13 @@ class GraphSampler:
             if slot == width:
                 batch = 1 << (input_ids.size(0) - 1).bit_length()
                 capacity = (end + 1023) // 1024 * 1024
-                if self.shape is not None and self.shape[0] == batch:
-                    capacity = max(capacity, self.shape[1])
-                if self.shape != (batch, capacity):
-                    self.smaller.clear()
-                    self.graph = None
-                    self.graph = self.capture(model, past, batch, capacity)
-                    self.shape = (batch, capacity)
+                graph, capacity = self.wave_graph(model, past, batch, capacity)
                 expanded = self.indices + [self.indices[0]] * (
                     batch - len(self.indices)
                 )
                 rows = torch.tensor(expanded, device=model.device)
-                self.graph.cache.fill(past, rows, width)
-                self.graph.starts.copy_((width - unique_lengths)[rows, None])
-                graph = self.graph
+                graph.cache.fill(past, rows, width)
+                graph.starts.copy_((width - unique_lengths)[rows, None])
                 offloaded = self.history.park(model.device)
                 self.metrics["prefix_kv_offloads"] += int(offloaded > 0)
                 self.metrics["prefix_kv_offload_bytes"] += offloaded
@@ -491,6 +484,32 @@ class GraphSampler:
                 logits.index_copy_(0, live_rows, current)
 
         return sequences[:, : slot + 1]
+
+    def wave_graph(self, model, past, batch, capacity):
+        if self.shape is not None:
+            previous_batch, previous_capacity = self.shape
+            if previous_batch == batch:
+                capacity = max(capacity, previous_capacity)
+            elif batch < previous_batch and previous_capacity == capacity:
+                # Compacted graphs already share the larger graph's KV. Keep
+                # that allocation across waves only with room for another KV copy.
+                kv_bytes = sum(
+                    tensor.nbytes
+                    for layer in self.graph.cache.layers
+                    for tensor in layer or ()
+                )
+                if torch.cuda.mem_get_info(model.device)[0] >= kv_bytes:
+                    if batch not in self.smaller:
+                        self.smaller[batch] = self.capture(
+                            model, self.graph.cache, batch, capacity
+                        )
+                    return self.smaller[batch], capacity
+        if self.shape != (batch, capacity):
+            self.smaller.clear()
+            self.graph = None
+            self.graph = self.capture(model, past, batch, capacity)
+            self.shape = (batch, capacity)
+        return self.graph, capacity
 
     def capture(self, model, past, batch, capacity):
         started = perf_counter()
