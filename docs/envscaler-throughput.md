@@ -567,3 +567,20 @@ The parameter-FLOP estimate through the last generation wave was 7.03% and 1.85%
 To reproduce the second trial, use the two-host commands above with the pinned 12B initializer and its bound worker manifest. Set `NODES=2`, `GPUS_PER_HOST=8`, `--rollout-batch 16 --session-batch 16 --group-shard 2 --prefix-batches 4`, `--lookup-backend batched --lookup-tokens 32 --lookup-rows 3`, `--response-quantum 256 --refill-sessions --slice-to-shortest`, and `--score-best-fit`. For both the step and verifier commands use `--target-seconds 206.0709008495199`. For verification select `--student gemma-12b --hourly 32.078 --bf16-tflops-per-gpu 989`. The verifier applies the 20% margin.
 
 Commit `e5c3a32` also skips Gemma's vocabulary projection on intermediate fresh prefill chunks and reuses ordered whole-batch KV storage on incremental prefill. `--prefill-chunk-tokens` can vary the 512-position default to compare prefill block sizes. Qualification rank traces now write the scalar rollout and scoring-plan handoff before starting backward, including native call counts and the scoring token denominator. The two timed trials predate these changes.
+
+### Host-local native TP for Gemma 31B
+
+Commit `7c6b436` adds `--backend tensor_parallel_envscaler --native-tp-size 2` to the ordinary fixture and trainer. On two eight-GPU hosts this creates eight two-GPU BF16 rollout policies. Each update redistributes the current global ZeRO row shards into the projections each policy needs. Row projections go to their TP owners. Column projections exchange their owned input columns. FP32 projection reductions and synchronized draws stay inside each replica. Global episode indices preserve reset seeds and GRPO prompt groups when trajectories return to the 16-rank optimizer. CPU parameter shards are supported. The previous full-world TP configuration remains available.
+
+On four local Gloo ranks, two replicas with distinct prompts each matched all 18 greedy decisions of a reduced BF16 Gemma reference. Across 36 distinct fixed-prefix decisions the maximum absolute logit difference was 0.00684, the maximum next-token total variation distance at temperature 0.8 was 0.001153, and the maximum KL divergence was 0.00000422 nats. The test exercised both native attention widths, sliding-window crossings, K=V, eight forced decode steps and restoration of every original parameter pointer. A separate four-rank test checked both redistribution axes across two weight versions, an idle replica, restored sample order, asynchronous checkpoint writes and node-local optimizer recovery. These CPU checks provide no GPU throughput estimate.
+
+Run the GPU parity check once on the actual allocation before using this new layout. Both commands below run on every host with the same private master address and distinct node ranks.
+
+```bash
+export PYTHONPATH="$PWD"
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29649 \
+  scripts/qualify_gemma_tensor_rollout.py --native-tp-size 2 --cpu-parameter-shards
+```
+
+For the first released-weight comparison use the 31B fixture above with `--backend tensor_parallel_envscaler --native-tp-size 2 --rollout-batch 32 --session-batch 32 --group-shard 2 --prefix-batches 4`. Keep `--cpu-parameter-shards --score-best-fit --score-pack-tokens 32768`, the four local worker endpoints, the 32 × 8 prompt schedule and the ordinary scalar verifier. Use a separate output folder for the 16 independent-replica baseline with the same group sharding and prefix retention. The existing 31B acceptance ceiling is 417.68 s per full update.

@@ -5708,5 +5708,65 @@
     ],
     "text_parameters": 11907350272,
     "dense_bf16_tflops_per_gpu": 989
+  },
+  "native_gemma_tp_replicas": {
+    "implementation": "7c6b436008237e23783062057a69d3b9283e902e",
+    "cpu_kv_and_logits_oracle": {
+      "world": 4,
+      "device": "cpu",
+      "tensor_parallel_size": 2,
+      "rollout_replicas": 2,
+      "cpu_parameter_shards": true,
+      "by_rank": [
+        {
+          "rank": 0,
+          "max_sampling_tv": 0.0011520684929564595,
+          "max_sampling_kl_nats": 4.06641629524529e-06,
+          "cache_max_abs": 0.015625,
+          "logits_max_abs": 0.0068359375,
+          "logits_relative_l2": 0.002956152893602848,
+          "matching_argmax": 18
+        },
+        {
+          "rank": 1,
+          "max_sampling_tv": 0.0011520684929564595,
+          "max_sampling_kl_nats": 4.06641629524529e-06,
+          "cache_max_abs": 0.03125,
+          "logits_max_abs": 0.0068359375,
+          "logits_relative_l2": 0.002956152893602848,
+          "matching_argmax": 18
+        },
+        {
+          "rank": 2,
+          "max_sampling_tv": 0.0011386414989829063,
+          "max_sampling_kl_nats": 4.216766683384776e-06,
+          "cache_max_abs": 0.015625,
+          "logits_max_abs": 0.006221771240234375,
+          "logits_relative_l2": 0.0031804440077394247,
+          "matching_argmax": 18
+        },
+        {
+          "rank": 3,
+          "max_sampling_tv": 0.0011386414989829063,
+          "max_sampling_kl_nats": 4.216766683384776e-06,
+          "cache_max_abs": 0.03125,
+          "logits_max_abs": 0.006221771240234375,
+          "logits_relative_l2": 0.0031804440077394247,
+          "matching_argmax": 18
+        }
+      ],
+      "native_K_equals_V": true,
+      "sliding_kv_heads": 4,
+      "global_kv_heads": 2,
+      "forced_decode_steps": 8,
+      "logits_max_abs": 0.0068359375,
+      "logits_relative_l2": 0.002956152893602848,
+      "rank0_cache_max_abs": 0.015625,
+      "matching_argmax": 18,
+      "reference_rows": 18,
+      "shared_parameters": 27264,
+      "all_pointers_restored": true
+    },
+    "released_multinode_gpu_updates": 0
   }
 }
