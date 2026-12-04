@@ -16,6 +16,47 @@ from genealogy_artifacts.posttrain_rollouts import Trajectory, padded, sample
 from genealogy_artifacts.posttrain_updates import group_advantages, rl_objective
 from genealogy_artifacts.posttrain_zero3 import rl_plan
 
+
+def test_scoring_round_trace_waits_for_completed_events_and_preserves_engine():
+    from scripts.benchmark_envscaler import scoring_round_trace
+
+    class Event:
+        def __init__(self, index):
+            self.index = index
+
+        def query(self):
+            return self.index < finished[0]
+
+        def elapsed_time(self, other):
+            assert other.query()
+            return 5 * (other.index - self.index)
+
+    finished, events, observations = [0], [], []
+
+    def record():
+        event = Event(len(events))
+        events.append(event)
+        return event
+
+    engine = SimpleNamespace(
+        set_gradient_accumulation_boundary=lambda value: value,
+        backward=lambda value, scale_wrt_gas: value,
+    )
+    original = engine.backward
+    with scoring_round_trace(
+        engine, [103], 2, lambda _event, **row: observations.append(row), record
+    ):
+        for i in range(4):
+            assert engine.set_gradient_accumulation_boundary(i % 2 == 1) == (i % 2 == 1)
+            assert engine.backward(17, scale_wrt_gas=False) == 17
+        assert not observations
+        finished[0] = 7
+    assert engine.backward is original
+    assert [row["transcript_positions"] for row in observations] == [103, 0, 103]
+    assert [row["pass_index"] for row in observations] == [0, 0, 1]
+    assert all(row["compute_stream_seconds"] == 0.005 for row in observations)
+
+
 FAMILIES = [
     Apertus1p5TextConfig,
     Gemma4UnifiedTextConfig,

@@ -4,12 +4,13 @@ import argparse
 import json
 import math
 import os
-from collections import Counter
-from contextlib import nullcontext
+from collections import Counter, deque
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
+from unittest.mock import patch
 
 import yaml
 
@@ -167,6 +168,53 @@ def write_receipt(path, value):
     pending.replace(path)
 
 
+@contextmanager
+def scoring_round_trace(engine, positions, rounds, emit, record_event):
+    """Emit completed scoring intervals without synchronizing or retaining tensors."""
+    boundary, backward = engine.set_gradient_accumulation_boundary, engine.backward
+    pending = deque()
+    started = None
+    sequence = 0
+
+    def collect():
+        while pending and pending[0][2].query():
+            index, begin, end = pending.popleft()
+            slot = index % rounds
+            emit(
+                "scoring_round",
+                pass_index=index // rounds,
+                round_index=slot,
+                transcript_positions=positions[slot] if slot < len(positions) else 0,
+                compute_stream_seconds=begin.elapsed_time(end) / 1000,
+            )
+
+    def begin_round(*args, **kwargs):
+        nonlocal started
+        collect()
+        started = record_event()
+        return boundary(*args, **kwargs)
+
+    def end_round(*args, **kwargs):
+        nonlocal sequence, started
+        value = backward(*args, **kwargs)
+        pending.append((sequence, started, record_event()))
+        sequence += 1
+        started = None
+        collect()
+        return value
+
+    with (
+        patch.object(engine, "set_gradient_accumulation_boundary", begin_round),
+        patch.object(engine, "backward", end_round),
+    ):
+        try:
+            yield
+        finally:
+            # The trainer synchronizes before AdamW. On failure, report only
+            # GPU events that completed before the exception or recall.
+            collect()
+
+
 def benchmark(args):
     from genealogy_artifacts import posttrain, posttrain_harmony, posttrain_rollouts
     from genealogy_artifacts import posttrain_zero3 as zero
@@ -302,7 +350,20 @@ def benchmark(args):
             worker=dict(calls),
             **local_plan,
         )
-        result = update(engine, mesh, tokenizer, stage, minibatches, info)
+        trace_rounds = nullcontext()
+        if getattr(args, "trace_scoring_rounds", False):
+            import torch
+
+            def record_event():
+                event = torch.cuda.Event(enable_timing=True)
+                event.record()
+                return event
+
+            trace_rounds = scoring_round_trace(
+                engine, positions, info[4], emit, record_event
+            )
+        with trace_rounds:
+            result = update(engine, mesh, tokenizer, stage, minibatches, info)
         scoring = mesh.gather(
             {**local_plan, "backward_seconds": result["backward_seconds"]}
         )
@@ -942,6 +1003,11 @@ def main():
     f.add_argument("--tokens", type=int, default=1024)
     run = sub.add_parser("step")
     run.add_argument("--node-local-output", action="store_true")
+    run.add_argument(
+        "--trace-scoring-rounds",
+        action="store_true",
+        help="Record completed GRPO forward/backward GPU intervals on each rank",
+    )
     run.add_argument(
         "--observe-served-prefixes",
         type=Path,
