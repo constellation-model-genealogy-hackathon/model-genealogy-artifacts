@@ -708,3 +708,104 @@ def test_prefix_kv_parks_only_under_device_memory_pressure(
     parked = cache.park(torch.device("cuda"))
     assert len(observed) == copies
     assert parked == (9 * 2**30 if copies else 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 decode attention")
+def test_gpt_oss_decode_sinks_add_zero_value_mass_per_query_head():
+    from genealogy_artifacts.posttrain_decode_kernel import split_decode
+
+    torch.manual_seed(91)
+    query = torch.randn((3, 8, 1, 64), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn((3, 2, 321, 64), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    mask = (
+        torch.arange(321, device="cuda")[None, :]
+        < torch.tensor([0, 187, 321], device="cuda")[:, None]
+    )[:, None, None, :]
+    sinks = torch.linspace(-8, 8, 8, device="cuda", dtype=torch.bfloat16)
+    scores = (
+        query.float() @ key.repeat_interleave(4, 1).float().transpose(-2, -1)
+    ) * 0.125
+    scores = scores.masked_fill(~mask, -torch.inf)
+    extra = sinks.float()[None, :, None, None].expand(3, -1, -1, -1)
+    expected = (
+        torch.cat((scores, extra), -1).softmax(-1)[..., :-1]
+        @ value.repeat_interleave(4, 1).float()
+    ).transpose(1, 2)
+    actual = split_decode(query, key, value, mask, 0.125, sinks=sinks)
+    torch.testing.assert_close(actual.float(), expected, rtol=0.02, atol=0.0025)
+    assert actual[0].count_nonzero() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 MoE CUDA graph")
+@torch.no_grad()
+def test_gpt_oss_grouped_experts_replay_preserves_sinks_and_sliding_window():
+    from genealogy_artifacts.posttrain_graph_decode import DecodeGraph
+    from genealogy_artifacts.posttrain_weights import construct_sharded_model
+
+    cfg = student(GptOssConfig).config
+    cfg.num_experts_per_tok = 2
+    cfg.sliding_window = 4
+    cfg.layer_types = ["sliding_attention", "full_attention"]
+    model = construct_sharded_model(cfg).eval().cuda()
+    for layer in model.model.layers:
+        layer.self_attn.sinks.copy_(
+            torch.linspace(-3, 3, cfg.num_attention_heads, device="cuda")
+        )
+    inputs = torch.tensor([[3, 7, 9, 6, 5], [0, 0, 4, 12, 6]], device="cuda")
+    valid = inputs.ne(0).long()
+    past = model(
+        input_ids=inputs,
+        position_ids=(valid.cumsum(-1) - 1).clamp_min(0),
+        attention_mask=valid,
+        use_cache=True,
+        logits_to_keep=1,
+    ).past_key_values
+    graph = DecodeGraph(model, past, 2, 32)
+    graph.cache.fill(past, torch.arange(2, device="cuda"), inputs.size(1))
+    graph.starts.copy_((inputs.size(1) - valid.sum(1))[:, None])
+    for i in range(8):
+        ids = torch.tensor([9 + i, 22 - i], device="cuda")
+        valid = torch.cat((valid, torch.ones_like(valid[:, :1])), 1)
+        expected = model(
+            input_ids=ids[:, None],
+            position_ids=(valid.sum(1) - 1)[:, None],
+            attention_mask=valid,
+            use_cache=True,
+            past_key_values=past,
+            logits_to_keep=1,
+        )
+        past = expected.past_key_values
+        actual = graph.replay(ids, inputs.size(1) + i)
+        torch.testing.assert_close(
+            actual, expected.logits[:, -1], atol=0.006, rtol=0.03
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 routed projection")
+@torch.no_grad()
+def test_graph_experts_change_routes_on_replay_with_empty_and_multitile_groups():
+    from transformers.integrations.moe import grouped_mm_experts_forward
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+
+    from genealogy_artifacts.posttrain_decode_experts import graph_experts
+
+    torch.manual_seed(41)
+    config = GptOssConfig(hidden_size=64, intermediate_size=96, num_local_experts=5)
+    experts = GptOssExperts(config).to(device="cuda", dtype=torch.bfloat16)
+    for param in experts.parameters():
+        param.normal_(std=0.05)
+    hidden = torch.randn(37, 64, device="cuda", dtype=torch.bfloat16)
+    scores, indices = torch.randn(37, 5, device="cuda", dtype=torch.bfloat16).topk(2)
+    scores = scores.softmax(-1)
+    graph_experts(experts, hidden, indices, scores)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = graph_experts(experts, hidden, indices, scores)
+    for active in (2, 5):
+        values, ids = torch.randn(37, active, device="cuda", dtype=scores.dtype).topk(2)
+        indices.copy_(ids)
+        scores.copy_(values.softmax(-1))
+        graph.replay()
+        native = grouped_mm_experts_forward(experts, hidden, indices, scores)
+        torch.testing.assert_close(out, native, atol=0.002, rtol=0.025)

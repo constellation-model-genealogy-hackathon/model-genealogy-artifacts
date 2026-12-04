@@ -135,7 +135,7 @@ class DecodeGraph:
                 logical = slot - (slot - columns).remainder(width)
                 masks[width] = (logical >= self.starts)[:, None, None, :]
             mask = masks[capacity]
-            if config.model_type in GEMMA_TEXT:
+            if config.model_type in {*GEMMA_TEXT, "gpt_oss"}:
                 mask = {
                     "full_attention": mask,
                     "sliding_attention": masks[min(config.sliding_window, capacity)],
@@ -154,13 +154,20 @@ class DecodeGraph:
         def decode_attention(
             module, query, key, value, attention_mask, *, scaling, dropout=0, **kwargs
         ):
-            use_split = key.size(-1) == 512 or (
-                split_sliding and module.layer_type == "sliding_attention"
+            sinks = kwargs.get("s_aux")
+            use_split = (
+                sinks is not None
+                or key.size(-1) == 512
+                or (split_sliding and module.layer_type == "sliding_attention")
             )
             if query.dtype == torch.bfloat16 and use_split:
                 from .posttrain_decode_kernel import split_decode
 
-                return split_decode(query, key, value, attention_mask, scaling), None
+                return split_decode(
+                    query, key, value, attention_mask, scaling, sinks=sinks
+                ), None
+            if sinks is not None:
+                raise ValueError("Graph decode with attention sinks requires BF16")
             return grouped_decode_attention(
                 module,
                 query,
@@ -172,8 +179,16 @@ class DecodeGraph:
             )
 
         ALL_ATTENTION_FUNCTIONS.register("genealogy_grouped_decode", decode_attention)
+        previous_experts = config._experts_implementation
         try:
             model.config._attn_implementation = "genealogy_grouped_decode"
+            if config.model_type == "gpt_oss":
+                from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+
+                from .posttrain_decode_experts import graph_experts
+
+                ALL_EXPERTS_FUNCTIONS.register("genealogy_graph_experts", graph_experts)
+                config._experts_implementation = "genealogy_graph_experts"
             stream = torch.cuda.Stream(device=model.device)
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
@@ -203,6 +218,8 @@ class DecodeGraph:
                 raise
         finally:
             model.config._attn_implementation = previous
+            if config.model_type == "gpt_oss":
+                config._experts_implementation = previous_experts
             ALL_ATTENTION_FUNCTIONS.register(
                 "genealogy_grouped_decode", grouped_decode_attention
             )
@@ -237,9 +254,18 @@ class GraphSampler:
         self.shape = None
 
     def __call__(self, model, tokenizer, prompts, cap, temperature):
-        if model.device.type != "cuda" or model.config._attn_implementation != "sdpa":
-            raise ValueError("Graph rollout requires a gathered CUDA SDPA policy")
-        if model.config.model_type not in {"apertus1p5_text", "llama", *GEMMA_TEXT}:
+        kind = model.config.model_type
+        expected = "eager" if kind == "gpt_oss" else "sdpa"
+        if model.device.type != "cuda" or model.config._attn_implementation != expected:
+            raise ValueError(
+                f"Graph rollout requires a gathered CUDA {expected} policy"
+            )
+        if kind == "gpt_oss" and (
+            model.config._experts_implementation != "grouped_mm"
+            or model.dtype != torch.bfloat16
+        ):
+            raise ValueError("GPT-OSS graph rollout requires BF16 grouped_mm experts")
+        if kind not in {"apertus1p5_text", "llama", "gpt_oss", *GEMMA_TEXT}:
             raise ValueError(
                 f"Unqualified graph rollout model: {model.config.model_type}"
             )

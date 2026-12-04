@@ -78,20 +78,36 @@ def _partial(
 
 @triton.jit
 def _merge(
-    Partial, LogSum, Out, Parts: tl.constexpr, Rounded: tl.constexpr, Dim: tl.constexpr
+    Partial,
+    LogSum,
+    Out,
+    Sinks,
+    Heads: tl.constexpr,
+    HasSinks: tl.constexpr,
+    Parts: tl.constexpr,
+    Rounded: tl.constexpr,
+    Dim: tl.constexpr,
 ):
     head = tl.program_id(0)
     part = tl.arange(0, Rounded)
     dim = tl.arange(0, Dim)
     lse = tl.load(LogSum + head * Parts + part, mask=part < Parts, other=-float("inf"))
     maximum = tl.max(lse, 0)
-    w = tl.exp(lse - tl.where(maximum == -float("inf"), 0.0, maximum))
+    if HasSinks:
+        sink = tl.load(Sinks + head % Heads).to(tl.float32)
+        maximum = tl.maximum(maximum, sink)
+    shift = tl.where(maximum == -float("inf"), 0.0, maximum)
+    w = tl.exp(lse - shift)
+    denominator = tl.sum(w, 0)
+    if HasSinks:
+        # The learned head-specific sink adds softmax mass with a zero value.
+        denominator += tl.exp(sink - shift)
     values = tl.load(
         Partial + (head * Parts + part[:, None]) * Dim + dim[None, :],
         mask=part[:, None] < Parts,
         other=0.0,
     )
-    out = tl.sum(values * w[:, None], 0) / tl.maximum(tl.sum(w, 0), 1e-30)
+    out = tl.sum(values * w[:, None], 0) / tl.maximum(denominator, 1e-30)
     tl.store(Out + head * Dim + dim, out)
 
 
@@ -101,7 +117,7 @@ def quantize_kv(tensor):
     return (tensor.float() / scale).to(torch.float8_e4m3fn), scale
 
 
-def split_decode(query, key, value, mask, scale, scales=None):
+def split_decode(query, key, value, mask, scale, scales=None, *, sinks=None):
     batch, heads, steps, dim = query.shape
     kv_heads, length = key.shape[1:3]
     if (
@@ -117,6 +133,8 @@ def split_decode(query, key, value, mask, scale, scales=None):
         raise ValueError(
             "Split decode requires contiguous BF16 or scaled FP8 KV and one BF16 query"
         )
+    if sinks is not None and (sinks.shape != (heads,) or not sinks.is_contiguous()):
+        raise ValueError("Decode attention expects one contiguous sink per query head")
     group = heads // kv_heads
     tile = 16 if dim == 512 else (32 if dim == 256 else 64)
     tiles = 4
@@ -155,6 +173,14 @@ def split_decode(query, key, value, mask, scale, scales=None):
         num_stages=1,
     )
     _merge[(batch * heads,)](
-        partial, mass, out, parts, triton.next_power_of_2(parts), dim
+        partial,
+        mass,
+        out,
+        sinks if sinks is not None else mass,
+        heads,
+        sinks is not None,
+        parts,
+        triton.next_power_of_2(parts),
+        dim,
     )
     return out
