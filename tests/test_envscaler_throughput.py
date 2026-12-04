@@ -1054,7 +1054,11 @@ def test_independent_gemma_prefill_oom_retries_before_sampling(family, monkeypat
 
     def fail_stale(history, *args):
         if history is stale:
-            raise torch.OutOfMemoryError("injected prefill allocation failure")
+            # The request exceeds the entire physical card. The CUDA allocator
+            # raises its real exception without consuming another job's VRAM.
+            total = torch.cuda.get_device_properties(model.device).total_memory
+            torch.empty(total + 2**20, dtype=torch.uint8, device=model.device)
+            raise AssertionError("Expected the CUDA allocator to reject this request")
         return call(history, *args)
 
     monkeypatch.setattr(PromptPrefill, "__call__", fail_stale)
@@ -1065,7 +1069,7 @@ def test_independent_gemma_prefill_oom_retries_before_sampling(family, monkeypat
     assert sampler.history.batches == 2
     sampler.history = stale
     sampler.synchronize_draws = lambda tokens: None
-    with pytest.raises(torch.OutOfMemoryError, match="injected prefill"):
+    with pytest.raises(torch.OutOfMemoryError):
         sampler(model, TOKENIZER, prompts, 5, 0.8)
     assert sampler.metrics["prefill_memory_retries"] == 1
 
