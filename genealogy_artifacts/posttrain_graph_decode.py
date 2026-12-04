@@ -1,6 +1,7 @@
 """CUDA graph replay of one-token forwards on a gathered BF16 text policy."""
 
 import traceback
+from copy import copy
 from time import perf_counter
 
 import torch
@@ -421,10 +422,12 @@ class GraphSampler:
                 ):
                     past = graph.cache.native_row(model.config, 0, start, slot)
                     began = perf_counter()
+                    lookup_config = copy(generation_config)
+                    lookup_config.max_length = None
                     output = model.generate(
                         prefix,
                         attention_mask=torch.ones_like(prefix),
-                        generation_config=generation_config,
+                        generation_config=lookup_config,
                         past_key_values=past,
                         max_new_tokens=end - slot - 1,
                         prompt_lookup_num_tokens=self.lookup_tokens,
