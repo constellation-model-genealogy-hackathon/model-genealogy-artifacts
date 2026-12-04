@@ -582,5 +582,17 @@
     },
     "free_engaging_usd": 0,
     "previous_separate_gemma_qualification_usd": 40.544
+  },
+  "reservation_qualification": {
+    "tasks": 1700,
+    "affected_tasks": 50,
+    "verified_reservations": 50,
+    "ineligible_initial_states": 0,
+    "other_environment_controls": 33,
+    "positive_native_rewards_after_reservation": 31,
+    "original_worker": "b1919a446fb6025370deeb46f967a154e173524b91779243a9936b95d24e7ea0",
+    "repaired_worker": "b7f54f54c85b10fb94fb89747874a5da84909705f97970481e9b1a34b22bc2f5",
+    "environments_sha256": "c39c73bdb5d5e2cd9aebfaf3e2ee3a4d39ed1e473b94038b8f067cd9c02c8d28",
+    "tasks_sha256": "9f992353c8c80a2b0d8e26dc156035ec87d08233c9c357c5c25b274c7d042754"
   }
 }

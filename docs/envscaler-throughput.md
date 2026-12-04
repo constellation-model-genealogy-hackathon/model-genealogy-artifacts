@@ -23,6 +23,29 @@ The fastest row generated 147,349 action tokens, completed 256 native episodes a
 
 The instrumented split-K run computed 302,810 new prefill tokens, generated 156,803 action tokens, and scored 345,195 transcript tokens with nonzero group advantages. A parameter-FLOP estimate gives **3.0% end-to-end MFU** and **13.5% during policy forward/backward**. It uses 2 × 8.609B parameters per new inference token, 6 × 8.609B per policy-scoring token, and 989 dense BF16 TFLOP/s per H200. Attention FLOPs, padding, recomputation and CPU tool execution are outside the useful-FLOP numerator. The instrumented grouped-decoder run reached 2.5% end-to-end and 10.8% during policy forward/backward with four mixed groups. The 2m36s run predates the prefill counters.
 
+## Native bed-reservation repair
+
+The original worker failed on a valid reservation in each of the hospital environment’s 50 training tasks. The qualification variant replaces the single executable timestamp expression in `HospitalBedReservationSystem.reserve_bed` with `datetime.utcnow().isoformat()`. Its RL worker fingerprint is `b7f54f54c85b10fb94fb89747874a5da84909705f97970481e9b1a34b22bc2f5`. The original recipe carries the released worker pin.
+
+All 50 initial states admitted a valid reservation. The native worker persisted the expected patient, bed, staff, UTC timestamp and active audit record in every case. Duplicate attempts left the audit history intact. Missing bed, patient and staff identifiers produced the same native errors as the release. The terminal verifier returned a positive reward on 31 of the 50 single-reservation probes. On the original initial state, reset outputs and terminal rewards matched across both workers on all 50 affected tasks and on one task in each of the 33 other environments. All 1,700 task records, including their verifiers, retained their original bytes.
+
+To reproduce the paired native check, start the released worker as described below on port 19878. Prepare the qualification bundle, start the same worker binary and image on port 19879 with the new bundle, then check both live workers. The bundle paths below are on the worker host.
+
+```bash
+export PYTHONPATH="$PWD"
+released=outputs/envscaler-webshop-v1/envscaler-qualified/rl-bundle
+qual=outputs/reservation-qualification
+python scripts/qualify_envscaler_reservation.py prepare "$released" "$qual"
+python "$worker_dir/envscaler_worker.py" --bundle "$qual/rl-bundle" \
+  --upstream "$bundle/envscaler-upstream/interact_with_env" \
+  --image sha256:518a9a8f753b41c2d9da48ad4132dcffc146c774c8c3e7ec8b1b38324988bac6 \
+  --port 19879 &
+python scripts/qualify_envscaler_reservation.py check "$released" \
+  --original http://127.0.0.1:19878 --fixed http://127.0.0.1:19879
+```
+
+For the repaired-worker GPU gate, tunnel the trainer’s port 18869 to this worker’s port 19879 and pass `--template "$qual/qualification.yaml"` to both `fixture` and `verify`. The qualification template changes only the RL worker fingerprint in the source recipe.
+
 ## Readiness in the requested order
 
 | Student | Real optimizer evidence | Three-update throughput gate |
