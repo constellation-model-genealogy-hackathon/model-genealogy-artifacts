@@ -4,6 +4,7 @@ import torch
 from transformers import DynamicCache
 
 from .posttrain_rollouts import padded
+from .posttrain_weights import GEMMA_TEXT
 
 
 class AppendCache(DynamicCache):
@@ -214,26 +215,42 @@ class PromptPrefill:
         mask = torch.cat((prefix_mask, tail_mask), dim=-1)
         positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)[:, prefix:]
         last = [len(t) - 1 for t in tails]
-        logits = None
+        gemma = model.config.model_type in GEMMA_TEXT
+        terminal = None
         for begin in range(0, ids.size(1), 512):
             end = min(begin + 512, ids.size(1))
             rows = [i for i, at in enumerate(last) if begin <= at < end]
-            selected = sorted({last[i] - begin for i in rows})
-            keep = torch.tensor(selected, device=device) if selected else 1
-            out = model(
+            inputs = dict(
                 input_ids=ids[:, begin:end],
                 position_ids=positions[:, begin:end],
                 attention_mask=mask[:, : prefix + end],
                 past_key_values=past,
                 use_cache=True,
-                logits_to_keep=keep,
             )
-            if rows:
-                if logits is None:
-                    logits = out.logits.new_empty((len(prompts), out.logits.size(-1)))
-                logits[rows] = out.logits[
-                    rows, [selected.index(last[i] - begin) for i in rows]
-                ]
+            positions_in_chunk = [last[i] - begin for i in rows]
+            if gemma:
+                # Gemma's 262k-token head only needs the last hidden state of
+                # each real suffix. Project all the selected rows together.
+                hidden = model.model(**inputs).last_hidden_state
+                values = hidden[rows, positions_in_chunk] if rows else None
+                del hidden
+            else:
+                selected = sorted(set(positions_in_chunk))
+                keep = torch.tensor(selected, device=device) if selected else 1
+                out = model(**inputs, logits_to_keep=keep)
+                columns = [selected.index(position) for position in positions_in_chunk]
+                values = out.logits[rows, columns] if rows else None
+                del out
+            if values is not None:
+                if terminal is None:
+                    terminal = values.new_empty((len(prompts), values.size(-1)))
+                terminal[rows] = values
+        logits = terminal
+        if gemma:
+            logits = model.lm_head(terminal)
+            softcap = model.config.final_logit_softcapping
+            if softcap is not None:
+                logits = (logits / softcap).tanh() * softcap
         width = max(map(len, prompts))
         ends = prefix + torch.tensor([len(t) for t in tails], device=device)
         for i, layer in enumerate(past.layers):

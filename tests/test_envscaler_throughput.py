@@ -1272,6 +1272,30 @@ def test_interleaved_prefix_cache_combines_parents_from_two_waves(family):
     torch.testing.assert_close(logits, reference)
 
 
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_gemma_suffix_projects_one_terminal_hidden_state_per_row(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    parent = (4, 7, 9)
+    prompts = [parent + (19,) * n for n in (517, 3, 513, 12)]
+    history = PromptPrefill()
+    history(model, [parent], 0)
+    projected = []
+    handle = model.lm_head.register_forward_pre_hook(
+        lambda _, inputs: projected.append(tuple(inputs[0].shape))
+    )
+    try:
+        _, logits = history(model, prompts, 0)
+    finally:
+        handle.remove()
+    assert projected == [(len(prompts), model.config.hidden_size)]
+    for row, prompt in enumerate(prompts):
+        reference = model(input_ids=torch.tensor([prompt]), logits_to_keep=1).logits
+        torch.testing.assert_close(logits[row], reference[0, -1], atol=3e-5, rtol=1e-4)
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
 def test_prefill_reuses_a_cached_row_next_to_a_fresh_episode(family):
