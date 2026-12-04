@@ -1159,3 +1159,36 @@ def test_batched_prompt_verification_stops_on_an_undrafted_eos():
         "prompt_lookup_proposed": 8,
         "prompt_lookup_accepted": 0,
     }
+
+
+@pytest.mark.parametrize("family", FAMILIES[:-1])
+@torch.no_grad()
+def test_interleaved_prefix_cache_combines_parents_from_two_waves(family):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(family)
+    history = PromptPrefill(batches=2)
+    a = [(3, 8, 2), (17, 23, 8, 19, 5, 13, 11)]
+    b = [(12, 11, 15, 18), (4, 18, 25, 37, 12)]
+    history(model, a, 0)
+    history(model, b, 0)
+    assert history.reused_tokens == 0
+    merged = [a[0] + (21, 7, 4, 6), b[1] + (33,), a[1] + (10, 25), b[1] + (12, 13)]
+    result, logits = history(model, merged, 0)
+    assert history.reused_tokens == 3 + 5 + 7 + 5
+    fresh, reference = PromptPrefill()(model, merged, 0)
+    torch.testing.assert_close(logits, reference, atol=3e-5, rtol=1e-4)
+    for layer, ref in zip(result.layers, fresh.layers, strict=True):
+        if not layer.is_initialized:
+            continue
+        for row, prompt in enumerate(merged):
+            n = min(len(prompt), layer.keys.size(2))
+            for x, y in ((layer.keys, ref.keys), (layer.values, ref.values)):
+                torch.testing.assert_close(
+                    x[row, :, -n:], y[row, :, -n:], atol=3e-5, rtol=1e-4
+                )
+    # The oldest wave has been evicted. Its unmatched prefix gets a fresh prefill.
+    _, logits = history(model, [a[0] + (29,)], 0)
+    _, reference = PromptPrefill()(model, [a[0] + (29,)], 0)
+    assert history.reused_tokens == 0
+    torch.testing.assert_close(logits, reference)

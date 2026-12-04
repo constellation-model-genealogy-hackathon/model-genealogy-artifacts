@@ -147,6 +147,7 @@ def validate_stage(step, datasets):
                 "score_pack_tokens",
                 "rollout_prompt_lookup_tokens",
                 "rollout_lookup_backend",
+                "rollout_prefix_batches",
                 "rollout_action_format",
             }
             if rl
@@ -258,6 +259,10 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "A replicated native session batch must cover its decode batch"
                 )
+        if "rollout_prefix_batches" in step:
+            integer(step["rollout_prefix_batches"], "rollout_prefix_batches")
+            if step["rollout_decode"] == "transformers":
+                raise ValueError("Multiple prefix batches require CUDA graph rollout")
         if "rollout_response_quantum" in step:
             integer(step["rollout_response_quantum"], "rollout_response_quantum")
             if (

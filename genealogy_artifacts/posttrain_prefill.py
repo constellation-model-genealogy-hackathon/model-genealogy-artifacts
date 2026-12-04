@@ -21,34 +21,103 @@ class AppendCache(DynamicCache):
         return super().update(key_states, value_states, layer_idx, *args, **kwargs)
 
 
+def prefix_parents(snapshots, prompts):
+    """Find the longest stored prefix of every row across recent waves."""
+    index = {}
+    for source, (previous, _) in enumerate(snapshots):
+        for row, prompt in enumerate(previous):
+            index.setdefault(len(prompt), {})[prompt] = (source, row)
+    sizes = sorted(index, reverse=True)
+    groups, lengths = {}, []
+    for dest, prompt in enumerate(prompts):
+        for size in sizes:
+            parent = index[size].get(prompt[:size]) if size < len(prompt) else None
+            if parent is not None:
+                source, row = parent
+                _, source_rows, dest_rows = groups.setdefault(
+                    source, (snapshots[source][1], [], [])
+                )
+                source_rows.append(row)
+                dest_rows.append(dest)
+                lengths.append(size)
+                break
+        else:
+            return {}, []
+    return groups, lengths
+
+
+def selected_prefix_cache(config, groups, lengths, prefix, device):
+    """Right-align parents from independently padded full and sliding caches."""
+    past = AppendCache(config)
+    sources = [
+        (
+            cache,
+            torch.tensor(
+                rows,
+                device=next(
+                    layer.keys.device for layer in cache.layers if layer.is_initialized
+                ),
+            ),
+            torch.tensor(dest, device=device),
+        )
+        for cache, rows, dest in groups.values()
+    ]
+    for i, layer in enumerate(past.layers):
+        template = sources[0][0].layers[i]
+        if not template.is_initialized:
+            continue
+        keep = (
+            min(prefix, template.sliding_window - 1) if template.is_sliding else prefix
+        )
+        kv = []
+        for field in ("keys", "values"):
+            combined = None
+            for cache, rows, destinations in sources:
+                buffer = getattr(cache.layers[i], field)
+                selected = (
+                    buffer[:, :, -keep:]
+                    .index_select(0, rows.to(buffer.device))
+                    .to(device)
+                )
+                if len(sources) == 1:
+                    combined = selected
+                else:
+                    if combined is None:
+                        combined = selected.new_zeros(
+                            (len(lengths), selected.size(1), keep, selected.size(3))
+                        )
+                    # Each source batch stored its prefixes right-aligned.
+                    combined[:, :, -selected.size(2) :].index_copy_(
+                        0, destinations, selected
+                    )
+            kv.append(combined)
+        k, v = kv
+        layer.lazy_initialization(k, v)
+        layer.keys, layer.values = k, v
+        if template.is_sliding:
+            layer.cumulative_length = prefix
+            past.sliding[i] = ([k], [v])
+    return past
+
+
 class PromptPrefill:
-    def __init__(self):
+    def __init__(self, batches=1):
+        self.batches = batches
+        self.earlier = []
         self.past = None
         self.prompts = []
         self.reused_tokens = 0
 
-    def parents(self, prompts):
-        by_length = {}
-        for i, prompt in enumerate(self.prompts):
-            by_length.setdefault(len(prompt), {})[prompt] = i
-        result = []
-        for prompt in prompts:
-            for length in sorted(by_length, reverse=True):
-                if (
-                    length < len(prompt)
-                    and (index := by_length[length].get(prompt[:length])) is not None
-                ):
-                    result.append(index)
-                    break
-            else:
-                return None
-        return result
-
     def __call__(self, model, prompts, pad_id):
-        parents = self.parents(prompts) if self.past is not None else None
+        snapshots = self.earlier + (
+            [(self.prompts, self.past)] if self.past is not None else []
+        )
+        groups, lengths = prefix_parents(snapshots, prompts)
+        self.earlier = snapshots[-(self.batches - 1) :] if self.batches > 1 else []
+        self.past = None
+        del snapshots
         self.reused_tokens = 0
-        if parents is None:
-            self.past = None
+        if not groups:
             ids, mask = padded(prompts, pad_id, model.device, left=True)
             positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
             past = None
@@ -65,38 +134,21 @@ class PromptPrefill:
                 past = out.past_key_values
             logits = out.logits[:, -1]
         else:
-            lengths = [len(self.prompts[i]) for i in parents]
             self.reused_tokens = sum(lengths)
-            past, logits = self.append(model, prompts, parents, lengths, pad_id)
+            past, logits = self.append(model, prompts, groups, lengths, pad_id)
         self.past = past
         self.prompts = list(prompts)
         return past, logits
 
-    def append(self, model, prompts, parents, lengths, pad_id):
+    def append(self, model, prompts, groups, lengths, pad_id):
         device = model.device
         prefix = max(lengths)
         prefix_mask = (
             torch.arange(prefix, device=device)[None, :]
             >= (prefix - torch.tensor(lengths, device=device))[:, None]
         )
-        past = AppendCache(model.config)
-        for i, (layer, src) in enumerate(
-            zip(past.layers, self.past.layers, strict=True)
-        ):
-            if not src.is_initialized:
-                continue
-            keep = min(prefix, src.sliding_window - 1) if src.is_sliding else prefix
-            indices = torch.tensor(parents, device=src.keys.device)
-            k, v = (
-                x[:, :, -keep:].index_select(0, indices).to(device)
-                for x in (src.keys, src.values)
-            )
-            layer.lazy_initialization(k, v)
-            layer.keys, layer.values = k, v
-            if src.is_sliding:
-                layer.cumulative_length = prefix
-                past.sliding[i] = ([k], [v])
-        self.past = None
+        past = selected_prefix_cache(model.config, groups, lengths, prefix, device)
+        groups.clear()
         tails = [p[length:] for p, length in zip(prompts, lengths, strict=True)]
         ids, tail_mask = padded(tails, pad_id, device)
         mask = torch.cat((prefix_mask, tail_mask), dim=-1)
@@ -147,21 +199,30 @@ class PromptPrefill:
     def park(self, device):
         if device.type != "cuda" or self.past is None:
             return 0
-        nbytes = sum(
-            x.nbytes
-            for layer in self.past.layers
-            if layer.is_initialized
-            for x in (layer.keys, layer.values)
-        )
-        free, _ = torch.cuda.mem_get_info(device)
-        # The next turn may need the old prefix, a reorder, and an appended
-        # cache. Retain GPU KV when there is room for the transient copies.
-        # A fixed byte limit sends otherwise fitting prefixes over PCIe twice
-        # per native turn, especially on long, partially completed waves.
-        if nbytes > free // 3:
-            for layer in self.past.layers:
-                if layer.is_initialized:
+        caches = [cache for _, cache in self.earlier] + [self.past]
+        sizes = [
+            sum(
+                t.nbytes
+                for layer in cache.layers
+                if layer.is_initialized
+                for t in (layer.keys, layer.values)
+            )
+            for cache in caches
+        ]
+        required = 3 * max(sizes)
+        parked = 0
+        for cache, nbytes in zip(caches, sizes, strict=True):
+            if torch.cuda.mem_get_info(device)[0] >= required:
+                break
+            copied = False
+            for layer in cache.layers:
+                if (
+                    layer.is_initialized
+                    and getattr(layer.keys, "device", device).type == "cuda"
+                ):
                     layer.keys = layer.keys.cpu()
                     layer.values = layer.values.cpu()
-            return nbytes
-        return 0
+                    copied = True
+            if copied:
+                parked += nbytes
+        return parked

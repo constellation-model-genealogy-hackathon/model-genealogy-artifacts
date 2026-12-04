@@ -269,6 +269,7 @@ class GraphSampler:
         split_sliding=False,
         lookup_tokens=0,
         lookup_backend="transformers",
+        prefix_batches=1,
     ):
         self.stops = stops
         self.pipeline_tools = pipeline_tools
@@ -278,7 +279,7 @@ class GraphSampler:
         self.on_response = None
         self.graph = None
         self.smaller = {}
-        self.history = PromptPrefill()
+        self.history = PromptPrefill(prefix_batches)
         self.metrics = {
             "prefill_tokens_computed": 0,
             "prefix_tokens_reused": 0,

@@ -101,6 +101,8 @@ def fixture(args):
         stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
+    if args.prefix_batches is not None:
+        stage["rollout_prefix_batches"] = args.prefix_batches
     if args.lookup_backend is not None:
         stage["rollout_lookup_backend"] = args.lookup_backend
     if args.action_format is not None:
@@ -339,6 +341,7 @@ def verify(args):
         "score_pack_tokens",
         "rollout_prompt_lookup_tokens",
         "rollout_lookup_backend",
+        "rollout_prefix_batches",
         "rollout_response_quantum",
         "rollout_action_format",
         "micro_batch_size",
@@ -679,6 +682,9 @@ def main():
     f.add_argument(
         "--action-format",
         choices=("json", "gemma_native_or_json", "gemma_native_dialogue"),
+    )
+    f.add_argument(
+        "--prefix-batches", type=int, help="Reuse KV across this many interleaved waves"
     )
     f.add_argument("--lookup-backend", choices=("transformers", "batched"))
     f.add_argument(
