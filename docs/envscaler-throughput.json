@@ -3607,7 +3607,15 @@
         "supervised_sft_targets": 296227146,
         "sft_runs": 1,
         "rl_continuations": 1,
-        "fully_bound_sft_runs": 1
+        "fully_bound_sft_runs": 1,
+        "proposed_two_host_sft": {
+          "gpus_per_host": 2,
+          "assumed_mfu": 0.4,
+          "projected_sft_hours": 3.65,
+          "rl_seconds_per_update_if_parent_starts_noon": 469.6875,
+          "excludes_exports_and_launch_overhead": true,
+          "approved_at_snapshot": false
+        }
       },
       "gpt-oss-120b": {
         "supervised_sft_targets": 300000000,
@@ -3619,7 +3627,15 @@
         "supervised_sft_targets": 300000000,
         "sft_runs": 1,
         "rl_continuations": 1,
-        "fully_bound_sft_runs": 1
+        "fully_bound_sft_runs": 1,
+        "proposed_two_host_sft": {
+          "gpus_per_host": 6,
+          "assumed_mfu": 0.4,
+          "projected_sft_hours": 9.23,
+          "rl_seconds_per_update_if_parent_starts_noon": 155.81249999999997,
+          "excludes_exports_and_launch_overhead": true,
+          "approved_at_snapshot": false
+        }
       }
     },
     "production_owner_report": "outputs/sft-mfu-dec04/deadline/STATUS.md",
@@ -3694,6 +3710,16 @@
         "queue waits",
         "evaluation"
       ]
+    },
+    "proposed_second_france_pair": {
+      "as_of_utc": "2026-12-04T19:03:00Z",
+      "status": "approval requested; unbooked",
+      "new_hourly_ceiling": 32.25,
+      "combined_requested_hourly_ceiling": 72.0,
+      "maximum_hours": 10.5,
+      "recurring_budget_usd": 339,
+      "transfer_ceiling_usd": 60,
+      "rl_gpus_assigned": 0
     }
   },
   "gemma31_b200_pointwise_activation_reference": {
