@@ -939,6 +939,71 @@ def test_prefix_kv_parks_only_under_device_memory_pressure(
     assert parked == (9 * 2**30 if copies else 0)
 
 
+def test_prefix_kv_parks_only_enough_layers_to_restore_driver_headroom(monkeypatch):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    gib = 2**30
+    allocator = {"free": 49 * gib, "idle": 0}
+
+    def move_to_cpu():
+        allocator["idle"] += 3 * gib
+        return SimpleNamespace(device=torch.device("cpu"), nbytes=3 * gib)
+
+    def release():
+        allocator["free"] += allocator["idle"]
+        allocator["idle"] = 0
+
+    tensor = SimpleNamespace(
+        device=torch.device("cuda"), nbytes=3 * gib, cpu=move_to_cpu
+    )
+    layers = [
+        SimpleNamespace(is_initialized=True, keys=tensor, values=tensor)
+        for _ in range(3)
+    ]
+    history = PromptPrefill(batches=2)
+    history.past = SimpleNamespace(layers=layers)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda _: (allocator["free"], 140 * gib)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: allocator["idle"])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", release)
+    assert history.park(torch.device("cuda")) == 6 * gib
+    assert [layer.keys.device.type for layer in layers] == ["cpu", "cuda", "cuda"]
+    assert allocator["free"] >= 3 * 18 * gib
+    assert history.park(torch.device("cuda")) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="mixed CPU/CUDA prefix KV")
+@torch.no_grad()
+def test_gemma_prefix_kv_resumes_reordered_rows_from_mixed_devices():
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    model = student(Gemma4TextConfig).cuda()
+    history = PromptPrefill(batches=2)
+    first = [(3, 8, 2), (17, 23, 8, 19, 5)]
+    second = [(21, 7, 4), (9, 11, 6, 22)]
+    for prompts in (first, second):
+        cache, _ = history(model, prompts, 0)
+        layer = cache.layers[0]
+        layer.keys, layer.values = layer.keys.cpu(), layer.values.cpu()
+    merged = [second[1] + (14,), first[1] + (18, 24), second[0] + (13, 16)]
+    actual, logits = history(model, merged, 0)
+    expected, reference = PromptPrefill()(model, merged, 0)
+    assert history.reused_tokens == 12
+    torch.testing.assert_close(logits, reference, rtol=1e-4, atol=3e-5)
+    for layer, ref in zip(actual.layers, expected.layers, strict=True):
+        if layer.is_initialized:
+            for row, prompt in enumerate(merged):
+                width = min(len(prompt), layer.keys.size(2))
+                torch.testing.assert_close(
+                    layer.keys[row, :, -width:], ref.keys[row, :, -width:]
+                )
+                torch.testing.assert_close(
+                    layer.values[row, :, -width:], ref.values[row, :, -width:]
+                )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 decode attention")
 def test_gpt_oss_decode_sinks_add_zero_value_mass_per_query_head():
     from genealogy_artifacts.posttrain_decode_kernel import split_decode

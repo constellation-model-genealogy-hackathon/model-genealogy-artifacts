@@ -101,9 +101,8 @@ def selected_prefix_cache(config, groups, lengths, prefix, device):
     for cache, rows, destinations in groups.values():
         source = next(layer.keys for layer in cache.layers if layer.is_initialized)
         ordered = rows == list(range(source.size(0)))
-        indices = None if ordered else torch.tensor(rows, device=source.device)
         dest = torch.tensor(destinations, device=device)
-        sources.append((cache, indices, dest))
+        sources.append((cache, None if ordered else rows, dest, {}))
     for i, layer in enumerate(past.layers):
         template = sources[0][0].layers[i]
         if not template.is_initialized:
@@ -114,13 +113,17 @@ def selected_prefix_cache(config, groups, lengths, prefix, device):
         kv = []
         for field in ("keys", "values"):
             combined = None
-            for cache, rows, destinations in sources:
+            for cache, rows, destinations, indices in sources:
                 buffer = getattr(cache.layers[i], field)
                 # DynamicCache appends out of place. An ordered whole batch can
                 # read the previous K/V directly, including on a one-row tail.
                 selected = buffer[:, :, -keep:]
                 if rows is not None:
-                    selected = selected.index_select(0, rows.to(buffer.device))
+                    if buffer.device not in indices:
+                        indices[buffer.device] = torch.tensor(
+                            rows, device=buffer.device
+                        )
+                    selected = selected.index_select(0, indices[buffer.device])
                 selected = selected.to(device)
                 if len(sources) == 1 and destinations.numel() == len(lengths):
                     combined = selected
@@ -343,28 +346,33 @@ class PromptPrefill:
         ]
         required = 3 * max(sizes)
         parked = 0
-        for cache, nbytes in zip(caches, sizes, strict=True):
-            free = torch.cuda.mem_get_info(device)[0]
-            if free < required:
-                idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
-                    device
-                )
-                if free + idle >= required:
-                    # Graph pools and split blocks can keep some idle bytes
-                    # reserved. Check what the driver actually got back.
-                    torch.cuda.empty_cache()
-                    free = torch.cuda.mem_get_info(device)[0]
-            if free >= required:
-                break
-            copied = False
+        remaining = 0
+        for cache in caches:
             for layer in cache.layers:
                 if (
-                    layer.is_initialized
-                    and getattr(layer.keys, "device", device).type == "cuda"
+                    not layer.is_initialized
+                    or getattr(layer.keys, "device", device).type != "cuda"
                 ):
-                    layer.keys = layer.keys.cpu()
-                    layer.values = layer.values.cpu()
-                    copied = True
-            if copied:
+                    continue
+                if remaining <= 0:
+                    free = torch.cuda.mem_get_info(device)[0]
+                    if free < required:
+                        idle = torch.cuda.memory_reserved(
+                            device
+                        ) - torch.cuda.memory_allocated(device)
+                        if free + idle >= required:
+                            # Split blocks and graph pools may keep idle bytes reserved.
+                            torch.cuda.empty_cache()
+                            free = torch.cuda.mem_get_info(device)[0]
+                    remaining = required - free
+                    if remaining <= 0:
+                        return parked
+                # Preserve the most recent KV on device as soon as the driver
+                # confirms enough space for the next prefill. Each layer can
+                # resume from CPU or GPU independently.
+                nbytes = layer.keys.nbytes + layer.values.nbytes
+                layer.keys = layer.keys.cpu()
+                layer.values = layer.values.cpu()
                 parked += nbytes
+                remaining -= nbytes
         return parked
