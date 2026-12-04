@@ -3517,10 +3517,28 @@
           }
         },
         "queue_snapshot": {
-          "as_of_utc": "2026-12-04 18:45 UTC",
+          "as_of_utc": "2026-12-04T19:02:00Z",
           "sft_candidates_pending": 4,
           "dependent_rl_candidates_pending": 4,
-          "production_updates_observed": 0
+          "production_updates_observed": 0,
+          "sft_gpus_assigned": 0,
+          "rl_gpus_assigned": 0,
+          "rl_gpus_requested_per_continuation": 4,
+          "engaging_incremental_usd_h": 0
+        },
+        "noon_midnight_baseline": {
+          "200m_sft_rl_hours": [
+            11.55,
+            12.21
+          ],
+          "400m_sft_rl_hours": [
+            18.97,
+            20.27
+          ],
+          "400m_b200_queue_forecast_start_utc": "2026-12-04T22:14:55Z",
+          "400m_latest_sft_seconds_per_update_at_forecast_if_rl_takes_4_16h": 26.175552665799735,
+          "new_backfill_scenarios_before_midnight": 0,
+          "new_backfill_scenarios_tested": 6
         }
       },
       "gemma-12b": {
