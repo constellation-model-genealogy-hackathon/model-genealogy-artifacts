@@ -337,6 +337,7 @@ def validate_stage(step, datasets):
             integer(shard_size, "rollout_group_shard_size")
             if (
                 step["rollout_backend"] != "replicated_envscaler"
+                and not paged
                 and "rollout_tensor_parallel_size" not in step
             ) or step["samples_per_prompt"] % shard_size:
                 raise ValueError(

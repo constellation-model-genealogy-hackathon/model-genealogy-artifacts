@@ -168,7 +168,15 @@ class NativeConnection:
 
 
 def concurrent_episodes(
-    controller, batch, spec, seed, url, *, first_group=0, check_cancelled=None
+    controller,
+    batch,
+    spec,
+    seed,
+    url,
+    *,
+    first_group=0,
+    episode_indices=None,
+    check_cancelled=None,
 ):
     from .posttrain_zero3 import task_on_replica
 
@@ -176,15 +184,16 @@ def concurrent_episodes(
     stops = eos_ids(model, tokenizer)
     parser = GemmaToolAction(tokenizer, native_feedback=True)
     group = spec["samples_per_prompt"]
-    tasks = [
-        task_on_replica(task, i)
-        for i, (_, task) in enumerate(batch, start=first_group)
-        for _ in range(group)
+    if episode_indices is None:
+        episode_indices = range(first_group * group, (first_group + len(batch)) * group)
+    jobs = [
+        (index, task_on_replica(batch[index // group - first_group][1], index // group))
+        for index in episode_indices
     ]
     cancelled = Event()
     native_slots = {
         endpoint: BoundedSemaphore(8)
-        for endpoint in {task.agent["url"] for task in tasks}
+        for endpoint in {task.agent["url"] for _, task in jobs}
     }
 
     def episode(pair):
@@ -251,16 +260,14 @@ def concurrent_episodes(
 
     started = perf_counter()
     sessions = min(
-        len(tasks), spec["agent_rollout_batch_size"], spec["rollout_batch_size"]
+        len(jobs), spec["agent_rollout_batch_size"], spec["rollout_batch_size"]
     )
     results = []
     if sessions:
         with ThreadPoolExecutor(max_workers=sessions) as pool:
-            results = list(
-                pool.map(episode, enumerate(tasks, start=first_group * group))
-            )
+            results = list(pool.map(episode, jobs))
     metrics = dict(
-        episodes=len(tasks),
+        episodes=len(jobs),
         local_rollout_seconds=perf_counter() - started,
         concurrent_sessions=sessions,
         rollout_engine="vllm",
@@ -272,6 +279,8 @@ def concurrent_episodes(
 
 
 def paged_rollout(controller, batch, spec, seed):
+    from .posttrain_zero3 import episode_shards
+
     mesh, model = controller.mesh, controller.model
     url = spec["rollout_vllm_url"].rstrip("/")
     if (
@@ -294,11 +303,26 @@ def paged_rollout(controller, batch, spec, seed):
     url = f"http://127.0.0.1:{port}"
     shards = None
     if mesh.rank == 0:
-        bounds = [
-            len(batch) * i // replicas.host_count
-            for i in range(replicas.host_count + 1)
-        ]
-        shards = [(start, batch[start:end]) for start, end in zip(bounds, bounds[1:])]
+        group = spec["samples_per_prompt"]
+        shard_size = spec.get("rollout_group_shard_size")
+        if shard_size is None:
+            bounds = [
+                len(batch) * i // replicas.host_count
+                for i in range(replicas.host_count + 1)
+            ]
+            indices = [
+                range(start * group, end * group)
+                for start, end in zip(bounds, bounds[1:])
+            ]
+        else:
+            indices = episode_shards(
+                len(batch) * group, replicas.host_count, shard_size
+            )
+        shards = []
+        for assigned in indices:
+            start = assigned[0] // group if assigned else 0
+            end = assigned[-1] // group + 1 if assigned else start
+            shards.append((start, batch[start:end], assigned))
     local = replicas.scatter_hosts(shards)
     with requests.Session() as client:
         client.trust_env = False
@@ -318,7 +342,7 @@ def paged_rollout(controller, batch, spec, seed):
             def generate(check_cancelled):
                 if local is None:
                     return None
-                start, prompts = local
+                start, prompts, assigned = local
                 items = concurrent_episodes(
                     controller,
                     prompts,
@@ -326,6 +350,7 @@ def paged_rollout(controller, batch, spec, seed):
                     seed,
                     url,
                     first_group=start,
+                    episode_indices=assigned,
                     check_cancelled=check_cancelled,
                 )
                 metrics = controller.replica_metrics[0]
@@ -344,7 +369,11 @@ def paged_rollout(controller, batch, spec, seed):
             result = replicas.gather_hosts(mesh.live_rollouts(generate))
             if mesh.rank == 0:
                 controller.replica_metrics = [metrics for _, metrics in result]
-                return [item for items, _ in result for item in items]
+                ordered = [None] * (len(batch) * group)
+                for assigned, (items, _) in zip(indices, result, strict=True):
+                    for index, item in zip(assigned, items, strict=True):
+                        ordered[index] = item
+                return ordered
             return None
         finally:
             replicas.on_hosts(request, client, url, "/sleep", params={"level": 2})

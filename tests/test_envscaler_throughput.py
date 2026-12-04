@@ -2273,6 +2273,17 @@ def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_orde
                 controller, [pair], spec, 71, "loopback", first_group=group_index
             )
         assert sorted(full_draws) == expected
+        full_draws.clear()
+        calls.clear()
+        for assigned in ([0, 2], [1, 3], []):
+            items = backend.concurrent_episodes(
+                controller, batch, spec, 71, "loopback", episode_indices=assigned
+            )
+            assert [t.task.key for t in items] == [
+                batch[i // 2][1].key for i in assigned
+            ]
+            assert all(t.reward == 0.5 for t in items)
+        assert sorted(full_draws) == expected
     opened = Counter((k, s, url) for event, k, s, url in calls if event == "reset")
     closed = Counter((k, s, url) for event, k, s, url in calls if event == "close")
     assert opened == closed

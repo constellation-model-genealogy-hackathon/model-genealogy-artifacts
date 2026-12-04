@@ -131,14 +131,30 @@ def exercise_hosts(rank, rendezvous, tmp):
             calls.append(route)
             return {}
 
-        def run(controller, batch, spec, seed, url, *, first_group, check_cancelled):
+        def run(
+            controller,
+            batch,
+            spec,
+            seed,
+            url,
+            *,
+            first_group,
+            episode_indices,
+            check_cancelled,
+        ):
             check_cancelled()
             assert all(i == j for i, (j, _) in enumerate(batch, first_group))
-            controller.replica_metrics = [{"episodes": len(batch) * 2}]
+            controller.replica_metrics = [
+                {"episodes": len(episode_indices), "indices": list(episode_indices)}
+            ]
             return [
-                Trajectory(t, [i, j], [False, True], reward=j)
-                for i, t in batch
-                for j in range(2)
+                Trajectory(
+                    batch[index // 2 - first_group][1],
+                    [index // 2, index % 2],
+                    [False, True],
+                    reward=index % 2,
+                )
+                for index in episode_indices
             ]
 
         with (
@@ -148,22 +164,38 @@ def exercise_hosts(rank, rendezvous, tmp):
             patch.object(paged, "check_response_quantum"),
             patch("torch.cuda.empty_cache"),
         ):
-            for width in (2, 1):
+            for width, shard_size, count in (
+                (2, None, 5),
+                (1, None, 5),
+                (1, 1, 5),
+                (2, 2, 5),
+                (1, 1, 1),
+            ):
                 spec = dict(
                     rollout_action_format="gemma_native_dialogue",
                     rollout_vllm_url="http://127.0.0.1:9870",
                     rollout_vllm_tensor_parallel_size=width,
                     samples_per_prompt=2,
                 )
+                if shard_size is not None:
+                    spec["rollout_group_shard_size"] = shard_size
                 items = paged.paged_rollout(
-                    controller, tasks if rank == 0 else None, spec, 50 + width
+                    controller, tasks[:count] if rank == 0 else None, spec, 50 + width
                 )
                 if rank == 0:
                     assert [t.tokens for t in items] == [
-                        [i, j] for i in range(5) for j in range(2)
+                        [i, j] for i in range(count) for j in range(2)
                     ]
                     assert len(controller.replica_metrics) == 4 // width
-                    assert sum(m["episodes"] for m in controller.replica_metrics) == 10
+                    assert (
+                        sum(m["episodes"] for m in controller.replica_metrics)
+                        == count * 2
+                    )
+                    if shard_size == 1:
+                        assert [m["indices"] for m in controller.replica_metrics] == [
+                            list(range(replica, count * 2, 4 // width))
+                            for replica in range(4 // width)
+                        ]
                 else:
                     assert items is None
                 if rank % width == 0:
