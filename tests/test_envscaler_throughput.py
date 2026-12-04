@@ -2244,7 +2244,7 @@ def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_orde
         temperature=0.8,
     )
     if fails:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="failed native inference"):
             backend.concurrent_episodes(
                 controller, batch, spec, 71, "http://127.0.0.1:80"
             )

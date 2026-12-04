@@ -4,7 +4,7 @@ import base64
 import pickle
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
 from time import perf_counter
 from urllib.parse import urlsplit
 
@@ -23,8 +23,10 @@ from .posttrain_weights import GEMMA_TEXT, checkpoint_tensors
 
 
 def request(session, url, route, **kwargs):
+    # A queued long tool turn can outlive a control RPC on a busy replica.
+    read_timeout = 900 if route == "/v1/completions" else 240
     response = session.post(
-        url + route, timeout=(10, 240), allow_redirects=False, **kwargs
+        url + route, timeout=(10, read_timeout), allow_redirects=False, **kwargs
     )
     response.raise_for_status()
     return response.json()
@@ -191,12 +193,15 @@ def concurrent_episodes(
         for index in episode_indices
     ]
     cancelled = Event()
+    failure_lock = Lock()
+    first_failure = None
     native_slots = {
         endpoint: BoundedSemaphore(8)
         for endpoint in {task.agent["url"] for _, task in jobs}
     }
 
     def episode(pair):
+        nonlocal first_failure
         index, task = pair
         try:
             if cancelled.is_set():
@@ -254,8 +259,13 @@ def concurrent_episodes(
                 raise RuntimeError(
                     "Native trajectory failed to terminate at its turn cap"
                 )
-        except BaseException:
-            cancelled.set()
+        except Exception as error:
+            # map() raises in submission order. Keep the originating error when
+            # an earlier submitted sibling notices cancellation first.
+            with failure_lock:
+                if first_failure is None:
+                    first_failure = error
+                cancelled.set()
             raise
 
     started = perf_counter()
@@ -265,7 +275,12 @@ def concurrent_episodes(
     results = []
     if sessions:
         with ThreadPoolExecutor(max_workers=sessions) as pool:
-            results = list(pool.map(episode, jobs))
+            try:
+                results = list(pool.map(episode, jobs))
+            except Exception:
+                if first_failure is not None:
+                    raise first_failure
+                raise
     metrics = dict(
         episodes=len(jobs),
         local_rollout_seconds=perf_counter() - started,
