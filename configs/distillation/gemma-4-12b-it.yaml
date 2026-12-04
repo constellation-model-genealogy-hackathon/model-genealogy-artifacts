@@ -1,0 +1,43 @@
+model_id: google/gemma-4-12B-it
+revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+preparation: released_it_text_backbone
+template: released_instruct
+branch_export_fraction: 0.5
+runs:
+  gemma-12b-large-muse:
+    shared_parent: true
+    stages:
+      - name: large-muse
+        tokens: {large/if: 250000000, large/agentic: 250000000, large/math: 250000000, muse/reasoning: 250000000}
+  gemma-12b-beam-inkling:
+    shared_parent: true
+    stages:
+      - name: beam-inkling
+        tokens: {beam/math: 250000000, beam/reasoning: 250000000, inkling/if: 250000000, inkling/agentic: 250000000}
+  gemma-12b-large-muse-ergo-if:
+    parent: gemma-12b-large-muse
+    stages: [{name: ergo-if, tokens: {ergo/if: 100000000}}]
+  gemma-12b-large-muse-ergo-reasoning:
+    parent: gemma-12b-large-muse
+    stages: [{name: ergo-reasoning, tokens: {ergo/reasoning: 100000000}}]
+  gemma-12b-large-muse-maverick-if:
+    parent: gemma-12b-large-muse
+    stages: [{name: maverick-if, tokens: {maverick/if: 100000000}}]
+  gemma-12b-large-muse-maverick-reasoning:
+    parent: gemma-12b-large-muse
+    stages: [{name: maverick-reasoning, tokens: {maverick/reasoning: 100000000}}]
+  gemma-12b-beam-inkling-ergo-if:
+    parent: gemma-12b-beam-inkling
+    stages: [{name: ergo-if, tokens: {ergo/if: 100000000}}]
+  gemma-12b-beam-inkling-ergo-reasoning:
+    parent: gemma-12b-beam-inkling
+    stages: [{name: ergo-reasoning, tokens: {ergo/reasoning: 100000000}}]
+  gemma-12b-beam-inkling-maverick-if:
+    parent: gemma-12b-beam-inkling
+    stages: [{name: maverick-if, tokens: {maverick/if: 100000000}}]
+  gemma-12b-beam-inkling-maverick-reasoning:
+    parent: gemma-12b-beam-inkling
+    stages: [{name: maverick-reasoning, tokens: {maverick/reasoning: 100000000}}]
+controls:
+  - {model_id: google/gemma-4-12B-it, revision: 43c9d014b231474fa7212dbb48a762566c2b255d}
+  - {model_id: google/gemma-4-12B, revision: 1a2c7729392586f5ecddae8807ee2ef741eabb9a}

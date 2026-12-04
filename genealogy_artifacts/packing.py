@@ -301,6 +301,7 @@ def collate(
     preselect_labels=False,
     pin_memory=False,
     sliding_window=None,
+    sliding_block_size=None,
 ):
     """Flatten whole examples and preserve their attention boundaries."""
     rows = list(rows or ())
@@ -373,7 +374,7 @@ def collate(
                         "sliding_attention": packed_block_mask(
                             boundaries,
                             device,
-                            block_size,
+                            sliding_block_size or block_size,
                             pin_memory=pin_memory,
                             window=sliding_window,
                         ),

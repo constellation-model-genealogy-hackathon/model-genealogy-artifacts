@@ -1,0 +1,526 @@
+{
+  "node": {
+    "gpus": 4,
+    "gpu": "NVIDIA H200 (SM90)",
+    "weights": "BF16",
+    "optimizer": "ZeRO-3 CPU AdamW",
+    "torch": "2.14.1+cu130",
+    "flash_attn_4": "4.0.0b41",
+    "transformers_revision": "0c5e12f18a5ff5c93cb1ef755aebbd557e26e884",
+    "deepspeed": "0.20.0",
+    "liger": "0.8.5"
+  },
+  "students": {
+    "12B": {
+      "schema": {
+        "model_id": "google/gemma-4-12B-it",
+        "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+        "wrapper": "gemma4_unified",
+        "text_model": "Gemma4UnifiedForCausalLM",
+        "release_tensors": 677,
+        "text_tensors": 666,
+        "nontext_tensors": 11,
+        "trainable_elements": 11907350272,
+        "shapes_and_bf16": true,
+        "tied_embeddings": true,
+        "parameters": 618,
+        "persistent_buffers": 48
+      },
+      "sft": {
+        "updates": 6,
+        "peak_pack_tokens": 65536,
+        "peak_example_tokens": 49152,
+        "step_and_checkpoint_throughput": {
+          "input_tokens_per_second": 1997.9680936457535,
+          "step_and_checkpoint_seconds": 352.6142395569768,
+          "supervised_tokens_per_second": 995.3086422174691
+        },
+        "max_restart_seconds": 117.52613668501726,
+        "release_reference_by_rank": [
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          }
+        ],
+        "attention": {
+          "full_attention": {
+            "backend": "TRITON",
+            "block_size": [
+              128,
+              128
+            ],
+            "head_dim": 512,
+            "kv_heads": 1,
+            "query_heads": 16,
+            "window": null,
+            "fa4_rejection": "The pinned SM90 FA4 kernel rejects head dimensions above 256.",
+            "forward_kernels": [
+              "triton_tem_fused_flex_attention_0"
+            ],
+            "backward_kernels": [
+              "triton_per_fused_flex_attention_backward_0",
+              "triton_tem_fused_flex_attention_backward_1"
+            ]
+          },
+          "sliding_attention": {
+            "backend": "FLASH",
+            "block_size": [
+              128,
+              64
+            ],
+            "head_dim": 256,
+            "kv_heads": 8,
+            "query_heads": 16,
+            "window": 1024,
+            "forward_kernels": [
+              "kernel_cutlass_kernel_flash_attncuteflash_fwd_sm90FlashAttentionForwardSm90_object_at__tensor0000o21112102113_tensor0000o11101213_tensor0000o11101213_None_None_tensor0000o21112102113_tens_0"
+            ],
+            "backward_kernels": [
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_postprocessFlashAttentionBackwardPostprocess_object_at__tensorptrf32gmemalign16oi64div4i64div41_tensorptrbf16gmemalign16oi64div8i64div8i64div_0",
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_preprocessFlashAttentionBackwardPreprocess_object_at__tensorptrbf16gmemalign16oi64div81i64div8i64div8_tensorptrbf16gmemalign16oi64div81i64div_0",
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_sm90FlashAttentionBackwardSm90_object_at__tensor0000o11101213_tensor0000o11101213_tensor0000o11101213_None_None_None_tensor0000o11101213_tens_0"
+            ]
+          }
+        },
+        "final_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        },
+        "midpoint_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        },
+        "updates_by_step": [
+          {
+            "grad_norm": 14.21408462524414,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 670.7873106599865,
+            "loss": 0.0733957439661026,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 16.00090742111206,
+            "peak_reserved_GiB": 17.0390625,
+            "step": 1,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 326.5502679335969,
+            "train_seconds": 24.425029721984174,
+            "wall_seconds_before_checkpoint": 25.2031594029977
+          },
+          {
+            "grad_norm": 88.15589904785156,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 980.4082633342164,
+            "loss": 0.039817266166210175,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 16.00090742111206,
+            "peak_reserved_GiB": 17.0390625,
+            "step": 2,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 477.27882741416687,
+            "train_seconds": 16.71140545498929,
+            "wall_seconds_before_checkpoint": 16.946213966992218
+          },
+          {
+            "grad_norm": 3.8097567558288574,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 2768.6029437025904,
+            "loss": 0.026708262041211128,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 16.00090742111206,
+            "peak_reserved_GiB": 17.0390625,
+            "step": 3,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 1347.8013353864662,
+            "train_seconds": 5.917786093981704,
+            "wall_seconds_before_checkpoint": 5.9405855770164635
+          },
+          {
+            "grad_norm": 37.88200759887695,
+            "input_tokens": 131072,
+            "input_tokens_per_second": 4985.78478722981,
+            "loss": 0.03451915457844734,
+            "max_example_tokens": 24576,
+            "pack_tokens": 32768,
+            "peak_allocated_GiB": 36.96715784072876,
+            "peak_reserved_GiB": 37.734375,
+            "step": 4,
+            "supervised_tokens": 65320,
+            "supervised_tokens_per_second": 2484.6760734699337,
+            "train_seconds": 26.289141146990005,
+            "wall_seconds_before_checkpoint": 26.322039236983983
+          },
+          {
+            "grad_norm": 0.4251130223274231,
+            "input_tokens": 262144,
+            "input_tokens_per_second": 4269.3779349851775,
+            "loss": 0.001589313498698175,
+            "max_example_tokens": 49152,
+            "pack_tokens": 65536,
+            "peak_allocated_GiB": 64.03921127319336,
+            "peak_reserved_GiB": 65.390625,
+            "step": 5,
+            "supervised_tokens": 130856,
+            "supervised_tokens_per_second": 2131.171108476335,
+            "train_seconds": 61.400982530001784,
+            "wall_seconds_before_checkpoint": 61.439944999990985
+          },
+          {
+            "grad_norm": 0.25339046120643616,
+            "input_tokens": 262144,
+            "input_tokens_per_second": 4280.284448628087,
+            "loss": 0.001036620233207941,
+            "max_example_tokens": 49152,
+            "pack_tokens": 65536,
+            "peak_allocated_GiB": 64.03921127319336,
+            "peak_reserved_GiB": 65.390625,
+            "step": 6,
+            "supervised_tokens": 130856,
+            "supervised_tokens_per_second": 2136.6153786074715,
+            "train_seconds": 61.24452782198205,
+            "wall_seconds_before_checkpoint": 61.28225866399589
+          }
+        ]
+      },
+      "rl": {
+        "episodes": 16,
+        "generated_tokens": 8553,
+        "generated_tokens_per_second": 42.07179250549257,
+        "grad_norm": 7.023258686065674,
+        "mixed_reward_groups": 1,
+        "native_terminal_rewards": [
+          1.0,
+          1.0
+        ],
+        "policy_updates": 1,
+        "stop_reasons": {},
+        "tool_calls": {
+          "add_review": 2,
+          "edit_review": 8,
+          "get_reviews_for_product": 2,
+          "update_review_moderation_status": 3
+        },
+        "truncated": 14,
+        "export_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        }
+      },
+      "branch": {
+        "grad_norms": [
+          2.959481954574585,
+          248.73353576660156
+        ],
+        "from_parent_by_rank": [
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          }
+        ],
+        "midpoint_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        },
+        "final_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        }
+      },
+      "packed_vs_separate": {
+        "gemma_geometry": "12B",
+        "logit_max_abs": 0.0098876953125,
+        "loss_abs": 5.435943603515625e-05,
+        "gradient_max_abs": 0.001220703125,
+        "parameter_tensors": 27
+      }
+    },
+    "31B": {
+      "schema": {
+        "model_id": "google/gemma-4-31B-it",
+        "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+        "wrapper": "gemma4",
+        "text_model": "Gemma4ForCausalLM",
+        "release_tensors": 1188,
+        "text_tensors": 832,
+        "nontext_tensors": 356,
+        "trainable_elements": 30697345280,
+        "shapes_and_bf16": true,
+        "tied_embeddings": true,
+        "parameters": 772,
+        "persistent_buffers": 60
+      },
+      "sft": {
+        "updates": 6,
+        "peak_pack_tokens": 65536,
+        "peak_example_tokens": 49152,
+        "step_and_checkpoint_throughput": {
+          "input_tokens_per_second": 748.424608339455,
+          "step_and_checkpoint_seconds": 941.3266107899835,
+          "supervised_tokens_per_second": 372.83552379919024
+        },
+        "max_restart_seconds": 339.9936780699936,
+        "release_reference_by_rank": [
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          },
+          {
+            "comparison": "sharded load vs upstream HF",
+            "max_logit_error": 0.0,
+            "rms_logit_error": 0.0,
+            "positions": 8
+          }
+        ],
+        "attention": {
+          "full_attention": {
+            "backend": "TRITON",
+            "block_size": [
+              128,
+              128
+            ],
+            "head_dim": 512,
+            "kv_heads": 4,
+            "query_heads": 32,
+            "window": null,
+            "fa4_rejection": "The pinned SM90 FA4 kernel rejects head dimensions above 256.",
+            "forward_kernels": [
+              "triton_tem_fused_flex_attention_0"
+            ],
+            "backward_kernels": [
+              "triton_per_fused_flex_attention_backward_0",
+              "triton_tem_fused_flex_attention_backward_1"
+            ]
+          },
+          "sliding_attention": {
+            "backend": "FLASH",
+            "block_size": [
+              128,
+              64
+            ],
+            "head_dim": 256,
+            "kv_heads": 16,
+            "query_heads": 32,
+            "window": 1024,
+            "forward_kernels": [
+              "kernel_cutlass_kernel_flash_attncuteflash_fwd_sm90FlashAttentionForwardSm90_object_at__tensor0000o21112102113_tensor0000o11101213_tensor0000o11101213_None_None_tensor0000o21112102113_tens_0"
+            ],
+            "backward_kernels": [
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_postprocessFlashAttentionBackwardPostprocess_object_at__tensorptrf32gmemalign16oi64div4i64div41_tensorptrbf16gmemalign16oi64div8i64div8i64div_0",
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_preprocessFlashAttentionBackwardPreprocess_object_at__tensorptrbf16gmemalign16oi64div81i64div8i64div8_tensorptrbf16gmemalign16oi64div81i64div_0",
+              "kernel_cutlass_kernel_flash_attncuteflash_bwd_sm90FlashAttentionBackwardSm90_object_at__tensor0000o11101213_tensor0000o11101213_tensor0000o11101213_None_None_None_tensor0000o11101213_tens_0"
+            ]
+          }
+        },
+        "final_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        },
+        "midpoint_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        },
+        "updates_by_step": [
+          {
+            "grad_norm": 2421.411376953125,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 415.962401644333,
+            "loss": 0.06264306604862213,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 28.125760078430176,
+            "peak_reserved_GiB": 29.732421875,
+            "step": 1,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 202.49732150361328,
+            "train_seconds": 39.38817531400127,
+            "wall_seconds_before_checkpoint": 44.23918092501117
+          },
+          {
+            "grad_norm": 10.72504711151123,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 504.33253567566356,
+            "loss": 0.031466368585824966,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 28.125760078430176,
+            "peak_reserved_GiB": 29.732421875,
+            "step": 2,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 245.51735257257644,
+            "train_seconds": 32.48650214099325,
+            "wall_seconds_before_checkpoint": 32.666779015009524
+          },
+          {
+            "grad_norm": 156.0493621826172,
+            "input_tokens": 16384,
+            "input_tokens_per_second": 1216.0101459474956,
+            "loss": 0.25132614374160767,
+            "max_example_tokens": 3072,
+            "pack_tokens": 4096,
+            "peak_allocated_GiB": 28.125760078430176,
+            "peak_reserved_GiB": 29.732421875,
+            "step": 3,
+            "supervised_tokens": 7976,
+            "supervised_tokens_per_second": 591.9736892136978,
+            "train_seconds": 13.473571790993446,
+            "wall_seconds_before_checkpoint": 15.242211806995329
+          },
+          {
+            "grad_norm": 9.668088912963867,
+            "input_tokens": 131072,
+            "input_tokens_per_second": 2073.571469693796,
+            "loss": 0.010637911967933178,
+            "max_example_tokens": 24576,
+            "pack_tokens": 32768,
+            "peak_allocated_GiB": 66.02925252914429,
+            "peak_reserved_GiB": 67.4296875,
+            "step": 4,
+            "supervised_tokens": 65320,
+            "supervised_tokens_per_second": 1033.3685943633939,
+            "train_seconds": 63.21074624900939,
+            "wall_seconds_before_checkpoint": 67.86717111899634
+          },
+          {
+            "grad_norm": 1.509292721748352,
+            "input_tokens": 262144,
+            "input_tokens_per_second": 1674.7569866196295,
+            "loss": 0.0013070328859612346,
+            "max_example_tokens": 49152,
+            "pack_tokens": 65536,
+            "peak_allocated_GiB": 111.26683282852173,
+            "peak_reserved_GiB": 113.451171875,
+            "step": 5,
+            "supervised_tokens": 130856,
+            "supervised_tokens_per_second": 835.9985360759669,
+            "train_seconds": 156.52658988401527,
+            "wall_seconds_before_checkpoint": 164.15739156701602
+          },
+          {
+            "grad_norm": 0.24099178612232208,
+            "input_tokens": 262144,
+            "input_tokens_per_second": 1706.610411687836,
+            "loss": 0.00118433334864676,
+            "max_example_tokens": 49152,
+            "pack_tokens": 65536,
+            "peak_allocated_GiB": 111.26683282852173,
+            "peak_reserved_GiB": 113.451171875,
+            "step": 6,
+            "supervised_tokens": 130856,
+            "supervised_tokens_per_second": 851.8990021965922,
+            "train_seconds": 153.60506311498466,
+            "wall_seconds_before_checkpoint": 168.51123062099214
+          }
+        ]
+      },
+      "rl": {
+        "episodes": 16,
+        "generated_tokens": 19921,
+        "generated_tokens_per_second": 63.485795558728256,
+        "grad_norm": 4.880556106567383,
+        "mixed_reward_groups": 2,
+        "native_terminal_rewards": [
+          0.5714,
+          0.5714,
+          0.5714,
+          0.5,
+          0.6667,
+          0.5
+        ],
+        "policy_updates": 1,
+        "stop_reasons": {},
+        "tool_calls": {
+          "add_review": 4,
+          "assign_meal_to_patient": 3,
+          "edit_review": 4,
+          "get_meal_by_id": 11,
+          "get_meal_schedule_by_datetime": 6,
+          "get_meals_available_for_patient_at_datetime": 6,
+          "get_meals_by_allergen": 1,
+          "get_patient_by_id": 4,
+          "get_review_by_id": 1,
+          "get_reviews_for_product": 4,
+          "list_all_meals": 3,
+          "update_meal_allergen_info": 5,
+          "update_meal_properties": 4,
+          "update_meal_schedule_availability": 5,
+          "update_review_moderation_status": 14
+        },
+        "truncated": 10,
+        "export_reload": {
+          "positions": 8,
+          "vocabulary": 262144,
+          "maximum_error": 0.0
+        }
+      },
+      "packed_vs_separate": {
+        "gemma_geometry": "31B",
+        "logit_max_abs": 0.01220703125,
+        "loss_abs": 4.5299530029296875e-05,
+        "gradient_max_abs": 0.001071929931640625,
+        "parameter_tensors": 27
+      }
+    }
+  }
+}

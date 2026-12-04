@@ -20,11 +20,9 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-import requests
 import torch
 import torch.distributed as dist
 
-from .attention import fa4_runtime
 from .lora import base_identity
 from .posttrain import (
     aggregate,
@@ -57,11 +55,11 @@ from .posttrain_hybrid import (
     sync_file,
     verify_layout,
 )
-from .posttrain_recipe import source_schedule
-from .posttrain_rollouts import eos_ids, request_worker, rollout, sample
+from .posttrain_recipe import source_schedule, stage_draws
+from .posttrain_rollouts import environment_contracts, eos_ids, rollout, sample
 from .posttrain_updates import (
     group_advantages,
-    packed_sft_window,
+    packed_attention_runtime,
     rl_minibatches,
     rl_objective,
     rollout_statistics,
@@ -163,6 +161,27 @@ class Mesh:
         results = [None] * self.world if self.rank == 0 else None
         dist.gather_object(row, results, dst=0, group=self.control)
         return results
+
+
+def rollout_weight_context(engine, mesh, stage):
+    """Gather the live ZeRO weights once while HF generates an RL batch."""
+    if stage.get("rollout_backend", "transformers") != "gathered_transformers":
+        return nullcontext()
+    from deepspeed.runtime.zero.stage3 import unwrap_model_for_generation
+
+    def check_capacity():
+        required = sum(
+            p.ds_numel * p.element_size() for p in engine.module.parameters()
+        )
+        free, _ = torch.cuda.mem_get_info()
+        if free < required:
+            raise ValueError(
+                f"Gathered rollout needs {required} additional weight bytes per GPU, "
+                f"found {free}"
+            )
+
+    mesh.all(check_capacity)
+    return unwrap_model_for_generation(engine)
 
 
 class CollectiveRollouts:
@@ -297,10 +316,13 @@ def sft_plan(batch, spec, world):
     ]
     if not targets:
         raise ValueError("Supervised batch has no next-token labels")
+    longest_pack = max(
+        sum(len(row.tokens) for _, row in pack) for rank in local for pack in rank
+    )
     return (
         targets,
         counts,
-        {},
+        {"max_pack_tokens": longest_pack},
         sum(item["input_tokens"] for item in counts.values()),
     ), local
 
@@ -434,7 +456,8 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
         "policy_updates": len(losses),
         "update_tokens": update_tokens * len(losses),
         "sources": counts,
-        "stop_reasons": reasons,
+        "stop_reasons": reasons if rl else {},
+        **({} if rl else reasons),
         "backward_seconds": backward_seconds,
         "optimizer_seconds": optimizer_seconds,
     }
@@ -610,17 +633,7 @@ def export(path, mesh, engine, tokenizer, stage_report, provenance):
 
 def run_contract(recipe, world, recorded_workers=None):
     validate_source_counts(recipe.datasets)
-    workers = {}
-    if recorded_workers is not None:
-        workers = recorded_workers
-    else:
-        with requests.Session() as client:
-            client.trust_env = False
-            for source in recipe.datasets.values():
-                if source["kind"] == "envscaler" and source["url"] not in workers:
-                    workers[source["url"]] = request_worker(
-                        client, {"timeout": 15, **source}, "info"
-                    )
+    workers = environment_contracts(recipe.datasets, recorded_workers)
     packages = {
         item.metadata["Name"].lower(): item.version for item in metadata.distributions()
     }
@@ -800,7 +813,9 @@ def gpu_transient_bytes(model, world, bucket_elements):
     return largest, gpu_transient
 
 
-def preflight(source, config, path, mesh, *, needs_restore, committed_bytes):
+def preflight(
+    source, config, path, mesh, *, needs_restore, committed_bytes, extra_exports=0
+):
     zero = config["zero_optimization"]
     ratio = zero["offload_optimizer"]["ratio"]
 
@@ -830,7 +845,7 @@ def preflight(source, config, path, mesh, *, needs_restore, committed_bytes):
         # and room for serial native restore and CPU-side tensor/gather buffers.
         scratch = (
             max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes)
-            + mesh.world * 2 * total
+            + (1 + extra_exports) * mesh.world * 2 * total
         )
         host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
         gpu_floor = gpu_bytes + gpu_transient
@@ -904,23 +919,29 @@ def clear_uncommitted(path, state, recipe):
         for folder in path.glob(f".{stage['name']}-????????"):
             if (folder / "output").is_dir():
                 shutil.rmtree(folder)
+        for step in stage.get("export_at", ()):
+            directory = path / "intermediate-checkpoints" / stage["name"]
+            for folder in directory.glob(f".step-{step:06d}-????????"):
+                if (folder / "output").is_dir():
+                    shutil.rmtree(folder)
 
 
 def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     import deepspeed
 
     started = perf_counter()
+    attention_runtime = None
     if any(stage["kind"] == "sft" for stage in recipe.stages) or any(
         recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations
     ):
         from transformers import AutoConfig
 
-        packed_sft_window(
+        attention_runtime = packed_attention_runtime(
             AutoConfig.from_pretrained(
                 recipe.model["checkpoint"], local_files_only=True
-            )
+            ),
+            torch.device("cuda", torch.cuda.current_device()),
         )
-        fa4_runtime(torch.device("cuda", torch.cuda.current_device()))
     deepspeed.init_distributed(dist_backend="nccl")
     pointer = path / "resume-zero3.json"
     owner = path / ".zero3-run.json"
@@ -1067,12 +1088,20 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     f"Stage export content differs from the resume pointer: {source}"
                 )
         config = engine_config(stage, mesh.world, optimizer_placement)
+        milestone_dir = path / "intermediate-checkpoints" / name
+        milestones = stage.get("export_at", ())
         layout, resources = preflight(
             source,
             config,
             path,
             mesh,
             needs_restore=bool(start or state.get("initial_save")),
+            extra_exports=mesh.root(
+                lambda: sum(
+                    step >= start and not (milestone_dir / f"step-{step:06d}").exists()
+                    for step in milestones
+                )
+            ),
             committed_bytes=mesh.root(
                 lambda: sum(
                     receipt["bytes"]
@@ -1081,6 +1110,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             ),
         )
         stage_report.setdefault("preflight", resources)
+        if stage["kind"] == "sft":
+            stage_report.setdefault("packed_attention", attention_runtime)
         model = load_sharded(
             source,
             config,
@@ -1178,9 +1209,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             batches = None
             if not pending_export:
                 schedule = (
-                    source_schedule(
-                        stage["mix"], stage["steps"] * stage["batch_size"], stage_seed
-                    )
+                    source_schedule(stage["mix"], stage_draws(stage), stage_seed)
                     if mesh.rank == 0
                     else None
                 )
@@ -1197,6 +1226,25 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     else None
                 )
             for step in range(start, stage["steps"]):
+                if step in milestones:
+                    destination = milestone_dir / f"step-{step:06d}"
+                    provenance = {"recipe": recipe.digest, "tag": state["tag"]}
+                    fingerprint = mesh.root(
+                        committed_export, destination, stage_report, provenance
+                    )
+                    if fingerprint is None:
+                        fingerprint = export(
+                            destination,
+                            mesh,
+                            engine,
+                            tokenizer,
+                            stage_report,
+                            provenance,
+                        )
+                    report.setdefault("intermediate_exports", {})[
+                        str(destination.relative_to(path))
+                    ] = fingerprint
+                    mesh.root(publish_progress, path, state)
                 torch.cuda.reset_peak_memory_stats()
                 step_start = perf_counter()
                 batch = next(batches) if mesh.rank == 0 else None
@@ -1227,7 +1275,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         nonlocal planned
                         planned = roll()
 
-                    sampler.serve(plan_on_root)
+                    with rollout_weight_context(engine, mesh, stage):
+                        sampler.serve(plan_on_root)
                     planner = lambda: planned  # noqa: E731
                     elapsed = perf_counter() - began
                     metrics.update(
@@ -1269,6 +1318,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 record["step_seconds_before_checkpoint"] = perf_counter() - step_start
                 if (
                     due
+                    or step + 1 in milestones
                     or step + 1 == stage["steps"]
                     or interval
                     and (step + 1) % interval == 0

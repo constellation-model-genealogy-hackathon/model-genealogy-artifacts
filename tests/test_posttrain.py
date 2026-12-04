@@ -824,7 +824,13 @@ def test_resume_from_interrupted_stage_keeps_weight_and_optimizer_state(
     settings = "checkpoint: tiny"
     if method != "full":
         settings += f", lora: {{r: 2, init: {method}}}"
-    parsed = read_posttrain_recipe(sft_recipe(tmp_path, settings))
+    recipe_path = sft_recipe(tmp_path, settings)
+    recipe_path.write_text(
+        recipe_path.read_text().replace(
+            "checkpoint_every: 1", "checkpoint_every: 1, export_at: [2]"
+        )
+    )
+    parsed = read_posttrain_recipe(recipe_path)
     reference = run(parsed, tmp_path / "reference", device="cpu")
     update = posttrain.update_sft
     calls = 0
@@ -865,6 +871,14 @@ def test_resume_from_interrupted_stage_keeps_weight_and_optimizer_state(
         "epochs": 2.5,
         "draws_remaining": 3,
     }
+    milestone = (
+        Path("intermediate-checkpoints") / parsed.stages[0]["name"] / "step-000002"
+    )
+    for directory in ("reference", "interrupted"):
+        report = json.loads(
+            (tmp_path / directory / milestone / "report.json").read_text()
+        )
+        assert len(report["steps"]) == 2
     assert reference == actual
     filename = "model.safetensors" if method == "full" else "adapter_model.safetensors"
     left = tmp_path / "reference/supervised" / filename

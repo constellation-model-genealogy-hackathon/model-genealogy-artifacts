@@ -17,7 +17,12 @@ import pyarrow.parquet as pq
 
 from .frozen import AGENTIC_APPROVAL_PREFIX, checked_dataset, frozen_rows, frozen_shards
 from .math_scoring import final_box, grade_math, integer_grade
-from .posttrain_recipe import SFT_KINDS, source_schedule, validate_reasoning_task
+from .posttrain_recipe import (
+    SFT_KINDS,
+    source_schedule,
+    stage_draws,
+    validate_reasoning_task,
+)
 from .recipe import checksum, identity, read_json, require_approval
 from .tokenization import IGNORE, conversation
 
@@ -210,12 +215,19 @@ def check_source_count(name, source, observed):
 
 def validate_source_counts(datasets):
     for name, source in datasets.items():
+        if source["kind"] == "envscaler" and "manifest_sha256" in source:
+            source_identity(source)
         if "num_samples" in source:
             check_source_count(name, source, source_count(source))
 
 
 def frozen_manifest(source, *, evaluation=False):
     path = Path(source["path"])
+    if (
+        "manifest_sha256" in source
+        and checksum(path / "dataset.json") != source["manifest_sha256"]
+    ):
+        raise ValueError(f"Frozen dataset manifest checksum mismatch: {path}")
     report = checked_dataset(path)
     approval = source["approved_recipe_sha256"]
     require_approval(report["recipe_sha256"], approval)
@@ -296,7 +308,9 @@ def iter_sft(
         if kind in {"frozen", "frozen_text"}
         else raw_rows(source["path"])
     )
-    template = tokenizer.get_chat_template() if kind == "frozen_text" else ""
+    template = (
+        tokenizer.get_chat_template() if kind in {"frozen_text", "sft_jsonl"} else ""
+    )
     gemma_thinking = "<|channel>thought" in template and "reasoning_content" in template
     tokenizer_size = len(tokenizer)
     input_width = min(tokenizer_size, vocab["input"]) if vocab else tokenizer_size
@@ -541,7 +555,10 @@ def source_identity(source):
         path = Path(source["path"])
     else:
         return identity(source)
-    return checksum(path)
+    digest = checksum(path)
+    if "manifest_sha256" in source and digest != source["manifest_sha256"]:
+        raise ValueError(f"Dataset manifest checksum mismatch: {path}")
+    return digest
 
 
 def load_source(
@@ -607,20 +624,51 @@ def shuffled_indices(length, seed):
         yield from indices
 
 
+def source_indices(length, seed, name):
+    return shuffled_indices(length, hashlib.sha256(f"{seed}:{name}".encode()).digest())
+
+
+def last_targets(row, keep):
+    """Keep the final supervised positions and preserve all input tokens."""
+    labels = array("i", row.labels)
+    remove = sum(label != IGNORE for label in labels) - keep
+    if remove < 0:
+        raise ValueError("Final draw exceeds supervised positions")
+    for i, label in enumerate(labels):
+        if not remove:
+            break
+        if label != IGNORE:
+            labels[i] = IGNORE
+            remove -= 1
+    return Example(row.key, row.tokens, labels)
+
+
 def stage_batches(stage, datasets, seed, start=0, *, schedule=None):
-    width = stage["batch_size"]
     if schedule is None:
-        schedule = source_schedule(stage["mix"], stage["steps"] * width, seed)
+        schedule = source_schedule(stage["mix"], stage_draws(stage), seed)
     streams = {
-        name: shuffled_indices(
-            len(datasets[name]), hashlib.sha256(f"{seed}:{name}".encode()).digest()
-        )
-        for name in stage["mix"]
+        name: source_indices(len(datasets[name]), seed, name) for name in stage["mix"]
     }
-    for name in schedule[: start * width]:
+    limits = stage.get("final_draw_targets", {})
+    last = {}
+    if limits:
+        for i, name in enumerate(schedule):
+            if name in limits:
+                last[name] = i
+    offset = stage_draws(stage, start)
+    for name in schedule[:offset]:
         next(streams[name])
-    for offset in range(start * width, len(schedule), width):
-        yield [
-            (name, datasets[name][next(streams[name])])
-            for name in schedule[offset : offset + width]
-        ]
+    for step in range(start, stage["steps"]):
+        width = (
+            stage["batch_sizes"][step]
+            if "batch_sizes" in stage
+            else stage["batch_size"]
+        )
+        batch = []
+        for i, name in enumerate(schedule[offset : offset + width], offset):
+            row = datasets[name][next(streams[name])]
+            if last.get(name) == i:
+                row = last_targets(row, limits[name])
+            batch.append((name, row))
+        yield batch
+        offset += width

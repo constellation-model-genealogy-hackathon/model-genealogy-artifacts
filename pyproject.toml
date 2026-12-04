@@ -51,6 +51,7 @@ include = ["genealogy_artifacts*"]
 genealogy_artifacts = ["fused_cpu_adam.cpp", "adam_moment_codec.cpp"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.ruff.lint]

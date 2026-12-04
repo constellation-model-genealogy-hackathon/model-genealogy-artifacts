@@ -1,4 +1,4 @@
-"""Supervised-position fused linear cross-entropy for the Apertus text model."""
+"""Supervised-position fused linear cross-entropy for dense text LM heads."""
 
 from types import MethodType
 
@@ -13,21 +13,29 @@ def patch_fused_loss(model, kernel=None, *, chunk_multiplier=1):
             liger_fused_linear_cross_entropy,
         )
 
-        def kernel(weight, hidden, targets, *, bias):
+        def kernel(weight, hidden, targets, *, bias, softcap=None):
             return liger_fused_linear_cross_entropy(
                 hidden,
                 weight,
                 targets,
                 bias=bias,
+                softcap=softcap,
                 reduction="sum",
                 chunk_mem_const=chunk_multiplier,
             )
 
     config = model.config
+    softcap = getattr(config, "final_logit_softcapping", None)
     if (
         getattr(config, "logit_scale", None) not in (1.0, None)
         or getattr(config, "output_multiplier", None) not in (1.0, None)
-        or getattr(config, "final_logit_softcapping", None) is not None
+        or (
+            softcap is not None
+            and (
+                config.model_type not in {"gemma4_text", "gemma4_unified_text"}
+                or softcap <= 0
+            )
+        )
         or getattr(config, "output_router_logits", False)
     ):
         raise ValueError("Fused loss requires an unscaled dense language model head")
@@ -73,7 +81,10 @@ def patch_fused_loss(model, kernel=None, *, chunk_multiplier=1):
             # storage can be reclaimed before allocating logits.
             del features
             with record_function("distill.fused_linear_cross_entropy"):
-                total = kernel(weight, hidden, loss_targets, bias=bias).float()
+                options = {"softcap": softcap} if softcap is not None else {}
+                total = kernel(
+                    weight, hidden, loss_targets, bias=bias, **options
+                ).float()
         else:
             # Preserve gradients on a rank padding the final global batch.
             total = features[0, 0, 0].float() * 0 + weight[0, 0].float() * 0

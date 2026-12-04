@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 
-import requests
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -40,9 +39,10 @@ from .posttrain_recipe import (
     SFT_KINDS,
     read_posttrain_recipe,
     source_schedule,
+    stage_draws,
     validate_backend,
 )
-from .posttrain_rollouts import request_worker, rollout
+from .posttrain_rollouts import environment_contracts, rollout
 from .posttrain_updates import (
     packed_sft_window,
     schedule_lr,
@@ -300,7 +300,7 @@ def export_stage(path, model, tokenizer, recipe, contract, stage, stage_report):
 
 def log_stage_quotas(stage, sources, schedule, start, *, resumed):
     counts = Counter(schedule)
-    consumed = Counter(schedule[: start * stage["batch_size"]])
+    consumed = Counter(schedule[: stage_draws(stage, start)])
     quotas = {}
     for name in stage["mix"]:
         rows, draws = len(sources[name]), counts[name]
@@ -352,14 +352,7 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
             )
         )
         fa4_runtime(device)
-    worker_contract = {}
-    with requests.Session() as client:
-        client.trust_env = False
-        for source in recipe.datasets.values():
-            if source["kind"] == "envscaler" and source["url"] not in worker_contract:
-                worker_contract[source["url"]] = request_worker(
-                    client, {"timeout": 15, **source}, "info"
-                )
+    worker_contract = environment_contracts(recipe.datasets)
     installed = {}
     for package in (
         "torch",
@@ -464,9 +457,7 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
         name = stage["name"]
         start = step_cursor if i == stage_cursor else 0
         stage_seed = recipe.seed + i
-        schedule = source_schedule(
-            stage["mix"], stage["steps"] * stage["batch_size"], stage_seed
-        )
+        schedule = source_schedule(stage["mix"], stage_draws(stage), stage_seed)
         log_stage_quotas(stage, sources, schedule, start, resumed=resume)
         stage_report = report["stages"].setdefault(
             name, {"kind": stage["kind"], "steps": []}
@@ -480,6 +471,16 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
         for step, batch in enumerate(
             stage_batches(stage, sources, stage_seed, start, schedule=schedule), start
         ):
+            if step in stage.get("export_at", ()):
+                export_stage(
+                    path / "intermediate-checkpoints" / name / f"step-{step:06d}",
+                    model,
+                    tokenizer,
+                    recipe,
+                    contract,
+                    name,
+                    stage_report,
+                )
             lr = schedule_lr(stage, step)
             for group in optimizer.param_groups:
                 group["lr"] = lr
@@ -510,9 +511,13 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
                     sources,
                     phase=f"{name}/{step_number}",
                 )
-            if evaluation_due or (
-                stage["checkpoint_every"]
-                and step_number % stage["checkpoint_every"] == 0
+            if (
+                evaluation_due
+                or step_number in stage.get("export_at", ())
+                or (
+                    stage["checkpoint_every"]
+                    and step_number % stage["checkpoint_every"] == 0
+                )
             ):
                 save_state(
                     checkpoint,

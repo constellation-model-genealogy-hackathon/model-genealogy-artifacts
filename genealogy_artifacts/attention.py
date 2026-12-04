@@ -1,4 +1,4 @@
-"""Attention backends for packed Apertus SFT."""
+"""Compiled FlexAttention backends for packed text SFT."""
 
 from functools import cache
 from importlib.metadata import version
@@ -120,11 +120,27 @@ def packed_block_mask(boundaries, device, block_size, *, pin_memory=False, windo
 
 
 @cache
-def compiled_fa4():
+def compiled_fa4(backend="FLASH", *, probe=False):
+    """Give the synthetic preflight and the trainer independent Dynamo caches."""
     import torch
     from torch.nn.attention.flex_attention import AuxRequest, flex_attention
 
-    @torch.compile(backend="inductor", fullgraph=True, dynamic=True)
+    options = {"BACKEND": backend}
+    if backend == "TRITON":
+        # Wide Gemma heads need smaller tiles to fit backward in shared memory.
+        options.update(
+            fwd_BLOCK_M=32,
+            fwd_BLOCK_N=32,
+            bwd_BLOCK_M1=16,
+            bwd_BLOCK_N1=32,
+            bwd_BLOCK_M2=32,
+            bwd_BLOCK_N2=16,
+            num_stages=1,
+        )
+
+    @torch.compile(
+        backend="inductor", fullgraph=True, dynamic=True, isolate_recompiles=True
+    )
     def flash(query, key, value, block_mask, scale, enable_gqa, return_lse):
         if not torch.compiler.is_compiling():
             raise RuntimeError("flex_fa4 requires torch.compile with Inductor enabled")
@@ -135,11 +151,93 @@ def compiled_fa4():
             block_mask=block_mask,
             scale=scale,
             enable_gqa=enable_gqa,
-            kernel_options={"BACKEND": "FLASH"},
+            kernel_options=options,
             return_aux=AuxRequest(lse=True) if return_lse else None,
         )
 
     return flash
+
+
+@cache
+def probe_gemma_layer(device, heads, kv_heads, width, window):
+    """Select a packed training kernel on this rank, including GQA backward."""
+    import torch
+
+    tile = tuple(fa4_runtime(device)["block_size"])
+    if width == 256 and torch.cuda.get_device_capability(device)[0] == 9:
+        # On SM90 the sparse hd256 backward kernel requires a 64-column tile.
+        tile = (128, 64)
+    # Deliberately cross a window and an unaligned example boundary in a small
+    # reference. Only the probe constructs a dense mask, capped at 199 tokens.
+    boundaries = (0, 137, 199)
+    length = boundaries[-1]
+    probe_window = min(window, 79) if window else None
+    with torch.inference_mode(False), torch.enable_grad():
+        generator = torch.Generator(device=device).manual_seed(1729)
+        mask = packed_block_mask(boundaries, device, tile, window=probe_window)
+
+        def inputs(nheads):
+            x = torch.randn(
+                1,
+                nheads,
+                length,
+                width,
+                device=device,
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+            return x.transpose(1, 2).contiguous().transpose(1, 2).requires_grad_()
+
+        q, k, v = inputs(heads), inputs(kv_heads), inputs(kv_heads)
+        # Gemma uses unit scale on its normalized Q/K. Probe normalized-magnitude
+        # scores without saturating the reference softmax.
+        q = (q * width**-0.5).detach().requires_grad_()
+        grad = inputs(heads).detach() * width**-0.5
+        t = torch.arange(length, device=device)
+        allowed = (t[:, None] >= t) & (
+            (t[:, None] < boundaries[1]) == (t < boundaries[1])
+        )
+        if probe_window:
+            allowed &= t[:, None] - t < probe_window
+        keys = k.float().repeat_interleave(heads // kv_heads, dim=1)
+        values = v.float().repeat_interleave(heads // kv_heads, dim=1)
+        scores = (q.float() @ keys.transpose(-1, -2)).masked_fill(~allowed, -torch.inf)
+        ref = scores.softmax(-1) @ values
+        refs = torch.autograd.grad(ref, (q, k, v), grad.float())
+        failures = {}
+        for backend in ("FLASH", "TRITON"):
+            try:
+                result = compiled_fa4(backend, probe=True)(
+                    q, k, v, mask, 1.0, heads != kv_heads, False
+                )
+                grads = torch.autograd.grad(result, (q, k, v), grad)
+                torch.testing.assert_close(result.float(), ref, atol=0.025, rtol=0.025)
+                for actual, expected in zip(grads, refs, strict=True):
+                    torch.testing.assert_close(actual, expected, atol=0.012, rtol=0.04)
+                    relative_rms = (
+                        actual.float() - expected.float()
+                    ).norm() / expected.float().norm()
+                    if not relative_rms < 0.025:
+                        raise ValueError(
+                            f"Relative gradient RMS error {relative_rms.item()}"
+                        )
+            except torch.OutOfMemoryError:
+                raise
+            except Exception as error:
+                failures[backend] = f"{type(error).__name__}: {error}"[:1500]
+                continue
+            return {
+                "backend": backend,
+                "head_dim": width,
+                "query_heads": heads,
+                "kv_heads": kv_heads,
+                "window": window,
+                "block_size": list(tile),
+                "rejected": failures,
+            }
+    raise ValueError(
+        f"No qualified packed backend for Gemma head_dim={width}: {failures}"
+    )
 
 
 def flex_fa4_forward(
@@ -175,8 +273,14 @@ def flex_fa4_forward(
         return (output + zero).transpose(1, 2).contiguous(), None
     if not isinstance(attention_mask, BlockMask):
         raise ValueError("flex_fa4 requires a packed BlockMask")
-    with torch.autograd.profiler.record_function("distill.flex_fa4_attention"):
-        output = compiled_fa4()(
+    backend = getattr(module, "_packed_backend", "FLASH")
+    scope = (
+        "distill.flex_fa4_attention"
+        if backend == "FLASH"
+        else "distill.flex_triton_attention"
+    )
+    with torch.autograd.profiler.record_function(scope):
+        output = compiled_fa4(backend)(
             query,
             key,
             value,

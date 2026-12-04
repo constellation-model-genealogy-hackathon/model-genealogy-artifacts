@@ -1,11 +1,11 @@
 # Packed SFT with FlashAttention-4
 
-`--attention flex_fa4` selects FlexAttention with Inductor and
-`BACKEND="FLASH"`. The trainer reports the requested CuTeDSL backend and
-checks the runtime on each rank before loading the model. CUDA SFT
-uses this backend exclusively.
-Hopper uses 128 × 128 sparse tiles. Datacenter Blackwell uses 256 × 128
-tiles. Each data-parallel rank runs a complete flattened pack.
+`--attention flex_fa4` selects compiled FlexAttention for CUDA SFT.
+Apertus, Llama and GPT-OSS use `BACKEND="FLASH"`. Gemma selects a backend
+for each attention geometry by running packed BF16 forward and Q/K/V backward
+on each rank before loading the model. The default sparse tiles are 128 × 128
+on Hopper and 256 × 128 on datacenter Blackwell. Each data-parallel rank
+runs a complete flattened pack.
 
 The block mask contains separate full and partial tile lists in both
 directions. The mask for partial tiles checks that the key is between the
@@ -34,11 +34,15 @@ as Apertus. Install the `fa4` and `fused-loss` extras for CUDA posttraining.
   recomputation. ZeRO-3 requires a local BF16 checkpoint.
   [20B config](https://huggingface.co/openai/gpt-oss-20b/blob/main/config.json)
   · [120B config](https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json)
-- **Gemma 4 12B and 31B** use 512-wide global attention heads. The pinned
-  packed FlexAttention/FA4 training kernels lack that Q/K/V shape, so
-  SFT rejects these models at preflight.
-  [12B config](https://huggingface.co/google/gemma-4-12B/blob/main/config.json)
-  · [31B config](https://huggingface.co/google/gemma-4-31B/blob/main/config.json)
+- **Gemma 4 12B IT and 31B IT** load the released BF16 text tensors directly
+  from a local snapshot. On H200, sliding attention uses FA4 with 128 × 64
+  sparse tiles and a 1,024-token window. Global attention uses FlexAttention's
+  Triton backend with 128 × 128 sparse tiles. The pinned CuTeDSL backend
+  rejects 512-wide Q/K/V on SM90. Each backend must match a bounded FP32
+  reference, including GQA gradients, before use. If both probes fail, SFT
+  stops at preflight. Stage reports record the choice and failed probe for
+  each geometry. [12B IT checkpoint](https://huggingface.co/google/gemma-4-12B-it/tree/43c9d014b231474fa7212dbb48a762566c2b255d)
+  · [31B IT checkpoint](https://huggingface.co/google/gemma-4-31B-it/tree/842da3794eaa0b77d5f08bae87a17459d91ff475)
 
 H100 verification uses reduced, randomly initialized models with the
 production Llama and GPT-OSS attention head shapes. The tests compare
@@ -48,6 +52,229 @@ The ZeRO-3 CLI completed the Llama fixture and passed the GPT-OSS
 stage, export, and checkpoint-resume integration test.
 
 ## Reproduction
+
+### Gemma text distillation
+
+Use the existing single-node `posttrain --backend zero3` entry point with a
+bound recipe and the pinned local checkpoint. The 12B snapshot stores 618
+trainable tensors and 48 persistent layer buffers in its text backbone. The
+31B snapshot stores 772 trainable tensors and 60 persistent buffers. The
+loader maps the released `model.language_model.*` names to the causal LM,
+ties its input and output weights, and validates every text tensor's shape
+and dtype as it streams into the partitions. Portable stage exports use
+the Transformers text config and include the tokenizer and generation config.
+The original decoder applies RoPE, Q/K normalization, global K=V projection,
+and unit attention scaling. Fused cross-entropy applies the configured final
+logit soft-cap of 30. Selected GRPO log probabilities use the same capped LM
+forward as generation.
+
+#### Four-H200 qualification
+
+The node had four NVLink-connected H200s and used BF16 model weights with
+ZeRO-3 CPU AdamW. Torch was 2.14.1+cu130, FlashAttention-4 was 4.0.0b41,
+DeepSpeed was 0.20.0, and Liger was 0.8.5. Transformers was the locked
+Swiss AI revision `0c5e12f18a5ff5c93cb1ef755aebbd557e26e884`. On both
+released head geometries, CUDA profiling captured CuTeDSL SM90 flash forward
+and backward on sliding layers and Triton FlexAttention forward and backward
+on global layers. CuTeDSL on this SM90 build rejects head dimensions above
+256. The sliding window is 1,024 tokens in both releases.
+
+Each update used four packs of two independently rendered examples. The
+longer example used three quarters of its pack, including 49,152 positions
+at the 65,536-token pack limit. Rates below cover forward, backward, and
+the optimizer for the whole node. Peak memory is the maximum on one rank
+during that update. Steps 3 and 6 repeat a pack length with warm kernels.
+Step 4 is the single 32,768-token measurement. The metrics command
+reconstructs each rank's pack from the trainer's recorded sample IDs and
+checks both token counts before calculating rates.
+
+| Student | Pack tokens per GPU | Input tokens/s | Supervised tokens/s | Peak allocated GiB | Peak reserved GiB |
+|---|---:|---:|---:|---:|---:|
+| 12B | 4,096 | 2,769 | 1,348 | 16.0 | 17.0 |
+| 12B | 32,768 | 4,986 | 2,485 | 37.0 | 37.7 |
+| 12B | 65,536 | 4,280 | 2,137 | 64.0 | 65.4 |
+| 31B | 4,096 | 1,216 | 592 | 28.1 | 29.7 |
+| 31B | 32,768 | 2,074 | 1,033 | 66.0 | 67.4 |
+| 31B | 65,536 | 1,707 | 852 | 111.3 | 113.5 |
+
+Both releases completed six optimizer updates and an independent-process
+restart at update one. Before training, all four ranks matched the released
+multimodal Transformers reference exactly on eight positions across all 262,144
+logits per position. Both midpoint and final portable exports independently reproduced their
+live post-update logits exactly. Including timed training steps and native
+checkpoint saves, 12B averaged 1,998 input and 995 supervised tokens/s over
+352.6 seconds. The corresponding 31B rates were 748 and 373 over 941.3 seconds.
+The slowest rank took 117.5 seconds to restore 12B and 340.0 seconds to restore
+31B. The fresh-run preflight required 240 GB host RAM and 333 GB scratch for
+12B, and 617 GB host RAM and 860 GB scratch for 31B. During checkpointing,
+the node-wide cgroup peak, including file cache, reached 1.47 TB; the node
+recorded zero cgroup OOM kills.
+
+On the small dual-layer fixtures, the maximum absolute differences between
+packed and separate-example logits were 0.00989 for 12B geometry and 0.01221
+for 31B geometry. Absolute mean-loss differences were 0.0000544 and 0.0000453.
+Maximum absolute differences across all 27 parameter gradients were 0.00122
+and 0.00107, respectively.
+
+The 12B branch started a fresh optimizer from the trained 12B parent. The
+parent reload matched on every rank. Both 2,048-token branch updates had
+nonzero gradient norms (2.96 and 248.73). Its halfway and final exports
+changed from the parent and reloaded exactly against their live probe logits.
+
+The 12B EnvScaler smoke executed 15 review tool calls and two successful
+native terminal calls across 16 episodes. Both terminal rewards were 1. The
+other 14 episodes reached the smoke limit. One of two prompt groups had reward
+variance. The trainer made one GRPO update with gradient norm 7.0233, and the
+export reloaded with zero maximum probe-logit error. The rollout generated
+8,553 tokens in 203.3 seconds, including native worker interactions.
+
+The 31B smoke executed 75 review and meal-management tool calls. Six of 16 episodes
+returned native terminal rewards (0.5, 0.5714, or 0.6667). Ten hit the smoke
+limit. Both prompt groups had reward variance. Its single GRPO update had
+gradient norm 4.8806, and the export matched the live post-update logits after
+an independent reload. It generated 19,921 tokens in 313.8 seconds. The
+approved EnvScaler interface asks for a JSON action. Some sampled Gemma
+responses used Gemma's special tool-call envelope and triggered the existing
+invalid-action response. These are optimizer and integration checks. The full
+64-update continuation and held-out task performance require separate runs.
+
+The local suite passed 307 tests with 38 skips. H200 checks covered both Gemma
+geometries and 22 existing packed-kernel tests. Reduced Apertus, Llama and
+GPT-OSS models also completed ZeRO-3 integration checks. The [qualification report](gemma-4-qualification.json) records the per-update
+throughput and memory, observed CUDA kernels, per-rank loader comparisons,
+export and restart checks, and native GRPO metrics. The disposable qualification
+weights were deleted after verification.
+
+#### Commands
+
+For a production run, the data owner supplies the reviewed freeze binding.
+The binder verifies the frozen source and tokenizer checksums, binds the
+approved supervised-token targets, and writes the native trainer recipe.
+For example, this binds one of the 12B parents.
+
+```bash
+.venv/bin/python scripts/bind_distillation_sft.py configs/distillation/gemma-4-12b-it.yaml \
+  gemma-12b-large-muse "$REVIEWED_FREEZE_BINDING" "$BOUND_RECIPE"
+```
+
+The normal SFT entry point takes the bound recipe and a stage output directory.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m genealogy_artifacts.posttrain \
+  "$BOUND_RECIPE" --backend zero3 --optimizer-placement cpu --device cuda --out "$RUN"
+```
+
+These commands exercise the trainer with a separate synthetic qualification
+recipe. Each GPU packs two independent examples per update. The asserted
+pack lengths include the separately rendered assistant masks.
+
+```bash
+uv sync --locked --python 3.11 --extra zero3 --extra fused-loss --extra fa4
+export PATH="$PWD/.venv/bin:$PATH" CUDA_HOME=/usr/local/cuda
+export PYTORCH_ALLOC_CONF=expandable_segments:True TOKENIZERS_PARALLELISM=false
+Q=scripts/qualify_gemma_sft.py
+python -m pytest -q tests/test_gemma_weights.py tests/test_flex_fa4.py
+
+for size in 12B 31B; do
+  case "$size" in
+    12B) revision=43c9d014b231474fa7212dbb48a762566c2b255d ;;
+    31B) revision=842da3794eaa0b77d5f08bae87a17459d91ff475 ;;
+  esac
+  source_dir="$PWD/outputs/gemma/$size/source"
+  work="$PWD/outputs/gemma/$size"
+  hf download "google/gemma-4-$size-it" --revision "$revision" --local-dir "$source_dir" \
+    --include '*.json' '*.jinja' '*.safetensors'
+  python "$Q" reference "$source_dir" "$work/upstream.pt"
+  python "$Q" kernels "$source_dir" "$work/kernel-names.json"
+  python "$Q" fixture "$source_dir" "$work/fixture" --ranks 4 \
+    --packs 4096 4096 4096 32768 65536 65536 --checkpoint-every 0 --export-at 3
+  torchrun --standalone --nproc-per-node=4 "$Q" train "$work/fixture/sft.yaml" \
+    "$work/run" --reference "$work/upstream.pt" --stop-at 1
+  torchrun --standalone --nproc-per-node=4 "$Q" train "$work/fixture/sft.yaml" \
+    "$work/run" --reference "$work/upstream.pt" --resume
+  python "$Q" reference "$work/run/trained" "$work/reloaded.pt" \
+    --compare "$work/run/trained-logits.pt"
+  python "$Q" reference "$work/run/intermediate-checkpoints/trained/step-000003" "$work/half.pt" \
+    --compare "$work/run/step-000003-logits.pt"
+  python "$Q" metrics "$work/fixture/sft.yaml" "$work/run/report.json" --out "$work/throughput.json"
+done
+```
+
+The first process exits after the trainer commits update one. The second
+restores the native checkpoint, runs the remaining updates, and writes the
+halfway and final portable exports. The verification wrapper compares the
+live engine to an independent Transformers load before training and captures
+post-update logits before each export. Per-update timing, actual pack length,
+token counts and rank memory peaks are in `run/report.json`.
+
+For the 12B parent-to-branch check, initialize a fresh optimizer from the
+parent's final portable export. Retain a midpoint inside the two-update branch
+and compare its final live logits with a separate Transformers reload.
+
+```bash
+work="$PWD/outputs/gemma/12B"
+parent="$work/run/trained"
+python "$Q" fixture "$parent" "$work/branch-fixture" --ranks 4 --packs 2048 2048 --export-at 1
+torchrun --standalone --nproc-per-node=4 "$Q" train "$work/branch-fixture/sft.yaml" \
+  "$work/branch" --reference "$work/reloaded.pt"
+python "$Q" reference "$work/branch/trained" "$work/branch.pt" --compare "$work/branch/trained-logits.pt"
+python "$Q" reference "$work/branch/intermediate-checkpoints/trained/step-000001" "$work/branch-mid.pt" \
+  --compare "$work/branch/step-000001-logits.pt"
+```
+
+The EnvScaler smoke uses the approved RL manifest and matching native
+worker. On the Docker host, start the pinned worker in a separate terminal.
+The approved image ID is
+`sha256:518a9a8f753b41c2d9da48ad4132dcffc146c774c8c3e7ec8b1b38324988bac6`.
+
+```bash
+bundle="$PWD/outputs/envscaler-webshop-v1"
+worker_dir=$(mktemp -d)
+git show 96d6368e600d6e2548e6072f399ca7a7be8250c8:genealogy_artifacts/envscaler_worker.py \
+  > "$worker_dir/envscaler_worker.py"
+.venv/bin/python "$worker_dir/envscaler_worker.py" \
+  --bundle "$bundle/envscaler-qualified/rl-bundle" \
+  --upstream "$bundle/envscaler-upstream/interact_with_env" \
+  --image genealogy-envscaler:dateutil-v1 --port 19869
+```
+
+For a separate GPU host, forward its loopback port over the same SSH account
+used for training. The node needs its own copy of the approved RL manifest.
+
+```bash
+ssh -NT -R 127.0.0.1:18869:127.0.0.1:19869 "$GPU_SSH"
+```
+
+On the GPU node, set `RL_MANIFEST` to the local `envscaler-qualified/rl.json`
+and `WORKER=http://127.0.0.1:18869`.
+The separate smoke recipe draws two prompt groups with eight samples each
+for one update and keeps the 16,384-token context. The trainer checks the
+worker fingerprint before sampling. For gathered decoding, DeepSpeed assembles
+one full copy of the current BF16 policy on each rank during rollout. Its
+native hooks and partitions are restored for policy scoring and optimization.
+Set `rollout_backend: gathered_transformers` on the bound RL stage to select
+this mode. Allow room for the complete BF16 weights, KV cache and activations
+on each GPU.
+
+```bash
+# Set work to the SFT directory for the size being tested.
+size=12B
+work="$PWD/outputs/gemma/$size"
+case "$size" in 12B) turns=12 ;; 31B) turns=16 ;; esac
+python "$Q" rl-fixture configs/distillation/rl/envscaler.yaml "$work/run/trained" \
+  "$RL_MANIFEST" "$work/rl-smoke.yaml" --worker "$WORKER" \
+  --gather-weights --max-turns "$turns" --max-new-tokens 128
+torchrun --standalone --nproc-per-node=4 "$Q" train "$work/rl-smoke.yaml" \
+  "$work/rl-run" --reference "$work/reloaded.pt"
+python "$Q" rl-metrics "$work/rl-run"
+python "$Q" reference "$work/rl-run/envscaler" "$work/rl-export.pt" --compare "$work/rl-run/envscaler-logits.pt"
+```
+
+The smoke writes executed tool names and native terminal rewards to
+`rl-run/envscaler-steps.jsonl`. Verify that the stage reports a mixed-reward
+group, a policy update, and a positive gradient norm.
+
+### Apertus
 
 Install the locked environment on a CUDA 13 node with `nvcc` available
 for the compiled extensions.
