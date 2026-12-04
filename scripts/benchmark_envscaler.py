@@ -132,6 +132,8 @@ def fixture(args):
         stage["rollout_prompt_lookup_tokens"] = args.lookup_tokens
     if args.prefix_batches is not None:
         stage["rollout_prefix_batches"] = args.prefix_batches
+    if getattr(args, "prefill_chunk_tokens", None) is not None:
+        stage["rollout_prefill_chunk_tokens"] = args.prefill_chunk_tokens
     if args.bucket_prefill:
         stage["rollout_bucket_prefill"] = True
     if args.cpu_parameter_shards:
@@ -282,15 +284,23 @@ def benchmark(args):
         pass
 
     def measured_update(engine, mesh, tokenizer, stage, minibatches, info):
+        positions = [sum(len(item.tokens) for item, _ in pack) for pack in minibatches]
+        local_plan = {
+            "transcript_positions_by_pack": positions,
+            "dummy_rounds": info[4] - len(minibatches),
+        }
+        # Preserve a scalar handoff even when qualification is recalled in backward.
+        emit(
+            "scoring_start",
+            sources=info[1],
+            scoring_tokens=info[3],
+            rollout_and_planning_seconds=perf_counter() - previous_receipt,
+            worker=dict(calls),
+            **local_plan,
+        )
         result = update(engine, mesh, tokenizer, stage, minibatches, info)
         scoring = mesh.gather(
-            {
-                "transcript_positions_by_pack": [
-                    sum(len(item.tokens) for item, _ in pack) for pack in minibatches
-                ],
-                "dummy_rounds": info[4] - len(minibatches),
-                "backward_seconds": result["backward_seconds"],
-            }
+            {**local_plan, "backward_seconds": result["backward_seconds"]}
         )
         if mesh.rank == 0:
             result["scoring_by_rank"] = scoring
@@ -462,6 +472,7 @@ def verify(args):
         "rollout_lookup_rows",
         "rollout_prefix_batches",
         "rollout_bucket_prefill",
+        "rollout_prefill_chunk_tokens",
         "zero3_cpu_parameter_shards",
         "rollout_fused_pointwise",
         "rollout_refill_sessions",
@@ -856,6 +867,11 @@ def main():
     )
     f.add_argument(
         "--prefix-batches", type=int, help="Reuse KV across this many interleaved waves"
+    )
+    f.add_argument(
+        "--prefill-chunk-tokens",
+        type=int,
+        help="Maximum query positions per row in native graph prefill",
     )
     f.add_argument(
         "--bucket-prefill",

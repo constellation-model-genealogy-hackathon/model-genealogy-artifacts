@@ -321,15 +321,50 @@ def test_packed_rl_policy_scoring_reference(family):
         torch.testing.assert_close(actual, expected, rtol=3e-4, atol=2e-6)
 
 
-@pytest.mark.parametrize("family", FAMILIES[:-1])
 @torch.no_grad()
-def test_incremental_turn_prefill_matches_fresh_left_padded_reference(family):
+def test_ordered_prefix_batch_shares_kv_and_preserves_parent_on_append():
+    from genealogy_artifacts.posttrain_prefill import (
+        PromptPrefill,
+        selected_prefix_cache,
+    )
+
+    model = student(Gemma4TextConfig)
+    prompts = [(12, 13, 14, 15, 16, 17), (18, 19, 20, 21)]
+    parent, _ = PromptPrefill()(model, prompts, 0)
+    child = selected_prefix_cache(
+        model.config, {0: (parent, [0, 1], [0, 1])}, [6, 4], 6, model.device
+    )
+    for original, shared in zip(parent.layers, child.layers, strict=True):
+        if original.is_initialized:
+            assert original.keys.data_ptr() == shared.keys.data_ptr()
+            assert original.values.data_ptr() == shared.values.data_ptr()
+    snapshots = [(layer.keys.clone(), layer.values.clone()) for layer in parent.layers]
+    model(
+        input_ids=torch.tensor([[22], [23]]),
+        position_ids=torch.tensor([[6], [4]]),
+        attention_mask=torch.tensor([[1] * 7, [0, 0, 1, 1, 1, 1, 1]]),
+        past_key_values=child,
+        use_cache=True,
+    )
+    for layer, (keys, values) in zip(parent.layers, snapshots, strict=True):
+        torch.testing.assert_close(layer.keys, keys)
+        torch.testing.assert_close(layer.values, values)
+
+
+@pytest.mark.parametrize("family", FAMILIES[:-1])
+@pytest.mark.parametrize("chunk_tokens", [4, 512])
+@torch.no_grad()
+def test_incremental_turn_prefill_matches_fresh_left_padded_reference(
+    family, chunk_tokens
+):
     from genealogy_artifacts.posttrain_prefill import PromptPrefill
 
     model = student(family)
-    history = PromptPrefill()
+    history = PromptPrefill(chunk_tokens=chunk_tokens)
     prompts = [(3, 7, 6, 9, 8, 17, 13), (4, 7, 5)]
-    history(model, prompts, 0)
+    _, fresh_logits = history(model, prompts, 0)
+    _, expected = PromptPrefill()(model, prompts, 0)
+    torch.testing.assert_close(fresh_logits, expected, atol=3e-5, rtol=1e-4)
     # Shuffled and repeated parents, unequal suffix lengths, and window crossings.
     prefixes = [
         prompts[1] + (9, 10),

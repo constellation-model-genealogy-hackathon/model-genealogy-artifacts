@@ -97,19 +97,13 @@ def prefix_parents(snapshots, prompts):
 def selected_prefix_cache(config, groups, lengths, prefix, device):
     """Right-align parents from independently padded full and sliding caches."""
     past = AppendCache(config)
-    sources = [
-        (
-            cache,
-            torch.tensor(
-                rows,
-                device=next(
-                    layer.keys.device for layer in cache.layers if layer.is_initialized
-                ),
-            ),
-            torch.tensor(dest, device=device),
-        )
-        for cache, rows, dest in groups.values()
-    ]
+    sources = []
+    for cache, rows, destinations in groups.values():
+        source = next(layer.keys for layer in cache.layers if layer.is_initialized)
+        ordered = rows == list(range(source.size(0)))
+        indices = None if ordered else torch.tensor(rows, device=source.device)
+        dest = torch.tensor(destinations, device=device)
+        sources.append((cache, indices, dest))
     for i, layer in enumerate(past.layers):
         template = sources[0][0].layers[i]
         if not template.is_initialized:
@@ -122,12 +116,13 @@ def selected_prefix_cache(config, groups, lengths, prefix, device):
             combined = None
             for cache, rows, destinations in sources:
                 buffer = getattr(cache.layers[i], field)
-                selected = (
-                    buffer[:, :, -keep:]
-                    .index_select(0, rows.to(buffer.device))
-                    .to(device)
-                )
-                if len(sources) == 1 and rows.numel() == len(lengths):
+                # DynamicCache appends out of place. An ordered whole batch can
+                # read the previous K/V directly, including on a one-row tail.
+                selected = buffer[:, :, -keep:]
+                if rows is not None:
+                    selected = selected.index_select(0, rows.to(buffer.device))
+                selected = selected.to(device)
+                if len(sources) == 1 and destinations.numel() == len(lengths):
                     combined = selected
                 else:
                     if combined is None:
@@ -165,8 +160,9 @@ def prefill_partitions(tail_lengths):
 
 
 class PromptPrefill:
-    def __init__(self, batches=1, *, bucket_prefill=False):
+    def __init__(self, batches=1, *, bucket_prefill=False, chunk_tokens=512):
         self.batches = batches
+        self.chunk_tokens = chunk_tokens
         self.bucket_prefill = bucket_prefill
         self.earlier = []
         self.past = None
@@ -230,17 +226,22 @@ class PromptPrefill:
             self.padded_tokens += ids.numel()
             positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
             past = None
-            for begin in range(0, ids.size(1), 512):
-                end = min(ids.size(1), begin + 512)
-                out = model(
+            gemma = model.config.model_type in GEMMA_TEXT
+            for begin in range(0, ids.size(1), self.chunk_tokens):
+                end = min(ids.size(1), begin + self.chunk_tokens)
+                inputs = dict(
                     input_ids=ids[:, begin:end],
                     position_ids=positions[:, begin:end],
                     attention_mask=mask[:, :end],
                     past_key_values=past,
                     use_cache=True,
-                    logits_to_keep=1,
                 )
-                past = out.past_key_values
+                if gemma and end < ids.size(1):
+                    # Only the final chunk contributes sampled logits.
+                    past = model.model(**inputs).past_key_values
+                else:
+                    out = model(**inputs, logits_to_keep=1)
+                    past = out.past_key_values
             logits = out.logits[:, -1]
         else:
             self.reused_tokens += sum(lengths)
@@ -266,8 +267,8 @@ class PromptPrefill:
         last = [len(t) - 1 for t in tails]
         gemma = model.config.model_type in GEMMA_TEXT
         terminal = None
-        for begin in range(0, ids.size(1), 512):
-            end = min(begin + 512, ids.size(1))
+        for begin in range(0, ids.size(1), self.chunk_tokens):
+            end = min(begin + self.chunk_tokens, ids.size(1))
             rows = [i for i, at in enumerate(last) if begin <= at < end]
             past.chunk_start = prefix + begin
             inputs = dict(

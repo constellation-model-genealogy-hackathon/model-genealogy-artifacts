@@ -339,6 +339,7 @@ class GraphSampler:
             lookup_rows=spec.get("rollout_lookup_rows", 1),
             prefix_batches=spec.get("rollout_prefix_batches", 1),
             bucket_prefill=spec.get("rollout_bucket_prefill", False),
+            prefill_chunk_tokens=spec.get("rollout_prefill_chunk_tokens", 512),
             rollout_context=spec["context"],
         )
 
@@ -353,6 +354,7 @@ class GraphSampler:
         lookup_rows=1,
         prefix_batches=1,
         bucket_prefill=False,
+        prefill_chunk_tokens=512,
         synchronize_draws=None,
         rollout_context=None,
     ):
@@ -368,7 +370,11 @@ class GraphSampler:
         self.on_response = None
         self.graph = None
         self.smaller = {}
-        self.history = PromptPrefill(prefix_batches, bucket_prefill=bucket_prefill)
+        self.history = PromptPrefill(
+            prefix_batches,
+            bucket_prefill=bucket_prefill,
+            chunk_tokens=prefill_chunk_tokens,
+        )
         self.metrics = {
             "prefill_tokens_computed": 0,
             "prefill_padded_tokens": 0,

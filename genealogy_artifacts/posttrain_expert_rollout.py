@@ -112,6 +112,7 @@ class ModelParallelSampler(GraphSampler):
             lookup_rows=spec.get("rollout_lookup_rows", 1),
             prefix_batches=spec.get("rollout_prefix_batches", 1),
             bucket_prefill=spec.get("rollout_bucket_prefill", False),
+            prefill_chunk_tokens=spec.get("rollout_prefill_chunk_tokens", 512),
             split_sliding=spec.get("rollout_sliding_attention") == "split",
             synchronize_draws=partial(dist.broadcast, src=0),
             rollout_context=spec.get("context"),

@@ -153,6 +153,7 @@ def validate_stage(step, datasets):
                 "rollout_lookup_rows",
                 "rollout_prefix_batches",
                 "rollout_bucket_prefill",
+                "rollout_prefill_chunk_tokens",
                 "zero3_cpu_parameter_shards",
                 "rollout_fused_pointwise",
                 "rollout_refill_sessions",
@@ -283,6 +284,7 @@ def validate_stage(step, datasets):
                     "rollout_response_quantum",
                     "rollout_prefix_batches",
                     "rollout_bucket_prefill",
+                    "rollout_prefill_chunk_tokens",
                     "rollout_prompt_lookup_tokens",
                     "rollout_fused_pointwise",
                     "rollout_refill_sessions",
@@ -332,6 +334,12 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "A replicated native session batch must cover its decode batch"
                 )
+        if "rollout_prefill_chunk_tokens" in step:
+            integer(
+                step["rollout_prefill_chunk_tokens"], "rollout_prefill_chunk_tokens"
+            )
+            if step["rollout_decode"] not in {"cuda_graph", "cuda_graph_pipelined"}:
+                raise ValueError("Prefill chunk sizing requires CUDA graph rollout")
         if "rollout_prefix_batches" in step:
             integer(step["rollout_prefix_batches"], "rollout_prefix_batches")
             if step["rollout_decode"] == "transformers":
