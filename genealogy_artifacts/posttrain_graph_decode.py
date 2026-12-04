@@ -104,11 +104,15 @@ class DecodeCache:
             if target is None:
                 continue
             n = layer.keys.size(2)
-            slots = torch.arange(
-                prompt_width - n, prompt_width, device=indices.device
-            ).remainder(target[0].size(2))
+            capacity = target[0].size(2)
+            start = (prompt_width - n) % capacity
+            first = min(n, capacity - start)
             for dest, source in zip(target, (layer.keys, layer.values), strict=True):
-                dest.index_copy_(2, slots, source.index_select(0, indices))
+                if indices is not None:
+                    source = source.index_select(0, indices)
+                dest[:, :, start : start + first].copy_(source[:, :, :first])
+                if first < n:
+                    dest[:, :, : n - first].copy_(source[:, :, first:])
 
     def compact(self, indices):
         for group in self.layers:
@@ -412,7 +416,8 @@ class GraphSampler:
                     batch - len(self.indices)
                 )
                 rows = torch.tensor(expanded, device=model.device)
-                graph.cache.fill(past, rows, width)
+                ordered = expanded == list(range(len(self.unique)))
+                graph.cache.fill(past, None if ordered else rows, width)
                 graph.starts.copy_((width - unique_lengths)[rows, None])
                 offloaded = self.history.park(model.device)
                 self.metrics["prefix_kv_offloads"] += int(offloaded > 0)

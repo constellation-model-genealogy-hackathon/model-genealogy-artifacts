@@ -62,6 +62,27 @@ def student(family, device="cpu"):
     return model.eval().to(device)
 
 
+@pytest.mark.parametrize("width", [4, 8, 12])
+@pytest.mark.parametrize("indices", [None, [2, 0, 2, 1]])
+def test_graph_prefill_copies_contiguous_ring_segments(width, indices):
+    from genealogy_artifacts.posttrain_graph_decode import DecodeCache
+
+    n = min(4, width)
+    source = torch.arange(3 * 2 * n * 4).reshape(3, 2, n, 4)
+    layer = SimpleNamespace(
+        is_initialized=True, keys=source, values=-source, sliding_window=5
+    )
+    past = SimpleNamespace(layers=[layer])
+    rows = torch.tensor(indices) if indices is not None else None
+    cache = DecodeCache(past, len(indices) if indices else 3, 16, torch.device("cpu"))
+    cache.fill(past, rows, width)
+    slots = torch.arange(width - n, width).remainder(5)
+    for dest, original in zip(cache.layers[0], (layer.keys, layer.values), strict=True):
+        expected = torch.zeros_like(dest)
+        expected.index_copy_(2, slots, original if rows is None else original[rows])
+        torch.testing.assert_close(dest, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_shared_prefill_preserves_generation_contract(family):
     model = student(family)
