@@ -184,13 +184,18 @@ class Mesh:
                 timeout=timedelta(hours=2),
                 use_local_synchronization=True,
             )
+            # Each rank creates one cross-host group. Pinned Torch salts future
+            # group names with a process-local creation counter, including the
+            # full-world writer group. Keep that counter aligned on nonleaders.
+            peers = [leader + self.local_rank for leader in leaders]
+            peers_control = dist.new_group(
+                peers,
+                backend="gloo",
+                timeout=timedelta(hours=2),
+                use_local_synchronization=True,
+            )
             if self.local_rank == 0:
-                self.leader_control = dist.new_group(
-                    leaders,
-                    backend="gloo",
-                    timeout=timedelta(hours=2),
-                    use_local_synchronization=True,
-                )
+                self.leader_control = peers_control
 
     def host_gather(self, row):
         result = [None] * self.local_world if self.local_rank == 0 else None
