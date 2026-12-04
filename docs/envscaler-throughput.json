@@ -5591,5 +5591,116 @@
       "native_fixed_generation",
       "pinned_operations"
     ]
+  },
+  "physical_multinode_gemma12_rollout": {
+    "hardware": "2 hosts x 8 H200 SXM on measured GDR fabric",
+    "implementation": "d649b8c845a4ae1b59da221d70356fdfb8773fd6",
+    "next_prefill_candidate": "e5c3a32",
+    "student": "gemma-12b",
+    "initialized_from": "pinned released IT text weights",
+    "ended_utc": "2026-12-04T19:33:37.333136+00:00",
+    "full_recipe_prompts": 32,
+    "samples_per_prompt": 8,
+    "observed_gpu_optimizer_updates": 0,
+    "measured_end_to_end_mfu": null,
+    "measured_end_to_end_actions_per_second": null,
+    "hourly_usd": 32.078,
+    "held_seconds": 670.3331363201141,
+    "attributed_shared_time_usd": 5.973040651910173,
+    "incremental_rental_usd": 0,
+    "owned_qualification_estimated_usd": 135.75,
+    "margin_cutoff_seconds": 164.85672067961593,
+    "trials": [
+      {
+        "trial": "fr-gemma12-01",
+        "rollout_group_shard_size": null,
+        "retained_prefix_batches": 1,
+        "actions": 285968,
+        "observed_native_calls": 1481,
+        "observed_terminals": 22,
+        "computed_prefill": 9894841,
+        "reused_prefill": 10995924,
+        "prefix_offload_bytes": 0,
+        "ready_to_last_generation_seconds": 217.85166151600015,
+        "median_rank_ready_to_last_generation_seconds": 131.25935258250001,
+        "actions_per_second_through_last_generation": 1312.6730271873416,
+        "optimizer_updates": 0,
+        "guard_exit_reasons": [
+          {
+            "status": -15,
+            "stopped_at": 1796412575.0545394,
+            "recalled": true,
+            "next_initializer_verified": false,
+            "reason": "Guard failed when du encountered a renamed compiler temporary file; independent process check cleared"
+          },
+          {
+            "status": -15,
+            "stopped_at": 1796412569.3440025,
+            "recalled": true,
+            "next_initializer_verified": false,
+            "peak_private_scratch_kib": 149648
+          }
+        ],
+        "mirror_sha256": [
+          "cc7bf057b4dfb8e85e67cb6ca3c880f12a31b6bd4e2fca0d653bc8b76fa8d552",
+          "6fbc2ca3e617c09e68a7f2519add4b86f40019c11abfba3af8c47a66107ebaac"
+        ]
+      },
+      {
+        "trial": "fr-gemma12-02",
+        "rollout_group_shard_size": 2,
+        "retained_prefix_batches": 4,
+        "actions": 261664,
+        "observed_native_calls": 1516,
+        "observed_terminals": 22,
+        "computed_prefill": 1026628,
+        "reused_prefill": 27724700,
+        "prefix_offload_bytes": 0,
+        "ready_to_last_generation_seconds": 104.54487153599985,
+        "median_rank_ready_to_last_generation_seconds": 77.7430713350002,
+        "actions_per_second_through_last_generation": 2502.887001108385,
+        "optimizer_updates": 0,
+        "guard_exit_reasons": [
+          {
+            "reason": null,
+            "status": -15,
+            "stopped_at": 1796412811.792968,
+            "recalled": true,
+            "next_initializer_verified": false,
+            "peak_private_scratch_kib": 185680
+          },
+          {
+            "reason": null,
+            "status": -15,
+            "stopped_at": 1796412811.6439133,
+            "recalled": true,
+            "next_initializer_verified": false,
+            "peak_private_scratch_kib": 162160
+          }
+        ],
+        "mirror_sha256": [
+          "d2e33f5ef2ac92f6abd0259c77030df4963a560e596154f6c8dc00c6c1fa91b9",
+          "82f13f5efd8124795b7e1ae117df237a5eee0837fe2f67ceae2791ecadaefb21"
+        ]
+      }
+    ],
+    "release": [
+      {
+        "checked_at": 1796412817.2572687,
+        "trial": "fr-gemma12-02",
+        "processes": [],
+        "gpu_processes": [],
+        "released": true,
+        "verified31": false
+      },
+      {
+        "checked_at": 1796412817.3331363,
+        "trial": "fr-gemma12-02",
+        "processes": [],
+        "gpu_processes": [],
+        "released": true,
+        "verified31": false
+      }
+    ]
   }
 }

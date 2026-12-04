@@ -546,3 +546,24 @@ For paged inference, stage the serving checkpoint on each participating host and
 Capture private training prefix IDs using `qualify_gemma_served_policy.py native-reference --prefix-ids`. The timed paged fixture accepts `--observe-served-prefixes PATH` to re-score those same prefixes against the current ZeRO weights on every update and query every serving replica after weight synchronization. Its metrics include TV, KL, greedy agreement, and the expected disagreement probability of two independent draws from the trainer or from opposite backends. The existing synthetic top-eight check remains available through `--check-served-policy`.
 
 The production entry point is `torchrun ... -m genealogy_artifacts.posttrain "$PRODUCTION_RECIPE" --backend zero3 --optimizer-placement cpu_shared_grad --node-local-output --out "$OUT"`. Preserve the bound 64-update schedule. Midpoint snapshots write asynchronously. Rank zero commits the resume pointer only after all hosts have synced their files, and owns the portable exports. Other hosts store optimizer and RNG shards in a sibling directory named from the output and node rank. Resume with the original rank layout and all of its disks. A fully shared output directory also works when the node-local option is omitted. A scalar timing trial omits optimizer and portable writes. Report checkpoint overhead separately for the production deadline.
+
+### Gemma 12B native RL on two physical H200 hosts
+
+The released Gemma 4 12B IT text policy ran with BF16 weights and KV on two hosts with eight H200 SXMs each. Both trials used commit `d649b8c`, the 32-prompt × 8-sample EnvScaler update, the pinned repaired training worker, CUDA graph decoding, and 32,768-position packed GRPO scoring. Training used independent native rollout replicas and full-world ZeRO-3. The fleet cost $32.078 per hour. Both attempts together occupied 11 minutes 10 seconds, attributable as $5.97 of the SFT owner's existing rental. Added rental charges were $0.
+
+| Measured phase or count | Contiguous prompt groups, 1 KV batch | Two-sample shards, 4 KV batches |
+| --- | ---: | ---: |
+| Generated actions | 285,968 | 261,664 |
+| Native calls observed through the final generation wave | 1,481 | 1,516 |
+| Newly computed / reused prompt positions | 9,894,841 / 10,995,924 | 1,026,628 / 27,724,700 |
+| Prefix reuse | 52.64% | 96.43% |
+| Slowest rank from trainer ready to last generation wave | 217.85 s | 104.55 s |
+| Generated actions/s through that wave | 1,313 | 2,503 |
+| KV offloaded to CPU | 0 B | 0 B |
+| Committed GRPO optimizer updates | 0 | 0 |
+
+The faster rollout produced 1.91× as many actions per second. Sampled trajectory lengths differed. The timer ends at the final recorded generation wave, before gradient computation, AdamW and checkpointing. The first trial stopped during scoring when the scratch monitor encountered an atomically renamed compiler file. The repaired second trial returned both hosts during scoring at the SFT owner's recall. Both process trees and all GPU PIDs were verified clear at 11:33:37 am PST. At the fleet price, the 12B economic target is 164.86 s per full update. The second generation tail leaves 60.31 s for the remaining work. Full-update MFU, cost per trained update, and three-update repeatability on this allocation are pending.
+
+To reproduce the second trial, use the two-host commands above with the pinned 12B initializer and its bound worker manifest. Set `NODES=2`, `GPUS_PER_HOST=8`, `--rollout-batch 16 --session-batch 16 --group-shard 2 --prefix-batches 4`, `--lookup-backend batched --lookup-tokens 32 --lookup-rows 3`, `--response-quantum 256 --refill-sessions --slice-to-shortest`, and `--score-best-fit`. For both the step and verifier commands use `--target-seconds 206.0709008495199`. For verification select `--student gemma-12b --hourly 32.078 --bf16-tflops-per-gpu 989`. The verifier applies the 20% margin.
+
+Commit `e5c3a32` also skips Gemma's vocabulary projection on intermediate fresh prefill chunks and reuses ordered whole-batch KV storage on incremental prefill. `--prefill-chunk-tokens` can vary the 512-position default to compare prefill block sizes. Qualification rank traces now write the scalar rollout and scoring-plan handoff before starting backward, including native call counts and the scoring token denominator. The two timed trials predate these changes.
