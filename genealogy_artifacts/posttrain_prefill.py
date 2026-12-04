@@ -146,7 +146,7 @@ class PromptPrefill:
 
     def park(self, device):
         if device.type != "cuda" or self.past is None:
-            return
+            return 0
         nbytes = sum(
             x.nbytes
             for layer in self.past.layers
@@ -154,8 +154,14 @@ class PromptPrefill:
             for x in (layer.keys, layer.values)
         )
         free, _ = torch.cuda.mem_get_info(device)
-        if nbytes > min(8 * 2**30, free // 3):
+        # The next turn may need the old prefix, a reorder, and an appended
+        # cache. Retain GPU KV when there is room for the transient copies.
+        # A fixed byte limit sends otherwise fitting prefixes over PCIe twice
+        # per native turn, especially on long, partially completed waves.
+        if nbytes > free // 3:
             for layer in self.past.layers:
                 if layer.is_initialized:
                     layer.keys = layer.keys.cpu()
                     layer.values = layer.values.cpu()
+            return nbytes
+        return 0

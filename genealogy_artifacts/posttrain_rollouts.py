@@ -380,6 +380,7 @@ def rollout(
     seed,
     group_size=1,
     episode_offset=0,
+    episode_indices=None,
     timings=None,
     sampler=None,
     adapter=None,
@@ -393,6 +394,10 @@ def rollout(
     advance = adapter.advance if adapter else stop_or_advance
     context = spec["context"]
     result = [None] * len(tasks)
+    if episode_indices is None:
+        episode_indices = range(episode_offset, episode_offset + len(tasks))
+    if len(episode_indices) != len(tasks):
+        raise ValueError("Expected one global rollout index per task")
     parallel = spec.get("rollout_backend") == "replicated_envscaler"
     pipelined = (
         parallel and getattr(sampler, "pipeline_tools", False) and len(tasks) > 1
@@ -441,7 +446,7 @@ def rollout(
                         tokenizer,
                         local,
                         episode_stacks[i],
-                        seed + (episode_offset + i) // group_size,
+                        seed + episode_indices[i] // group_size,
                     )
                     return item, local
 

@@ -221,6 +221,17 @@ def rollout_weight_context(engine, mesh, stage):
     return gathered_rollout(engine)
 
 
+def episode_shards(count, world, group_shard_size=None):
+    if group_shard_size is None:
+        bounds = [rank * count // world for rank in range(world + 1)]
+        return [list(range(a, b)) for a, b in zip(bounds, bounds[1:])]
+    shards = [[] for _ in range(world)]
+    for start in range(0, count, group_shard_size):
+        rank = (start // group_shard_size) % world
+        shards[rank].extend(range(start, min(start + group_shard_size, count)))
+    return shards
+
+
 def task_on_replica(task, rank):
     if not task.agent or not task.agent.get("replica_urls"):
         return task
@@ -272,11 +283,13 @@ class CollectiveRollouts:
         width = spec["samples_per_prompt"]
         if mesh.rank == 0:
             tasks = [task for _, task in batch for _ in range(width)]
-            bounds = [rank * len(tasks) // mesh.world for rank in range(mesh.world + 1)]
-            shards = [(a, tasks[a:b]) for a, b in zip(bounds, bounds[1:])]
+            indices_by_rank = episode_shards(
+                len(tasks), mesh.world, spec.get("rollout_group_shard_size")
+            )
+            shards = [(ids, [tasks[i] for i in ids]) for ids in indices_by_rank]
         else:
             shards = None
-        offset, tasks = mesh.scatter(shards)
+        episode_indices, tasks = mesh.scatter(shards)
         tasks = [task_on_replica(task, mesh.rank) for task in tasks]
 
         def local_rollouts():
@@ -302,6 +315,7 @@ class CollectiveRollouts:
                     pipeline_tools=spec["rollout_decode"] == "cuda_graph_pipelined",
                     split_sliding=spec.get("rollout_sliding_attention") == "split",
                 )
+            started = perf_counter()
             items = rollout(
                 self.model,
                 self.tokenizer,
@@ -310,11 +324,12 @@ class CollectiveRollouts:
                 temperature=spec["temperature"],
                 seed=seed,
                 group_size=width,
-                episode_offset=offset,
+                episode_indices=episode_indices,
                 timings=metrics,
                 adapter=self.adapter,
                 sampler=sampler,
             )
+            metrics["local_rollout_seconds"] = perf_counter() - started
             # Native session handles and Harmony tool schemas are rank-local.
             for item in items:
                 item.session = None
@@ -327,7 +342,11 @@ class CollectiveRollouts:
         results = mesh.gather(mesh.all(local_rollouts))
         if mesh.rank == 0:
             self.replica_metrics = [metrics for _, metrics in results]
-            return [item for shard, _ in results for item in shard]
+            ordered = [None] * (len(batch) * width)
+            for ids, (items, _) in zip(indices_by_rank, results, strict=True):
+                for index, item in zip(ids, items, strict=True):
+                    ordered[index] = item
+            return ordered
         return None
 
     def serve(self, run):
@@ -1252,9 +1271,10 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
 
     started = perf_counter()
     attention_runtime = None
-    if any(stage["kind"] == "sft" for stage in recipe.stages) or any(
-        recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations
-    ):
+    if any(
+        stage["kind"] == "sft" or stage.get("logprob_backend") == "packed"
+        for stage in recipe.stages
+    ) or any(recipe.datasets[name]["kind"] in SFT_KINDS for name in recipe.evaluations):
         from transformers import AutoConfig
 
         attention_runtime = packed_attention_runtime(
@@ -1439,7 +1459,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             ),
         )
         stage_report.setdefault("preflight", resources)
-        if stage["kind"] == "sft":
+        if stage["kind"] == "sft" or stage.get("logprob_backend") == "packed":
             stage_report.setdefault("packed_attention", attention_runtime)
         model = load_sharded(
             source,

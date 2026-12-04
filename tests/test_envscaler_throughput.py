@@ -640,3 +640,71 @@ def test_pipelined_http_connections_stay_on_one_thread_and_close_after_executor(
             assert not closed
     assert len(created) == 2 and set(closed) == set(created)
     assert sorted(session for _, session in issued) == list(range(4))
+
+
+@pytest.mark.parametrize("shard_size", [None, 1, 2, 4])
+def test_episode_shards_preserve_global_seeds_and_trajectory_order(shard_size):
+    from genealogy_artifacts.posttrain_rollouts import rollout
+    from genealogy_artifacts.posttrain_zero3 import episode_shards
+
+    width = 4
+    count = 12
+    partitions = episode_shards(count, 3, shard_size)
+    assert sorted(i for ids in partitions for i in ids) == list(range(count))
+    global_rows = [None] * count
+
+    class Adapter:
+        stops = [2]
+
+        def initial(self, task, tokenizer, client, stack, seed):
+            return Trajectory(task, [seed, int(task.key)], [False, False])
+
+        def advance(self, item, *args):
+            return True
+
+    for indices in partitions:
+        tasks = [
+            Task(str(i // width), [], agent={"kind": "envscaler"}) for i in indices
+        ]
+        rows = rollout(
+            SimpleNamespace(eval=lambda: None),
+            TOKENIZER,
+            tasks,
+            {
+                "context": 128,
+                "max_new_tokens": 4,
+                "rollout_batch_size": 8,
+                "agent_rollout_batch_size": 8,
+                "rollout_backend": "replicated_envscaler",
+            },
+            temperature=0.8,
+            seed=7,
+            group_size=width,
+            episode_indices=indices,
+            adapter=Adapter(),
+            sampler=lambda model, tokenizer, prompts, cap, temp: [([2], False)]
+            * len(prompts),
+        )
+        for i, row in zip(indices, rows, strict=True):
+            global_rows[i] = row.tokens
+    assert global_rows == [[7 + i // width, i // width] for i in range(count)]
+
+
+@pytest.mark.parametrize("free_gib,copies", [(64, 0), (24, 2)])
+def test_prefix_kv_parks_only_under_device_memory_pressure(
+    monkeypatch, free_gib, copies
+):
+    from genealogy_artifacts.posttrain_prefill import PromptPrefill
+
+    observed = []
+    tensor = SimpleNamespace(nbytes=9 * 2**29, cpu=lambda: observed.append("copy"))
+    cache = PromptPrefill()
+    cache.past = SimpleNamespace(
+        layers=[SimpleNamespace(is_initialized=True, keys=tensor, values=tensor)]
+    )
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device: (free_gib * 2**30, 140 * 2**30)
+    )
+    parked = cache.park(torch.device("cuda"))
+    assert len(observed) == copies
+    assert parked == (9 * 2**30 if copies else 0)

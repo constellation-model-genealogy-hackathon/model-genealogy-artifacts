@@ -61,11 +61,23 @@ python scripts/qualify_envscaler_reservation.py check "$released" \
 
 For the repaired-worker GPU gate, tunnel the trainer’s port 18869 to this worker’s port 19879 and pass `--template "$qual/qualification.yaml"` to both `fixture` and `verify`. The qualification template changes only the RL worker fingerprint in the source recipe.
 
+## Consecutive native updates on the repaired worker
+
+The four-H200 node costs $22.13037/hour including its qualification disk. Each row covers three successive full-policy updates from released weights. The continuation estimates multiply mean update time by 64 and exclude startup, exports, transfer and held-out evaluation. Token rates divide totals by the corresponding measured wall time.
+
+| Student and rollout | Three updates (s) | 20%-under ceiling (s) | Action tokens/s, rollout / full update | MFU, full update / scoring | Peak GiB/GPU | Estimated hours / 64 updates | Estimated cost / 64 updates |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apertus 8B, 32 episodes/GPU per wave | 169.8, 213.2, 318.3 | 218.6 | 808 / 688 | 3.35% / 18.69% | 82.9 | 4.16 h | $91.97 |
+
+Apertus generated 482,325 action tokens and completed 768 native resets and closes. The worker returned from eight calls to `reserve_bed`, with six on update 2 and two on update 3. The dedicated paired reservation probe verifies the resulting tool state. Gradient norms were 0.0916, 0.3641 and 0.1944. Update 3 completed after fixing the DeepSpeed timer capture error and exceeded the economic ceiling by 99.7 seconds. The last generation wave finished 168.6 seconds later on the slowest rank than on the fastest. In that rank's long-context waves, batches of nine or ten trajectories took 11.6–12.0 seconds for 55–150 decode steps. Smaller waves of seven below the previous fixed prefix-offload threshold took 1.0–2.6 seconds for 43–150 steps.
+
+With 64 episodes per GPU, four pinned workers accepted the initial native sessions and all four GPUs generated the first wave. The next wave exhausted H200 memory before the first optimizer update. Rank 0 had 135.0 GiB allocated by Torch, with 2.41 GiB free for a 2.54 GiB allocation. The 32-episode-per-GPU qualification preserves the same global 256-episode update and context limits.
+
 ## Readiness in the requested order
 
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
-| Apertus 1.5 8B | Full 256-episode updates from released weights, native rewards and distributed AdamW | Open. The pinned tool failed at update 2 in two runs. |
+| Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
 | Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Waiting for Apertus. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
@@ -79,6 +91,8 @@ The optimized ZeRO-3 path gathers the current BF16 policy once per rollout updat
 
 The decoder reuses prompt-prefix KV across tool turns and graphs single-token policy forwards. It compacts finished rows while retaining the original sampling row order. Native Transformers logits processors and stopping criteria run at every sampling step. Gemma uses a ring for sliding KV and a separate cache for full attention. Measured H200 microkernels at batch eight used 51, 32, 70 and 203 microseconds for BF16 split-K at the Apertus, Gemma sliding, Gemma 12B full and Gemma 31B full geometries. Corresponding scaled FP8 KV times were 60, 40, 84 and 275 microseconds. End-to-end comparisons determine the production choice.
 
+Long multi-turn prefixes stay on GPU while available device memory covers the transient cache copies. The trainer records the bytes it parks on CPU under memory pressure. `--group-shard 4` lets two replicas share each eight-sample prompt group. Global episode indices determine environment seeds and restore original trajectory order before computing group advantages.
+
 A gathered inference forward temporarily suspends the ZeRO parameter coordinator and DeepSpeed's training throughput timer. The timer begins synchronizing CUDA after the second optimizer step. Restoring the original engine and parameter hooks before scoring allows each subsequent rollout to capture a graph and each policy update to use the normal ZeRO partition lifecycle.
 
 With `--decode cuda_graph_pipelined`, EOS-complete responses can start their native turn while another row in the same batch is still decoding. The trainer drains outstanding requests before advancing a trajectory or closing a session. Each executor thread reuses its HTTP connection across episodes. A native EnvScaler session stays bound to its original sandbox through its session ID. On the Japan H200 node, a persistent qualification worker connection took a median 174 ms for an identity query. Opening a new connection took 328–564 ms in the same probe.
@@ -86,6 +100,8 @@ With `--decode cuda_graph_pipelined`, EOS-complete responses can start their nat
 The pinned sandbox admits 128 simultaneous sessions. An optional `--worker-replica URL` supplies another loopback endpoint for the same worker. Every endpoint must present the recipe's full worker fingerprint before rollout. The trainer assigns the endpoints to ranks in round-robin order. A qualification using four such sandboxes can try 64 concurrent episodes per GPU with the original 32 prompts and eight samples per prompt.
 
 Gemma's fixed-work benchmark replays exactly the same BF16 policy, prefix and forced tokens with grouped and split-K sliding attention. Both modes use BF16 split-K for global attention. The report gives steady-state tokens/s, memory and differences in the final logits. Its timing excludes prompt prefill, tools, scoring and optimization. The native three-update measurement covers those phases.
+
+The trainer probes the configured packed scoring attention before issuing native tool requests and records the selected backend for each Gemma layer type. This startup work and model loading precede the per-update timer.
 
 During a mid-RL checkpoint the trainer snapshots rank-local ZeRO tensors, optimizer moments, RNG and report state. A CPU writer per rank serializes and hashes the snapshot. The optimized portable writer stages each rank’s own BF16 partition and gathers it on CPU while rollout proceeds. A dedicated Gloo group publishes the recovery pointer after all ranks succeed. Portable milestone tensors also receive private CPU copies. The writer commits the portable directory by rename and records its fingerprint. The next rollout and optimizer update may proceed while these writes run. The next checkpoint waits for outstanding writes, keeping at most one checkpoint generation in flight. Preflight reserves host memory for the resumable and portable snapshots. Initial and final saves complete before their dependent work starts.
 

@@ -138,7 +138,7 @@ def validate_stage(step, datasets):
         COMMON.keys()
         | {"evaluate_at", "export_at"}
         | (
-            RL.keys() | {"rollout_sliding_attention"}
+            RL.keys() | {"rollout_sliding_attention", "rollout_group_shard_size"}
             if rl
             else {"batch_sizes", "final_draw_targets"}
         ),
@@ -229,6 +229,16 @@ def validate_stage(step, datasets):
             and step["rollout_backend"] != "replicated_envscaler"
         ):
             raise ValueError("CUDA graph decoding requires replicated_envscaler")
+        if "rollout_group_shard_size" in step:
+            shard_size = step["rollout_group_shard_size"]
+            integer(shard_size, "rollout_group_shard_size")
+            if (
+                step["rollout_backend"] != "replicated_envscaler"
+                or step["samples_per_prompt"] % shard_size
+            ):
+                raise ValueError(
+                    "Rollout group shard size must divide replicated samples per prompt"
+                )
         if "rollout_sliding_attention" in step and (
             step["rollout_decode"] == "transformers"
             or step["rollout_sliding_attention"] not in ("grouped", "split")

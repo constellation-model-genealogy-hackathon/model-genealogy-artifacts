@@ -83,6 +83,8 @@ def fixture(args):
         export_at=[args.checkpoint_at] if args.checkpoint_at is not None else [],
         checkpoint_every=1,
     )
+    if args.group_shard is not None:
+        stage["rollout_group_shard_size"] = args.group_shard
     if args.gemma_sliding is not None:
         stage["rollout_sliding_attention"] = args.gemma_sliding
     if args.rollout_batch is not None:
@@ -203,6 +205,9 @@ def benchmark(args):
                 "model_type": engine.module.config.model_type,
                 "text_parameters": parameters,
                 "gpu_count": mesh.world,
+                "packed_scoring_attention": state["report"]["stages"][
+                    stage["name"]
+                ].get("packed_attention"),
             }
             (args.out / f"step-{entry['step']:03d}.json").write_text(
                 json.dumps(row, indent=2) + "\n"
@@ -265,6 +270,7 @@ def verify(args):
         "rollout_backend",
         "rollout_decode",
         "rollout_sliding_attention",
+        "rollout_group_shard_size",
         "micro_batch_size",
         "agent_micro_batch_size",
         "rollout_batch_size",
@@ -594,6 +600,11 @@ def main():
     )
     f.add_argument("--scoring", choices=("selected", "packed"), default="selected")
     f.add_argument("--score-batch", type=int, default=1)
+    f.add_argument(
+        "--group-shard",
+        type=int,
+        help="Assign this many samples from each prompt together across replicas",
+    )
     f.add_argument(
         "--gemma-sliding",
         choices=("grouped", "split"),

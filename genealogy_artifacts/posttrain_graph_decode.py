@@ -228,6 +228,8 @@ class GraphSampler:
         self.metrics = {
             "prefill_tokens_computed": 0,
             "prefix_tokens_reused": 0,
+            "prefix_kv_offloads": 0,
+            "prefix_kv_offload_bytes": 0,
             "decode_token_slots": 0,
             "decode_graph_captures": 0,
             "decode_graph_capture_seconds": 0.0,
@@ -326,7 +328,9 @@ class GraphSampler:
                 self.graph.cache.fill(past, rows, width)
                 self.graph.starts.copy_((width - unique_lengths)[rows, None])
                 graph = self.graph
-                self.history.park(model.device)
+                offloaded = self.history.park(model.device)
+                self.metrics["prefix_kv_offloads"] += int(offloaded > 0)
+                self.metrics["prefix_kv_offload_bytes"] += offloaded
                 del past
             if (slot - width) % 16 == 0 and graph.ids.size(0) > 1:
                 keep = active.index_select(0, live_rows).nonzero().flatten()
