@@ -5644,7 +5644,9 @@
         "mirror_sha256": [
           "cc7bf057b4dfb8e85e67cb6ca3c880f12a31b6bd4e2fca0d653bc8b76fa8d552",
           "6fbc2ca3e617c09e68a7f2519add4b86f40019c11abfba3af8c47a66107ebaac"
-        ]
+        ],
+        "rollout_parameter_flops_estimate": 242452917630660096,
+        "parameter_mfu_through_last_generation_estimate": 0.07033156217278085
       },
       {
         "trial": "fr-gemma12-02",
@@ -5681,7 +5683,9 @@
         "mirror_sha256": [
           "d2e33f5ef2ac92f6abd0259c77030df4963a560e596154f6c8dc00c6c1fa91b9",
           "82f13f5efd8124795b7e1ae117df237a5eee0837fe2f67ceae2791ecadaefb21"
-        ]
+        ],
+        "rollout_parameter_flops_estimate": 30680288193230848,
+        "parameter_mfu_through_last_generation_estimate": 0.018545580304479174
       }
     ],
     "release": [
@@ -5701,6 +5705,8 @@
         "released": true,
         "verified31": false
       }
-    ]
+    ],
+    "text_parameters": 11907350272,
+    "dense_bf16_tflops_per_gpu": 989
   }
 }
