@@ -164,6 +164,8 @@ Gemma 12B completed one native update in 238.46 s on four H200s. Update two exha
 
 Apertus binds 50M IF targets across the 200M parent's 384 updates, and 100M IF targets across the 400M parent's 769 updates. The approved shared roster has 254,383,875 eligible targets. Of the selected IF families, 12,615 and 25,410 respectively also appear in the GPT-OSS 20B or Llama 70B selections. Each parent has its own four-GPU, 64-update RL continuation. The 200M H200 baseline projects a finish between 11:33 pm Friday and 12:12 am Saturday if it starts at noon. The 400M B200 forecast misses the start deadline. At that start it would need about 26 s/SFT update to finish by midnight if RL takes 4.16 h. H200 math measurements gave 69–75 s/update, and the end-to-end B200 production rate is unmeasured. Neither RL allocation has started. SFT hardware forecasts, measured warm update times and dependent queue states are maintained by the Apertus owner in `outputs/apertus-prod-dec04/production-timing.md`.
 
+Across three full GRPO updates on four H200 SXMs, Apertus reached 3.35% end-to-end parameter MFU and 18.69% scoring parameter MFU. Throughput was 808.41 rollout and 687.76 end-to-end action tokens/s. The observed mean projects to 4.16 h for 64 updates before setup, checkpoint writes and evaluation. The H200 SFT math fixture cleared 40% MFU. If the 40% launch threshold also applies to end-to-end RL, the measured H200 RL path falls below it. Four-B200 mixed production MFU remains unmeasured.
+
 ### Model qualification
 
 | Student | Real optimizer evidence | Three-update throughput gate |

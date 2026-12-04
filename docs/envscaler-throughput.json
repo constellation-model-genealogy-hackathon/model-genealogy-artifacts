@@ -3539,6 +3539,23 @@
           "400m_latest_sft_seconds_per_update_at_forecast_if_rl_takes_4_16h": 26.175552665799735,
           "new_backfill_scenarios_before_midnight": 0,
           "new_backfill_scenarios_tested": 6
+        },
+        "h200_rl_timer": {
+          "gpu": "NVIDIA H200 SXM",
+          "node_gpus": 4,
+          "three_functional_updates": true,
+          "all_three_below_ceiling": false,
+          "total_action_tokens": 482325,
+          "weighted_rollout_action_tokens_s": 808.4084738400348,
+          "weighted_end_to_end_action_tokens_s": 687.7556201487452,
+          "end_to_end_parameter_mfu": 0.033483358718324065,
+          "scoring_parameter_mfu": 0.18691467757903096,
+          "projected_hours_per_64_updates": 4.155868943105193,
+          "update_seconds": [
+            169.77641251200112,
+            213.20327312899826,
+            318.32319850800195
+          ]
         }
       },
       "gemma-12b": {
