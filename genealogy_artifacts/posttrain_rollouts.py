@@ -543,7 +543,17 @@ def interleave_responses(
 
             def sample_group():
                 prompts = [state.trajectory.tokens + state.tokens for state in group]
-                return generate(prompts, cap)
+                if getattr(sampler, "lookup_backend", None) != "batched":
+                    return generate(prompts, cap)
+                # A resumed slice already contains policy-generated history.
+                # A fresh tool observation starts the repetition check over.
+                sampler.resuming_lookup = all(
+                    len(state.tokens) >= 128 for state in group
+                )
+                try:
+                    return generate(prompts, cap)
+                finally:
+                    sampler.resuming_lookup = False
 
             def accept(index, response):
                 state = group[index]

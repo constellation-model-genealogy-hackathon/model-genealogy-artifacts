@@ -301,6 +301,7 @@ class GraphSampler:
         self.lookup_tokens = lookup_tokens
         self.lookup_backend = lookup_backend
         self.lookup_rows = lookup_rows
+        self.resuming_lookup = False
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -317,6 +318,7 @@ class GraphSampler:
             "decode_graph_capture_seconds": 0.0,
             "prompt_lookup_responses": 0,
             "prompt_lookup_multirow_waves": 0,
+            "prompt_lookup_resumed_rows": 0,
             "prompt_lookup_tokens": 0,
             "prompt_lookup_seconds": 0.0,
         }
@@ -441,8 +443,10 @@ class GraphSampler:
             if (
                 self.lookup_tokens
                 and live_rows.numel() <= self.lookup_rows
-                and slot - width >= 127
-                and (slot - width + 1) % 64 == 0
+                and (
+                    (slot == width and self.resuming_lookup)
+                    or (slot - width >= 127 and (slot - width + 1) % 64 == 0)
+                )
                 and end - slot >= 65
             ):
                 candidates = repeated_live_prefixes(
@@ -502,6 +506,8 @@ class GraphSampler:
                         tail_end = slot + 1 + tail.size(1)
                         sequences[row, slot + 1 : tail_end].copy_(tail[0])
                         finish = max(finish, tail_end)
+                    if slot == width:
+                        self.metrics["prompt_lookup_resumed_rows"] += len(candidates)
                     if len(candidates) > 1:
                         self.metrics["prompt_lookup_multirow_waves"] += 1
                     return sequences[:, :finish]

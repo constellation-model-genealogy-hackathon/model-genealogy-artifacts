@@ -1217,6 +1217,47 @@ def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family,
     assert sampler.metrics["prompt_lookup_forwards"] == 3 * rows
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph response slices")
+@pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@torch.no_grad()
+def test_resumed_repeated_slices_verify_from_the_first_new_token(family):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+    from genealogy_artifacts.posttrain_rollouts import interleave_responses
+
+    model = student(family, "cuda").to(torch.bfloat16)
+    model.generation_config.suppress_tokens = [i for i in range(64) if i != 7]
+    sampler = GraphSampler(
+        [2], lookup_tokens=32, lookup_backend="batched", lookup_rows=2
+    )
+    items = [Trajectory(None, [4, 5], [False, False]) for _ in range(2)]
+    submitted = []
+
+    def advance(item, ids, capped, turn):
+        assert capped and turn == 1
+        submitted.append(ids)
+        return True
+
+    with ThreadPoolExecutor(2) as pool:
+        interleave_responses(
+            items,
+            sampler,
+            lambda p, c: sampler(model, TOKENIZER, p, c, 0.8),
+            advance,
+            pool,
+            None,
+            quantum=144,
+            width=2,
+            context=1024,
+            max_tokens=225,
+        )
+    assert submitted == [[7] * 225] * 2
+    assert sampler.metrics["prompt_lookup_resumed_rows"] == 2
+    assert sampler.metrics["prompt_lookup_tokens"] == 80 * 2
+    assert not sampler.resuming_lookup
+
+
 def test_verified_tail_respects_compacted_rows_and_requires_every_live_match():
     from genealogy_artifacts.posttrain_graph_decode import repeated_live_prefixes
 
