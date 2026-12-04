@@ -143,6 +143,7 @@ def validate_stage(step, datasets):
                 "rollout_sliding_attention",
                 "rollout_group_shard_size",
                 "rollout_session_batch_size",
+                "score_pack_tokens",
             }
             if rl
             else {"batch_sizes", "final_draw_targets"}
@@ -265,6 +266,10 @@ def validate_stage(step, datasets):
             del step["rollout_decode"]
         if step["logprob_backend"] not in ("dense", "selected", "packed"):
             raise ValueError("logprob_backend must be dense, selected or packed")
+        if "score_pack_tokens" in step:
+            integer(step["score_pack_tokens"], "score_pack_tokens", step["context"])
+            if step["logprob_backend"] != "packed":
+                raise ValueError("score_pack_tokens requires packed policy scoring")
         if step["rollout_backend"] not in (
             "transformers",
             "cached",

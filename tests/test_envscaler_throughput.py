@@ -809,3 +809,23 @@ def test_graph_experts_change_routes_on_replay_with_empty_and_multitile_groups()
         graph.replay()
         native = grouped_mm_experts_forward(experts, hidden, indices, scores)
         torch.testing.assert_close(out, native, atol=0.002, rtol=0.025)
+
+
+def test_longer_policy_scoring_packs_preserve_episode_context_and_order():
+    from genealogy_artifacts.posttrain_updates import rl_minibatches
+
+    def pair(index, length):
+        task = Task(str(index), [], agent={"kind": "envscaler"})
+        return Trajectory(task, [1] * length, [True] * length), 0.5
+
+    rows = [pair(i, length) for i, length in enumerate((9, 7, 11, 14, 9))]
+    spec = {
+        "logprob_backend": "packed",
+        "context": 16,
+        "micro_batch_size": 4,
+        "agent_micro_batch_size": 4,
+        "score_pack_tokens": 32,
+    }
+    assert rl_minibatches(rows, spec) == [rows[:3], rows[3:]]
+    with pytest.raises(ValueError, match="exceeds configured context"):
+        rl_minibatches([pair(5, 17)], spec)

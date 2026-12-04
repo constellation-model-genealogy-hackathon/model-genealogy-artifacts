@@ -17,7 +17,7 @@ from .attention import (
 from .fused_loss import patch_fused_loss
 from .packing import collate
 from .posttrain_data import Example
-from .posttrain_rollouts import padded, rollout
+from .posttrain_rollouts import Trajectory, padded, rollout
 from .posttrain_weights import GEMMA_TEXT
 from .tokenization import IGNORE
 
@@ -183,16 +183,17 @@ def sft_attention(model, *, fused_loss=False):
         model.set_attn_implementation(previous)
 
 
-def sft_minibatches(rows, width, context, *, example):
+def sft_minibatches(rows, width, context, *, example, pack_tokens=None):
     """Limit each flattened microbatch by examples and total input tokens."""
+    limit = context if pack_tokens is None else pack_tokens
     chunk, tokens = [], 0
     for row in rows:
         length = len(example(row).tokens)
         if length > context:
-            raise ValueError(
-                f"SFT example {example(row).key} exceeds configured context"
-            )
-        if chunk and (len(chunk) == width or tokens + length > context):
+            item = example(row)
+            key = item.task.key if isinstance(item, Trajectory) else item.key
+            raise ValueError(f"Example {key} exceeds configured context")
+        if chunk and (len(chunk) == width or tokens + length > limit):
             yield chunk
             chunk, tokens = [], 0
         chunk.append(row)
@@ -423,7 +424,11 @@ def rl_minibatches(effective, spec):
                 (agentic, spec.get("agent_micro_batch_size", 1)),
             )
             for pack in sft_minibatches(
-                group, width, spec["context"], example=lambda pair: pair[0]
+                group,
+                width,
+                spec["context"],
+                example=lambda pair: pair[0],
+                pack_tokens=spec.get("score_pack_tokens"),
             )
         ]
     return [
