@@ -146,6 +146,8 @@ def fixture(args):
         stage["rollout_slice_to_shortest"] = True
     if getattr(args, "fused_global_backward", False):
         stage["fused_global_backward"] = True
+    if getattr(args, "overlap_zero3_comm", False):
+        stage["zero3_overlap_comm"] = True
     if getattr(args, "compile_policy_loss", False):
         stage["compile_policy_loss"] = True
     if args.refill_sessions:
@@ -476,6 +478,7 @@ def verify(args):
         "rollout_bucket_prefill",
         "rollout_prefill_chunk_tokens",
         "zero3_cpu_parameter_shards",
+        "zero3_overlap_comm",
         "rollout_fused_pointwise",
         "rollout_refill_sessions",
         "rollout_slice_to_shortest",
@@ -861,6 +864,11 @@ def main():
         "--fused-pointwise",
         action="store_true",
         help="Fuse Gemma BF16 RMSNorm and GeGLU during rollout",
+    )
+    f.add_argument(
+        "--overlap-zero3-comm",
+        action="store_true",
+        help="Overlap BF16 parameter prefetch and GRPO gradient reductions",
     )
     f.add_argument(
         "--cpu-parameter-shards",

@@ -155,6 +155,7 @@ def validate_stage(step, datasets):
                 "rollout_bucket_prefill",
                 "rollout_prefill_chunk_tokens",
                 "zero3_cpu_parameter_shards",
+                "zero3_overlap_comm",
                 "rollout_fused_pointwise",
                 "rollout_refill_sessions",
                 "rollout_slice_to_shortest",
@@ -361,6 +362,11 @@ def validate_stage(step, datasets):
                 raise ValueError(
                     "Multi-row prompt lookup requires batched verification"
                 )
+        if (
+            "zero3_overlap_comm" in step
+            and type(step["zero3_overlap_comm"]) is not bool
+        ):
+            raise ValueError("zero3_overlap_comm must be a boolean")
         if "zero3_cpu_parameter_shards" in step:
             if type(step["zero3_cpu_parameter_shards"]) is not bool:
                 raise ValueError("zero3_cpu_parameter_shards must be a boolean")

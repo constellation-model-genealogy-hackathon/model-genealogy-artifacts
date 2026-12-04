@@ -120,6 +120,10 @@ def engine_config(stage, world, placement="cpu"):
             "device": "cpu",
             "pin_memory": True,
         }
+    if stage.get("zero3_overlap_comm"):
+        config["zero_optimization"].update(
+            overlap_comm=True, stage3_prefetch_bucket_size=50_000_000
+        )
     return config
 
 
@@ -1472,7 +1476,7 @@ def gpu_topology(devices):
     }
 
 
-def gpu_transient_bytes(model, world, bucket_elements):
+def gpu_transient_bytes(model, world, bucket_elements, *, prefetch_elements=0):
     largest = max(param.numel() for param in model.parameters())
     module_gather = max(
         sum(
@@ -1492,6 +1496,12 @@ def gpu_transient_bytes(model, world, bucket_elements):
     gpu_transient = 4 * (module_gather + bucket_elements) + max(
         large_gradient, 8 * bucket_elements
     )
+    if prefetch_elements:
+        # ZeRO may fetch a whole submodule beyond the requested prefetch bucket
+        # and keep the previous FP32 reduce-scatter in flight on a side stream.
+        gpu_transient += 4 * (prefetch_elements + module_gather) + max(
+            large_gradient, 8 * bucket_elements
+        )
     return largest, gpu_transient
 
 
@@ -1518,7 +1528,10 @@ def preflight(
             model = construct_sharded_model(read_config(source))
         layout = planned_layout(model, mesh.world, zero["sub_group_size"], ratio)
         largest, transient = gpu_transient_bytes(
-            model, mesh.world, zero["reduce_bucket_size"]
+            model,
+            mesh.world,
+            zero["reduce_bucket_size"],
+            prefetch_elements=zero.get("stage3_prefetch_bucket_size", 0),
         )
         return layout, largest, transient
 
@@ -1580,6 +1593,8 @@ def preflight(
             "bf16_parameter_shard_device": "cpu" if cpu_shards else "cuda",
             "gpu_state_bytes_per_rank": gpu_bytes,
             "gpu_collective_bytes_per_rank": gpu_transient,
+            "zero3_overlap_comm": zero.get("overlap_comm", False),
+            "zero3_prefetch_elements": zero.get("stage3_prefetch_bucket_size", 0),
             "host_bytes_required": host_peak,
             "gpu_bytes_required_per_rank": gpu_floor,
             "scratch_bytes_required": scratch,

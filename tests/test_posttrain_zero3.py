@@ -1195,6 +1195,31 @@ def test_120b_gpu_transients_include_full_precision_reduction():
     assert transient >= 6 * largest + 4 * expert_elements
 
 
+def test_scoring_collective_prefetch_is_opt_in_and_reserves_workspace():
+    from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
+
+    from genealogy_artifacts.posttrain_zero3 import engine_config, gpu_transient_bytes
+
+    stage = {"max_grad_norm": 1.0, "lr": 1e-5, "weight_decay": 0.0}
+    baseline = DeepSpeedZeroConfig(**engine_config(stage, 16)["zero_optimization"])
+    stage.update(zero3_cpu_parameter_shards=True, zero3_overlap_comm=True)
+    pipelined = DeepSpeedZeroConfig(**engine_config(stage, 16)["zero_optimization"])
+    assert not baseline.overlap_comm and baseline.prefetch_bucket_size == 0
+    assert pipelined.overlap_comm and pipelined.prefetch_bucket_size == 50_000_000
+    assert pipelined.offload_param.pin_memory
+    with torch.device("meta"):
+        head = torch.nn.Linear(3072, 32_768, bias=False)
+    original = gpu_transient_bytes(head, 16, baseline.reduce_bucket_size)
+    overlap = gpu_transient_bytes(
+        head,
+        16,
+        pipelined.reduce_bucket_size,
+        prefetch_elements=pipelined.prefetch_bucket_size,
+    )
+    assert overlap[0] == original[0]
+    assert overlap[1] - original[1] >= 4 * (head.weight.numel() + 50_000_000)
+
+
 def test_scalar_timing_fixture_reserves_live_state_and_production_reserves_writes(
     tiny_gpt_oss, tmp_path, monkeypatch
 ):
