@@ -1033,6 +1033,49 @@ def test_interleaved_response_slices_keep_native_actions_masks_and_turn_limits()
     assert sliced[3] != expected[3]
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_sliced_decode_overlaps_the_next_wave_with_a_blocked_native_reply(fail):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from genealogy_artifacts.posttrain_rollouts import interleave_responses
+
+    sampler = SimpleNamespace(on_response=None)
+    waiting, release, finished = Event(), Event(), Event()
+    items = [Trajectory(None, [n], [False]) for n in (1, 2)]
+    calls = []
+
+    def advance(item, tokens, capped, turn):
+        assert not capped and tokens == [3] and turn == 1
+        calls.append(item.tokens[0])
+        if item is items[0]:
+            waiting.set()
+            assert release.wait(5)
+            finished.set()
+        return True
+
+    def generate(prompts, cap):
+        response = ([3], False)
+        if prompts == [[2]]:
+            assert waiting.wait(5)
+            release.set()
+            if fail:
+                raise ValueError("second decode failed")
+        sampler.on_response(0, response)
+        return [response]
+
+    with ThreadPoolExecutor(2) as pool:
+        args = (items, sampler, generate, advance, pool, None)
+        options = dict(quantum=3, width=1, context=16, max_tokens=8)
+        if fail:
+            with pytest.raises(ValueError, match="second decode failed"):
+                interleave_responses(*args, **options)
+        else:
+            interleave_responses(*args, **options)
+    assert finished.is_set() and sampler.on_response is None
+    assert sorted(calls) == ([1] if fail else [1, 2])
+
+
 def test_response_slicing_rejects_length_dependent_generation():
     from transformers import GenerationConfig
 

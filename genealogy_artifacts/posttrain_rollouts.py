@@ -2,7 +2,7 @@
 
 import json
 import re
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
@@ -443,28 +443,42 @@ class WorkerConnections:
         return self.threads.client.post(*args, **kwargs)
 
 
-def pipelined_turn(sampler, generate, group, advance, pool, timings):
-    """Start independent native turns as their EOS rows finish decoding."""
-    pending = {}
+def dispatch_responses(sampler, generate, group, accept, timings):
+    """Dispatch each row once, including EOS rows emitted during graph replay."""
+    sent = set()
 
     def dispatch(index, response):
-        if index in pending:
+        if index in sent:
             raise RuntimeError("A generated row was dispatched twice")
-        pending[index] = pool.submit(advance, (group[index], response))
+        sent.add(index)
+        accept(index, response)
 
     sampler.on_response = dispatch
     try:
         samples = generate()
+        if len(samples) != len(group):
+            raise ValueError("Expected one response per active episode")
         if timings is not None:
             timings["early_tool_dispatches"] = timings.get(
                 "early_tool_dispatches", 0
-            ) + len(pending)
+            ) + len(sent)
         for index, response in enumerate(samples):
-            if index not in pending:
+            if index not in sent:
                 dispatch(index, response)
     finally:
-        # Let each native operation finish before the next turn or session close.
         sampler.on_response = None
+
+
+def pipelined_turn(sampler, generate, group, advance, pool, timings):
+    """Start independent native turns as their EOS rows finish decoding."""
+    pending = {}
+
+    def accept(index, response):
+        pending[index] = pool.submit(advance, (group[index], response))
+
+    try:
+        dispatch_responses(sampler, generate, group, accept, timings)
+    finally:
         start = perf_counter()
         wait(pending.values())
         if timings is not None:
@@ -497,47 +511,62 @@ def interleave_responses(
 ):
     """Share decode slots between long actions and other native episodes."""
     ready = [PendingResponse(item) for item in batch]
-    while ready:
-        # Once a single session remains, it can use its full response allowance.
-        limit = quantum if len(ready) > 1 else max_tokens
-        cap = min(limit, ready[0].remaining(context, max_tokens))
-        group, waiting = [], []
-        for state in ready:
-            if (
-                len(group) < width
-                and min(limit, state.remaining(context, max_tokens)) == cap
-            ):
-                group.append(state)
-            else:
-                waiting.append(state)
+    pending = {}
 
-        def sample_group():
-            prompts = [
-                state.trajectory.tokens + state.tokens
-                if state.tokens
-                else state.trajectory.tokens
-                for state in group
-            ]
-            return generate(prompts, cap)
+    try:
+        while ready or pending:
+            if not ready:
+                start = perf_counter()
+                wait(pending, return_when=FIRST_COMPLETED)
+                if timings is not None:
+                    timings["environment_phase_seconds"] += perf_counter() - start
+            for future, state in tuple(pending.items()):
+                if future.done():
+                    del pending[future]
+                    if not future.result():
+                        ready.append(state)
+            if not ready:
+                continue
 
-        def accept(pair):
-            state, (tokens, capped) = pair
-            allowance = state.remaining(context, max_tokens)
-            if not tokens or len(tokens) > cap or (capped and len(tokens) != cap):
-                raise ValueError("Decoder returned an invalid response slice")
-            state.tokens.extend(tokens)
-            if capped and len(tokens) < allowance:
-                return False
-            done = advance(state.trajectory, state.tokens, capped, state.turn)
-            state.turn += 1
-            state.tokens = []
-            return done
+            limit = quantum if len(ready) + len(pending) > 1 else max_tokens
+            cap = min(limit, ready[0].remaining(context, max_tokens))
+            group, waiting = [], []
+            for state in ready:
+                if (
+                    len(group) < width
+                    and min(limit, state.remaining(context, max_tokens)) == cap
+                ):
+                    group.append(state)
+                else:
+                    waiting.append(state)
+            ready = waiting
 
-        done = pipelined_turn(sampler, sample_group, group, accept, pool, timings)
-        waiting.extend(
-            state for state, ended in zip(group, done, strict=True) if not ended
-        )
-        ready = waiting
+            def sample_group():
+                prompts = [state.trajectory.tokens + state.tokens for state in group]
+                return generate(prompts, cap)
+
+            def accept(index, response):
+                state = group[index]
+                tokens, capped = response
+                allowance = state.remaining(context, max_tokens)
+                if not tokens or len(tokens) > cap or (capped and len(tokens) != cap):
+                    raise ValueError("Decoder returned an invalid response slice")
+                state.tokens.extend(tokens)
+                if capped and len(tokens) < allowance:
+                    ready.append(state)
+                    return
+                # The worker owns this action and session until its reply arrives.
+                future = pool.submit(
+                    advance, state.trajectory, state.tokens, capped, state.turn
+                )
+                pending[future] = state
+                state.turn += 1
+                state.tokens = []
+
+            dispatch_responses(sampler, sample_group, group, accept, timings)
+    finally:
+        # The caller closes every native session on exit, including on exceptions.
+        wait(pending)
 
 
 def check_response_quantum(model):
