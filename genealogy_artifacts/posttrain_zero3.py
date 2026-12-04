@@ -316,6 +316,7 @@ class CollectiveRollouts:
                     split_sliding=spec.get("rollout_sliding_attention") == "split",
                     lookup_tokens=spec.get("rollout_prompt_lookup_tokens", 0),
                     lookup_backend=spec.get("rollout_lookup_backend", "transformers"),
+                    lookup_rows=spec.get("rollout_lookup_rows", 1),
                     prefix_batches=spec.get("rollout_prefix_batches", 1),
                     bucket_prefill=spec.get("rollout_bucket_prefill", False),
                 )

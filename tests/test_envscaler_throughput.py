@@ -1167,24 +1167,48 @@ def test_batched_verification_matches_native_greedy_after_rejected_drafts(family
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Gemma verified graph tail")
 @pytest.mark.parametrize("family", [Gemma4TextConfig, Gemma4UnifiedTextConfig])
+@pytest.mark.parametrize("rows", [1, 3])
 @torch.no_grad()
-def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family):
+def test_batched_prompt_lookup_accepts_only_sampled_tokens_and_obeys_cap(family, rows):
     from genealogy_artifacts.posttrain_graph_decode import GraphSampler
 
     model = student(family, "cuda").to(torch.bfloat16)
     model.generation_config.suppress_tokens = [
         i for i in range(model.config.vocab_size) if i != 7
     ]
-    sampler = GraphSampler([2], lookup_tokens=32, lookup_backend="batched")
+    sampler = GraphSampler(
+        [2],
+        lookup_tokens=32,
+        lookup_backend="batched",
+        lookup_rows=rows,
+    )
     with torch.device("cuda"):
-        generated = sampler(model, TOKENIZER, [[7] * 140], 225, 0.8)
-    assert generated == [([7] * 225, True)]
-    assert sampler.metrics["prompt_lookup_tokens"] == 97
+        generated = sampler(
+            model, TOKENIZER, [[7] * (140 + i) for i in range(rows)], 225, 0.8
+        )
+    assert generated == [([7] * 225, True)] * rows
+    assert sampler.metrics["prompt_lookup_tokens"] == 97 * rows
+    assert sampler.metrics["prompt_lookup_multirow_waves"] == int(rows > 1)
     assert (
         sampler.metrics["prompt_lookup_proposed"]
         == sampler.metrics["prompt_lookup_accepted"]
     )
-    assert sampler.metrics["prompt_lookup_forwards"] == 3
+    assert sampler.metrics["prompt_lookup_forwards"] == 3 * rows
+
+
+def test_verified_tail_respects_compacted_rows_and_requires_every_live_match():
+    from genealogy_artifacts.posttrain_graph_decode import repeated_live_prefixes
+
+    sequences = torch.arange(6 * 160).reshape(6, 160)
+    sequences[4, 5:] = 8
+    sequences[1, 9:] = 16
+    graph = SimpleNamespace(starts=torch.tensor([[5], [0], [9], [5]]))
+    live = torch.tensor([4, 2, 1])
+    active = torch.tensor([False, True, False, False, True, False])
+    allowed = repeated_live_prefixes(graph, sequences, live, active, 159)
+    assert [(c, r, s) for c, r, s, _ in allowed] == [(0, 4, 5), (2, 1, 9)]
+    active[2] = True
+    assert repeated_live_prefixes(graph, sequences, live, active, 159) == []
 
 
 @torch.no_grad()

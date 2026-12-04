@@ -124,6 +124,8 @@ def fixture(args):
         stage["rollout_bucket_prefill"] = True
     if args.lookup_backend is not None:
         stage["rollout_lookup_backend"] = args.lookup_backend
+    if args.lookup_rows is not None:
+        stage["rollout_lookup_rows"] = args.lookup_rows
     if args.action_format is not None:
         stage["rollout_action_format"] = args.action_format
     args.out.write_text(yaml.safe_dump(recipe, sort_keys=False))
@@ -387,6 +389,7 @@ def verify(args):
         "score_pack_tokens",
         "rollout_prompt_lookup_tokens",
         "rollout_lookup_backend",
+        "rollout_lookup_rows",
         "rollout_prefix_batches",
         "rollout_bucket_prefill",
         "rollout_response_quantum",
@@ -746,6 +749,11 @@ def main():
         "--lookup-tokens",
         type=int,
         help="Verify up to this many prompt tokens on a repetitive rollout tail",
+    )
+    f.add_argument(
+        "--lookup-rows",
+        type=int,
+        help="Verify a compacted wave when all its remaining responses repeat a prefix",
     )
     f.add_argument(
         "--score-pack-tokens", type=int, help="Total transcript tokens per scoring pack"

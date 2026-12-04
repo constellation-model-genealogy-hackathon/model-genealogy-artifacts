@@ -258,6 +258,24 @@ class DecodeGraph:
         return self.logits[: tokens.size(0)]
 
 
+def repeated_live_prefixes(graph, sequences, live_rows, active, slot):
+    """Verify a compacted wave only when every remaining row has a repeated suffix."""
+    live = active.index_select(0, live_rows).nonzero().flatten()
+    rows = live_rows.index_select(0, live)
+    starts = graph.starts[:, 0].index_select(0, live)
+    candidates = []
+    matches = []
+    for cache_row, row, start in torch.stack((live, rows, starts), dim=1).tolist():
+        prefix = sequences[row : row + 1, start : slot + 1]
+        if prefix.size(1) < 128:
+            return []
+        matches.append(
+            (prefix[:, :-64].unfold(1, 64, 1) == prefix[:, None, -64:]).all(-1).any()
+        )
+        candidates.append((cache_row, row, start, prefix))
+    return candidates if matches and torch.stack(matches).all().item() else []
+
+
 class GraphSampler:
     """Own graphs for one gather only. ZeRO may change weight addresses on re-gather."""
 
@@ -269,6 +287,7 @@ class GraphSampler:
         split_sliding=False,
         lookup_tokens=0,
         lookup_backend="transformers",
+        lookup_rows=1,
         prefix_batches=1,
         bucket_prefill=False,
     ):
@@ -277,6 +296,7 @@ class GraphSampler:
         self.split_sliding = split_sliding
         self.lookup_tokens = lookup_tokens
         self.lookup_backend = lookup_backend
+        self.lookup_rows = lookup_rows
         self.on_response = None
         self.graph = None
         self.smaller = {}
@@ -292,6 +312,7 @@ class GraphSampler:
             "decode_graph_captures": 0,
             "decode_graph_capture_seconds": 0.0,
             "prompt_lookup_responses": 0,
+            "prompt_lookup_multirow_waves": 0,
             "prompt_lookup_tokens": 0,
             "prompt_lookup_seconds": 0.0,
         }
@@ -414,71 +435,70 @@ class GraphSampler:
                     graph.starts.copy_(starts)
             if (
                 self.lookup_tokens
-                and graph.ids.size(0) == 1
+                and live_rows.numel() <= self.lookup_rows
                 and slot - width >= 127
                 and (slot - width + 1) % 64 == 0
                 and end - slot >= 65
             ):
-                row = live_rows.item()
-                start = graph.starts.item()
-                prefix = sequences[row : row + 1, start : slot + 1]
-                # A long repeated suffix with room for a continuation identifies
-                # a candidate for target-model verification on the remaining row.
-                if (
-                    prefix.size(1) >= 128
-                    and (prefix[:, :-64].unfold(1, 64, 1) == prefix[:, None, -64:])
-                    .all(-1)
-                    .any()
-                    .item()
-                ):
-                    past = graph.cache.native_row(model.config, 0, start, slot)
-                    began = perf_counter()
-                    if self.lookup_backend == "batched":
-                        from .posttrain_lookup import verify_tail
+                candidates = repeated_live_prefixes(
+                    graph, sequences, live_rows, active, slot
+                )
+                if candidates:
+                    sequences[:, slot + 1 :].fill_(pad)
+                    finish = slot + 1
+                    for cache_row, row, start, prefix in candidates:
+                        past = graph.cache.native_row(
+                            model.config, cache_row, start, slot
+                        )
+                        began = perf_counter()
+                        if self.lookup_backend == "batched":
+                            from .posttrain_lookup import verify_tail
 
-                        if not all(
-                            type(p) in (SparseSuppression, TemperatureLogitsWarper)
-                            for p in logits_processor
-                        ) or not all(
-                            type(c) in (MaxLengthCriteria, EosTokenCriteria)
-                            for c in stopping_criteria
-                        ):
-                            raise ValueError(
-                                "Batched verification requires stateless sampling "
-                                "and only EOS or length stops"
+                            if not all(
+                                type(p) in (SparseSuppression, TemperatureLogitsWarper)
+                                for p in logits_processor
+                            ) or not all(
+                                type(c) in (MaxLengthCriteria, EosTokenCriteria)
+                                for c in stopping_criteria
+                            ):
+                                raise ValueError(
+                                    "Batched verification requires stateless sampling "
+                                    "and only EOS or length stops"
+                                )
+                            tail, stats = verify_tail(
+                                model,
+                                prefix,
+                                past,
+                                end - slot - 1,
+                                self.lookup_tokens,
+                                logits_processor,
+                                self.stops,
+                                sample=generation_config.do_sample,
                             )
-                        tail, stats = verify_tail(
-                            model,
-                            prefix,
-                            past,
-                            end - slot - 1,
-                            self.lookup_tokens,
-                            logits_processor,
-                            self.stops,
-                            sample=generation_config.do_sample,
-                        )
-                        for key, value in stats.items():
-                            self.metrics[key] = self.metrics.get(key, 0) + value
-                    else:
-                        lookup_config = copy(generation_config)
-                        lookup_config.max_length = None
-                        output = model.generate(
-                            prefix,
-                            attention_mask=torch.ones_like(prefix),
-                            generation_config=lookup_config,
-                            past_key_values=past,
-                            max_new_tokens=end - slot - 1,
-                            prompt_lookup_num_tokens=self.lookup_tokens,
-                            max_matching_ngram_size=4,
-                            synced_gpus=False,
-                        )
-                        tail = output[:, prefix.size(1) :]
-                    self.metrics["prompt_lookup_responses"] += 1
-                    self.metrics["prompt_lookup_tokens"] += tail.size(1)
-                    self.metrics["prompt_lookup_seconds"] += perf_counter() - began
-                    finish = slot + 1 + tail.size(1)
-                    sequences[:, slot + 1 : finish].fill_(pad)
-                    sequences[row, slot + 1 : finish].copy_(tail[0])
+                            for key, value in stats.items():
+                                self.metrics[key] = self.metrics.get(key, 0) + value
+                        else:
+                            lookup_config = copy(generation_config)
+                            lookup_config.max_length = None
+                            output = model.generate(
+                                prefix,
+                                attention_mask=torch.ones_like(prefix),
+                                generation_config=lookup_config,
+                                past_key_values=past,
+                                max_new_tokens=end - slot - 1,
+                                prompt_lookup_num_tokens=self.lookup_tokens,
+                                max_matching_ngram_size=4,
+                                synced_gpus=False,
+                            )
+                            tail = output[:, prefix.size(1) :]
+                        self.metrics["prompt_lookup_responses"] += 1
+                        self.metrics["prompt_lookup_tokens"] += tail.size(1)
+                        self.metrics["prompt_lookup_seconds"] += perf_counter() - began
+                        tail_end = slot + 1 + tail.size(1)
+                        sequences[row, slot + 1 : tail_end].copy_(tail[0])
+                        finish = max(finish, tail_end)
+                    if len(candidates) > 1:
+                        self.metrics["prompt_lookup_multirow_waves"] += 1
                     return sequences[:, :finish]
             self.metrics["decode_token_slots"] += graph.ids.size(0)
             current = graph.replay(chosen.index_select(0, live_rows), slot)
