@@ -21,6 +21,19 @@ The production plan allocates $4,000 to 16 RL continuations across five students
 For dense models, the speed comparison uses nominal parameter count at matched token work. The budget weights also account for GPU count and node price. The Llama planning row assumes ideal doubling from four to eight H200s. GPT-OSS uses its nominal size for the spending allocation. Routed expert work and memory traffic require separate measurements. Multiply the observed Apertus time by the applicable size ratio for a same-work speed reference. Natural episode lengths, prefill tokens, generated tokens and scored tokens can differ substantially by student. The earlier 571.8-second figure came from splitting a six-model cost allocation evenly by update time. GPT-OSS 120B is deferred.
 
 
+## Same-work BF16 decoder comparison
+
+One H200 replayed a 1,024-token prefix followed by the same 128 forced tokens per row using a 4,096-token KV capacity. The rates use the median of three timed repetitions. They measure decoding alone. Both Gemma 12B variants used BF16 split-K on the 512-wide global layers.
+
+| Rows/GPU | Apertus 8B tokens/s | Gemma 12B grouped sliding tokens/s | 12B time relative to 8B | Gemma 12B split sliding tokens/s | Split final logits relative L2 | Matching final argmax rows | 12B grouped peak GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 90.1 | 57.8 | 1.56× | 65.6 | 3.92% | 1/1 | 22.9 |
+| 8 | 670.3 | 416.6 | 1.61× | 462.4 | 4.07% | 7/8 | 25.6 |
+| 16 | 1,277.6 | 757.0 | 1.69× | 829.1 | 4.43% | 12/16 | 28.6 |
+| 32 | 2,067.9 | 1,299.7 | 1.59× | 1,472.3 | 4.77% | 31/32 | 34.7 |
+
+The selection requires relative L2 at most 2.5% and at least 90% matching final argmax rows at every width. Within those bounds, split must improve widths 16 and 32 by at least 3% and regress widths 1 and 8 by at most 3%. Gemma 12B uses grouped sliding attention for the normal trainer.
+
 ## Four-H200 Apertus measurements
 
 The runs below started from the released BF16 Apertus 1.5 8B text weights. The first update uses the same prompt schedule and sampling configuration in each measurement. Numerically different attention kernels can change the sampled actions, episode durations and number of groups contributing gradients. The qualification rental costs $21.80395 per node-hour including disk.
@@ -80,7 +93,7 @@ A second 32-row trial spread four samples from each prompt to each of two replic
 | Student | Real optimizer evidence | Three-update throughput gate |
 | --- | --- | --- |
 | Apertus 1.5 8B | Three successive 256-episode updates with the repaired worker and distributed AdamW | Two of three passed the 218.6 s ceiling in the 32-episode-per-GPU trial. |
-| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Full-size fixed-work comparison underway on four H200s. |
+| Gemma 4 12B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 42 generated tokens/s | Fixed-work BF16 replay measured at four batch sizes. The full native update measurement is underway. |
 | Gemma 4 31B IT | Earlier trained-SFT-export smoke passed, 16 episodes, 63 generated tokens/s | Waiting for 12B. |
 | GPT-OSS 20B | Existing Harmony and ZeRO-3 regression coverage | Waiting for Gemma 31B. |
 | Llama 3.1 70B Instruct | Pinned weight access checked | Waiting for GPT-OSS 20B. A full 70B BF16 rollout replica plus training state requires a different memory layout on H200. |
@@ -123,6 +136,8 @@ Moving the portable gather to the CPU writer cut its foreground pause by 62%. It
 ## Qualification spend
 
 Vast instance `64027241` was released on December 4, 2026. At 08:27 UTC the provider had posted **$25.95 of the $64.00 authorization**, leaving $38.05. The itemization is $24.606 for compute, $0.908 for disk, and $0.434 for transfer. Engaging job `31579979` was eligible for both the standard and preemptible GPU partitions. It was withdrawn while pending after the equivalent H200 check passed and used zero allocation time. The private qualification kept the scalar reports and disposed of the model and optimizer weights. The earlier Gemma SFT qualification used a separate $40.54, for $66.49 across the two authorizations.
+
+The local regression suite covering grouped decode, Gemma replay, native session batching, GPT-OSS attention sinks and routed BF16 projections passed 355 checks with 26 skips. The interleaved native session scheduling check also passed separately.
 
 The RL qualification budget is $200. As of 09:53 UTC the provider had posted **$51.42** across both RL rentals, including $25.47 on the active four-H200 node. Engaging allocations have zero rental cost.
 

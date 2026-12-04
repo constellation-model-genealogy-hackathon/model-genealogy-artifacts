@@ -861,5 +861,237 @@
     "current_rl_posted_usd": 51.42,
     "free_engaging_usd": 0,
     "previous_separate_gemma_qualification_usd": 40.544
+  },
+  "fixed_work_h200_bf16_decode": {
+    "trace": "1024 initial tokens, 128 forced tokens per row, KV capacity 4096, median of three timed replays. One H200 per measurement.",
+    "Apertus 8B": [
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "apertus1p5_text",
+        "text_parameters": 8609083456,
+        "precision": "BF16",
+        "batch": 1,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": null,
+            "global_decode_backend": "grouped",
+            "median_seconds": 1.420741467998596,
+            "decoded_tokens_per_second": 90.09380164029005,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 1,
+            "peak_allocated_gib": 16.72549057006836
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "apertus1p5_text",
+        "text_parameters": 8609083456,
+        "precision": "BF16",
+        "batch": 8,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": null,
+            "global_decode_backend": "grouped",
+            "median_seconds": 1.5277724859988666,
+            "decoded_tokens_per_second": 670.2568670298463,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 8,
+            "peak_allocated_gib": 20.240878105163574
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "apertus1p5_text",
+        "text_parameters": 8609083456,
+        "precision": "BF16",
+        "batch": 16,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": null,
+            "global_decode_backend": "grouped",
+            "median_seconds": 1.6029915769977379,
+            "decoded_tokens_per_second": 1277.6112048172604,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 16,
+            "peak_allocated_gib": 24.258463859558105
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "apertus1p5_text",
+        "text_parameters": 8609083456,
+        "precision": "BF16",
+        "batch": 32,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": null,
+            "global_decode_backend": "grouped",
+            "median_seconds": 1.980750115999399,
+            "decoded_tokens_per_second": 2067.9034507759397,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 32,
+            "peak_allocated_gib": 32.29363536834717
+          }
+        ]
+      }
+    ],
+    "Gemma 12B": [
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "gemma4_unified_text",
+        "text_parameters": 11907350272,
+        "precision": "BF16",
+        "batch": 1,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": "grouped",
+            "global_decode_backend": "split",
+            "median_seconds": 2.212849682000524,
+            "decoded_tokens_per_second": 57.8439652006917,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 1,
+            "peak_allocated_gib": 22.94928550720215
+          },
+          {
+            "sliding_decode_backend": "split",
+            "global_decode_backend": "split",
+            "median_seconds": 1.9523999350021768,
+            "decoded_tokens_per_second": 65.56033817930715,
+            "relative_l2_final_logits": 0.039212970295476594,
+            "max_abs_final_logits": 0.8359375,
+            "matching_final_argmax_rows": 1,
+            "peak_allocated_gib": 22.94928550720215
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "gemma4_unified_text",
+        "text_parameters": 11907350272,
+        "precision": "BF16",
+        "batch": 8,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": "grouped",
+            "global_decode_backend": "split",
+            "median_seconds": 2.458175908002886,
+            "decoded_tokens_per_second": 416.56904888956296,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 8,
+            "peak_allocated_gib": 25.605027198791504
+          },
+          {
+            "sliding_decode_backend": "split",
+            "global_decode_backend": "split",
+            "median_seconds": 2.2146672169983503,
+            "decoded_tokens_per_second": 462.37195012435257,
+            "relative_l2_final_logits": 0.040722554827031715,
+            "max_abs_final_logits": 2.375,
+            "matching_final_argmax_rows": 7,
+            "peak_allocated_gib": 25.605027198791504
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "gemma4_unified_text",
+        "text_parameters": 11907350272,
+        "precision": "BF16",
+        "batch": 16,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": "grouped",
+            "global_decode_backend": "split",
+            "median_seconds": 2.7055153269975563,
+            "decoded_tokens_per_second": 756.9722409492932,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 16,
+            "peak_allocated_gib": 28.64016056060791
+          },
+          {
+            "sliding_decode_backend": "split",
+            "global_decode_backend": "split",
+            "median_seconds": 2.4702003530001093,
+            "decoded_tokens_per_second": 829.0825468924663,
+            "relative_l2_final_logits": 0.04429622638842939,
+            "max_abs_final_logits": 2.984375,
+            "matching_final_argmax_rows": 12,
+            "peak_allocated_gib": 28.64016056060791
+          }
+        ]
+      },
+      {
+        "gpu": "NVIDIA H200",
+        "text_model": "gemma4_unified_text",
+        "text_parameters": 11907350272,
+        "precision": "BF16",
+        "batch": 32,
+        "prompt_tokens": 1024,
+        "forced_decode_tokens_per_row": 128,
+        "capacity": 4096,
+        "timed_repeats": 3,
+        "measurements": [
+          {
+            "sliding_decode_backend": "grouped",
+            "global_decode_backend": "split",
+            "median_seconds": 3.151506502999837,
+            "decoded_tokens_per_second": 1299.6958743702812,
+            "relative_l2_final_logits": 0.0,
+            "max_abs_final_logits": 0.0,
+            "matching_final_argmax_rows": 32,
+            "peak_allocated_gib": 34.71042728424072
+          },
+          {
+            "sliding_decode_backend": "split",
+            "global_decode_backend": "split",
+            "median_seconds": 2.78201928999988,
+            "decoded_tokens_per_second": 1472.3118616478669,
+            "relative_l2_final_logits": 0.047681041865312565,
+            "max_abs_final_logits": 2.291015625,
+            "matching_final_argmax_rows": 31,
+            "peak_allocated_gib": 34.71042728424072
+          }
+        ]
+      }
+    ],
+    "Gemma 12B selected sliding backend": "grouped"
   }
 }
