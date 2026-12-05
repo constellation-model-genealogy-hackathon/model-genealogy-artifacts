@@ -12,7 +12,9 @@ import pytest
 import custody
 
 
-@pytest.mark.parametrize(("lane", "step", "uploads"), [("1b", 16, 2), ("small", 8, 4)])
+@pytest.mark.parametrize(
+    ("lane", "step", "uploads"), [("1b", 16, 4), ("small", 8, 4), ("gpt", 16, 2)]
+)
 def test_linked_generation_can_finish_after_source_loss(
     tmp_path, monkeypatch, lane, step, uploads
 ):
@@ -62,7 +64,7 @@ def test_linked_generation_can_finish_after_source_loss(
         for mode in (False, True)
     }
     first_wave = Counter()
-    transient = {groups[0][6]} if lane == "small" else set()
+    transient = {groups[0][6]} if uploads == 4 else set()
     store = SimpleNamespace(
         bucket="henryac/runstore-a782c1d4",
         api=SimpleNamespace(bucket_info=lambda _: SimpleNamespace(private=True)),

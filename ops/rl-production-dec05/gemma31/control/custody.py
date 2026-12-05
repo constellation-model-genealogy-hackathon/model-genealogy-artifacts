@@ -126,7 +126,8 @@ def archive(lane, step, receipts, source):
 
     def guest_pass(rank, commit_only):
         receipt = receipts[rank]
-        workers = 4 if lane == "small" and step == 8 and commit_only else 2
+        expedited_upload = commit_only and (lane, step) in {("small", 8), ("1b", 16)}
+        workers = 4 if expedited_upload else 2
         started = time.monotonic()
         directory = local / (
             f"linked-objects-{rank}" if commit_only else f"objects-{rank}"
@@ -140,7 +141,7 @@ def archive(lane, step, receipts, source):
             if path.exists():
                 row = read(path)
             else:
-                attempts = 3 if lane == "small" and step == 8 and commit_only else 1
+                attempts = 3 if expedited_upload else 1
                 for attempt in range(attempts):
                     try:
                         row = archive_file(
