@@ -12,10 +12,13 @@ lane = sys.argv[1] if len(sys.argv) == 2 else "1b"
 directory, profile_name = {
     "1b": ("nutrition-recovery", "candidate-nutrition"),
     "small": ("small-native-failure", "candidate-medical-skip"),
+    "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip"),
     "gpt": ("gpt-native-failure", "candidate-cart"),
 }[lane]
-if lane == "small-bulk":
+if lane == "1b-cart":
+    lane = "1b"
+elif lane == "small-bulk":
     lane = "small"
 q = D / "overnight" / directory
 name = read(D / lane / "selection.json")["endpoint"]

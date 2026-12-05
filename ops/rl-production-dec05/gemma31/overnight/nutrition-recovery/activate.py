@@ -20,10 +20,13 @@ directory, profile_name, marker_name = {
         "candidate-medical-skip",
         "worker-recovery-selected.json",
     ),
+    "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart", "worker-recovery-selected.json"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip", "bulk-worker-selected.json"),
     "gpt": ("gpt-native-failure", "candidate-cart", "worker-recovery-selected.json"),
 }[lane]
-if lane == "small-bulk":
+if lane == "1b-cart":
+    lane = "1b"
+elif lane == "small-bulk":
     lane = "small"
 q = D / "overnight" / directory
 loc = D / lane

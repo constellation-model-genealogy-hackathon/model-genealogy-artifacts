@@ -61,7 +61,7 @@ def production_profile(lane):
     repair = folder(lane) / "worker-recovery-selected.json"
     if repair.exists():
         selected = read(repair)
-        profile = D / {"small": "candidate-medical-skip", "gpt": "candidate-cart"}[lane]
+        profile = D / {"1b": "candidate-nutrition-cart", "small": "candidate-medical-skip", "gpt": "candidate-cart"}[lane]
         expected = read(profile / "profile.json")
         for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
             if selected[field] != expected[field]:

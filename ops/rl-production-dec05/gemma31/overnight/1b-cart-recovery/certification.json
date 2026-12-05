@@ -1,0 +1,17 @@
+{
+  "method": "add_product_to_cart",
+  "candidate_pin": "be6aab6ead02b8a0d62627a7b41b7b3010c5b2502dd1143bd01fc25a00408f06",
+  "old_pins": [
+    "dbcc34950235dd85a1fc5da601d7f8785f90081bff340e74e41df84d1a20af1f"
+  ],
+  "original_errors": 100,
+  "corrected_calls": 100,
+  "matching_native_responses": 400,
+  "matched_terminal_rewards": 50,
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "environment_sha256": "8e01cffbaad6f6e5d95f9bfe18f0f9158c113fd951d8cbf990dc1cf34ab09d3d",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "confirmed_leaf_sha256": "63a35656bc658eca36ce51aee324481c3943a54bd93964d57a2096d06904a978",
+  "prior_cart_qualification_sha256": "19d69ed81dc4b1abf3a8c07e54d8fd2f1f37291b63b88159003576d8f83384fb",
+  "cumulative_qualification_sha256": "ea812ac0025e007d5f8b00dd5d5be845833494e1d565f9ffe04b6013806952d8"
+}

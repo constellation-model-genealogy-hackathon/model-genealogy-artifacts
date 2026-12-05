@@ -16,9 +16,11 @@ import yaml
 q = Path(__file__).resolve().parent
 D = q.parents[1]
 lane = sys.argv[1] if len(sys.argv) == 2 else "1b"
-if lane not in {"1b", "small", "gpt", "small-bulk"}:
+if lane not in {"1b", "small", "gpt", "small-bulk", "1b-cart"}:
     raise ValueError("Unknown release lane")
-if lane == "small-bulk":
+if lane == "1b-cart":
+    q = D / "overnight/1b-cart-recovery"
+elif lane == "small-bulk":
     q = D / "overnight/small-bulk-beds"
 elif lane != "1b":
     q = D / "overnight" / (lane + "-native-failure")
@@ -179,7 +181,9 @@ def package(prior_name, target_name):
         dest.rename(target)
 
 
-if lane == "small-bulk":
+if lane == "1b-cart":
+    package("candidate-nutrition", "candidate-nutrition-cart")
+elif lane == "small-bulk":
     package("candidate-medical-skip", "candidate-bulk-skip")
 elif lane == "small":
     package("candidate-skip-heldout", "candidate-medical-skip")
