@@ -67,6 +67,30 @@ def test_demand_driven_replicas_claim_whole_prompt_groups_and_require_exact_cove
     assert list(paged.claim_prompt_groups(store, "policy-2", 1, 2, [])) == [0, 1]
 
 
+def test_demand_driven_sibling_pairs_keep_all_32_by_8_ids_and_group_rewards():
+    store = dist.HashStore()
+    assigned = [[] for _ in range(8)]
+    queues = [
+        paged.claim_prompt_groups(store, "paired", 32, 8, ids, shard_size=2)
+        for ids in assigned
+    ]
+    # Different consumption rates allow siblings to land on different replicas.
+    for i, queue in enumerate(queues):
+        for _ in range(i + 1):
+            next(queue)
+    for queue in reversed(queues):
+        list(queue)
+
+    def result(i):
+        return (i // 8, i % 8, float((i % 8) == ((i // 8) % 8)))
+
+    records = [(ids, [result(i) for i in ids], {}) for ids in assigned]
+    assert paged.ordered_episodes(records, 256) == [result(i) for i in range(256)]
+    assert any(0 < len(set(ids) & set(range(8))) < 8 for ids in assigned)
+    with pytest.raises(ValueError, match="divide"):
+        list(paged.claim_prompt_groups(store, "invalid", 32, 8, [], shard_size=3))
+
+
 def test_best_fit_reduces_synchronized_grpo_rounds_without_changing_targets():
     lengths = [12] * 8 + [8] * 8
     tasks = [Task(str(i), [], agent={"url": "local"}) for i in range(4)]

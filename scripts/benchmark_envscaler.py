@@ -144,6 +144,8 @@ def fixture(args):
         stage["score_pack_actions"] = args.score_pack_actions
     if getattr(args, "rl_gradient_reduction", None) is not None:
         stage["rl_gradient_reduction"] = args.rl_gradient_reduction
+    if getattr(args, "rl_host_gradient_cache_bytes", None) is not None:
+        stage["rl_host_gradient_cache_bytes"] = args.rl_host_gradient_cache_bytes
     if args.response_quantum is not None:
         stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
@@ -652,6 +654,7 @@ def verify(args):
         "score_pack_tokens",
         "score_pack_actions",
         "rl_gradient_reduction",
+        "rl_host_gradient_cache_bytes",
         "score_best_fit",
         "score_weight_cache_bytes",
         "rollout_prompt_lookup_tokens",
@@ -723,6 +726,7 @@ def verify(args):
             cost_limit = reference * (1 - args.margin) * COHORT[student][3] / 3600
     last = observed_steps(args.run, stage["steps"])
     rows = []
+    previous_exchange = []
     for i in range(1, last + 1):
         step = json.loads((args.run / f"step-{i:03d}.json").read_text())
         data = step["sources"]["rl"]
@@ -741,11 +745,29 @@ def verify(args):
                 and len(exchanges) == len(workers)
                 and all(
                     e.get("buckets", 0) > 0
-                    and e.get("exchanges", 0) >= e["buckets"]
+                    and (
+                        (
+                            0
+                            < e.get("host_cache_selected_bytes", 0)
+                            <= stage["rl_host_gradient_cache_bytes"]
+                            and e.get("host_cache_deferred_visits", 0)
+                            > previous.get("host_cache_deferred_visits", 0)
+                            and e.get("host_cache_flushes", 0)
+                            > previous.get("host_cache_flushes", 0)
+                            and e.get("host_cache_pending_bytes") == 0
+                        )
+                        if stage.get("rl_host_gradient_cache_bytes")
+                        else e.get("exchanges", 0) >= e["buckets"]
+                    )
                     and e.get("unpadded_bf16_bytes", 0) > 0
-                    for e in exchanges
+                    for e, previous in zip(
+                        exchanges,
+                        previous_exchange or [{}] * len(exchanges),
+                        strict=True,
+                    )
                 )
             )
+            previous_exchange = exchanges
         scoring_tokens = step["update_tokens"]
         rank_metrics = step.get("rollout_by_rank", [])
         prefill = (
@@ -1041,7 +1063,7 @@ def main():
     f.add_argument(
         "--dynamic-groups",
         action="store_true",
-        help="Let idle paged replicas claim remaining complete prompt groups",
+        help="Let idle paged replicas claim the next prompt or sibling shard",
     )
     f.add_argument(
         "--native-tp-size", type=int, help="GPUs per host-local native TP replica"
@@ -1151,6 +1173,11 @@ def main():
         "--rl-gradient-reduction",
         choices=("fp32_reduce_scatter", "bf16_exchange_fp32_sum"),
         help="ZeRO gradient reduction for the qualification stage",
+    )
+    f.add_argument(
+        "--rl-host-gradient-cache-bytes",
+        type=int,
+        help="FP32 host bytes per rank for deferred GRPO gradient exchange",
     )
     f.add_argument(
         "--score-pack-actions",

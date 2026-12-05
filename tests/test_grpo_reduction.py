@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from genealogy_artifacts.grpo_reduction import owner_average
+from genealogy_artifacts.grpo_reduction import HostGradientCache, owner_average
 from genealogy_artifacts.posttrain_recipe import validate_backend, validate_stage
 from genealogy_artifacts.posttrain_zero3 import engine_config
 
@@ -41,6 +41,35 @@ def _compare_partitions(rank, tmp_dir):
                     start = ranks.index(rank) * chunk
                     expected = reference[start : start + chunk]
                     torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+            # One unpadded tensor, smaller than the subgroup on some trials, and
+            # a ragged multi-stripe tensor. Rotate the zero-contribution lane.
+            for size in (1, 23):
+                p = SimpleNamespace(ds_numel=size, ds_id=0)
+                n = len(ranks)
+                width = (size + n - 1) // n
+                p.partition_numel = lambda: width
+                cache = HostGradientCache([p], size * 4, group, max_wire_bytes=4 * n)
+                expected = torch.zeros(size)
+                for iteration in range(3):
+                    p.grad = (torch.arange(size) * (rank + 1) - iteration).bfloat16()
+                    if rank == ranks[iteration % n]:
+                        p.grad.zero_()
+                    original = p.grad.clone()
+                    expected += p.grad.float() / n
+                    actual = cache.partition(p, final=iteration == 2)
+                    assert torch.equal(original, p.grad)
+                    if iteration < 2:
+                        assert not actual.count_nonzero()
+                        assert cache.stats["host_cache_pending_bytes"] == size * 4
+                dist.all_reduce(expected, group=group)
+                start = ranks.index(rank) * width
+                torch.testing.assert_close(
+                    actual, expected[start : start + width], atol=1e-6, rtol=1e-6
+                )
+                assert (
+                    not cache.pending and cache.stats["host_cache_pending_bytes"] == 0
+                )
+                assert cache.stats["host_cache_remote_bytes"] == width * (n - 1) * 4
     finally:
         dist.destroy_process_group()
 
@@ -74,6 +103,19 @@ def test_reduction_recipe_keeps_the_approved_default():
     cfg = engine_config(chosen, 8)
     assert cfg["communication_data_type"] == "bf16"
     assert cfg["data_types"]["grad_accum_dtype"] == "fp32"
+    assert (
+        validate_stage(
+            dict(
+                spec,
+                rl_gradient_reduction="bf16_exchange_fp32_sum",
+                rl_host_gradient_cache_bytes=1024,
+            ),
+            data,
+        )["rl_host_gradient_cache_bytes"]
+        == 1024
+    )
+    with pytest.raises(ValueError, match="requires BF16 exchange"):
+        validate_stage(dict(spec, rl_host_gradient_cache_bytes=1024), data)
     with pytest.raises(ValueError, match="RL gradient reduction requires"):
         validate_backend(
             SimpleNamespace(

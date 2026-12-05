@@ -1402,6 +1402,11 @@ def run_contract(recipe, world, recorded_workers=None, *, base=None):
         item.metadata["Name"].lower(): item.version for item in metadata.distributions()
     }
     files = Path(__file__).parent
+    gradient_files = (
+        [files / "grpo_reduction.py"]
+        if any(stage.get("rl_host_gradient_cache_bytes") for stage in recipe.stages)
+        else []
+    )
     return {
         "recipe": recipe.digest,
         "world_size": world,
@@ -1416,6 +1421,7 @@ def run_contract(recipe, world, recorded_workers=None, *, base=None):
             for file in sorted(
                 [
                     *files.glob("posttrain*.py"),
+                    *gradient_files,
                     files / "attention.py",
                     files / "gemma_global_attention.py",
                     files / "packing.py",
@@ -1597,6 +1603,7 @@ def preflight(
     writes_checkpoints=True,
     share_cpu_grad=False,
     score_weight_cache_bytes=0,
+    rl_host_gradient_cache_bytes=0,
 ):
     if not writes_checkpoints and (needs_restore or committed_bytes or extra_exports):
         raise ValueError("A resume or export requires checkpoint workspace")
@@ -1654,6 +1661,14 @@ def preflight(
             )
         scoring_cache = min(score_weight_cache_bytes, 2 * total * mesh.world)
         gpu_floor = gpu_bytes + gpu_transient + scoring_cache
+        if rl_host_gradient_cache_bytes:
+            from .grpo_reduction import WIRE_BYTES
+
+            host_peak += mesh.local_world * (
+                min(rl_host_gradient_cache_bytes, 4 * total * mesh.world)
+                + 2 * WIRE_BYTES
+            )
+            gpu_floor += 2 * WIRE_BYTES
         large = total * mesh.world >= 100_000_000_000
         topology = gpu_topology(devices)
         if len(topology) != mesh.local_world:
@@ -1675,6 +1690,7 @@ def preflight(
             "gpu_state_bytes_per_rank": gpu_bytes,
             "gpu_collective_bytes_per_rank": gpu_transient,
             "scoring_weight_cache_bytes_per_rank": scoring_cache,
+            "host_gradient_cache_limit_per_rank": rl_host_gradient_cache_bytes,
             "zero3_overlap_comm": zero.get("overlap_comm", False),
             "zero3_prefetch_elements": zero.get("stage3_prefetch_bucket_size", 0),
             "host_bytes_required": host_peak,
@@ -2015,6 +2031,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             async_rl=async_rl,
             share_cpu_grad=optimizer_placement == "cpu_shared_grad",
             score_weight_cache_bytes=stage.get("score_weight_cache_bytes", 0),
+            rl_host_gradient_cache_bytes=stage.get("rl_host_gradient_cache_bytes", 0),
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()
@@ -2074,7 +2091,13 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
                 from .grpo_reduction import install_owner_gradient_reduction
 
-                gradient_exchange = mesh.all(install_owner_gradient_reduction, engine)
+                gradient_exchange = mesh.all(
+                    partial(
+                        install_owner_gradient_reduction,
+                        host_cache_bytes=stage.get("rl_host_gradient_cache_bytes", 0),
+                    ),
+                    engine,
+                )
             if optimizer_placement == "cpu_shared_grad":
                 from .posttrain_hybrid import share_cpu_gradients
 

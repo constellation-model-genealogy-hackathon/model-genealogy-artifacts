@@ -225,10 +225,14 @@ def active_seconds(intervals):
     return seconds
 
 
-def claim_prompt_groups(store, key, prompts, group, assigned):
-    """Assign all siblings to one serving replica while keeping global sample IDs."""
-    while (prompt := store.add(key, 1) - 1) < prompts:
-        for index in range(prompt * group, (prompt + 1) * group):
+def claim_prompt_groups(store, key, prompts, group, assigned, *, shard_size=None):
+    """Claim contiguous siblings on demand with stable global episode and draw IDs."""
+    width = group if shard_size is None else shard_size
+    if width < 1 or group % width:
+        raise ValueError("Serving claim width must divide the prompt group")
+    total = prompts * group
+    while (start := store.add(key, width) - width) < total:
+        for index in range(start, start + width):
             assigned.append(index)
             yield index
 
@@ -483,7 +487,12 @@ def paged_rollout(controller, batch, spec, seed):
                 if dynamic:
                     local_indices = []
                     assigned = claim_prompt_groups(
-                        store, counter, len(prompts), group, local_indices
+                        store,
+                        counter,
+                        len(prompts),
+                        group,
+                        local_indices,
+                        shard_size=spec.get("rollout_group_shard_size"),
                     )
                 items = concurrent_episodes(
                     controller,

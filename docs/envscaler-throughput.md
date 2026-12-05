@@ -709,3 +709,29 @@ One full 32×8 GRPO update from the verified released initializer completed in *
 The historical wall target was 417.68 s. At the actual fleet price of $43.46/h, the $3.795/update target required 314.32 s. This update cost $18.39. At this single observed pace, 64 updates project to **27.08 h and $1,176.83** before initialization, evaluation, checkpoint writes and export. The trial stopped after its first update. The three-update speed qualification remains open.
 
 Peak sampled device use across serving and training was 125.20 GiB. The trainer separately reported 112.79 GiB peak allocation. Round times on rank zero were 220.7, 140.4, 138.5, 135.6, 123.1, 121.7, 118.3 s. The first round included the initial scoring weight gather. Scoring on subsequent rounds continued to exchange full-model gradients over sockets. The optional BF16 exchange with FP32 shard-owner summation has reduced-model CPU evidence. Its physical speed is unmeasured.
+
+## Complete Gemma 12B and 31B GRPO updates
+
+Both receipts used 32 prompts, eight samples per prompt and BF16. These were separate draws from the released students on different hardware. The 12B run used the gathered native decoder on one four-H200 NVL host. The 31B run used resident vLLM replicas on eight single-H200 SXM hosts with NCCL sockets. Each row is one complete update. The second 12B rollout exceeded device memory.
+
+| Metric | Gemma 12B | Gemma 31B |
+| --- | ---: | ---: |
+| Generated action tokens | 263,023 | 563,164 |
+| Prompt groups with reward variation | 6 of 32 | 23 of 32 |
+| Transcript positions scored | 288,572 | 1,521,211 |
+| Rollout | 195.09 s | 517.31 s including planning |
+| Scoring and backward | 38.73 s | 998.25 s |
+| AdamW | 3.14 s | 7.09 s |
+| Complete update | 238.46 s | 1,523.02 s |
+| End-to-end actions/s | 1,103.02 | 369.77 |
+| End-to-end parameter MFU | 6.45% | 3.18% |
+
+The trainer scores trajectories with nonzero group-relative advantages. The 31B draw generated 2.14× as many action tokens and supplied 5.27× as many positions for scoring. Scoring accounts for 959.52 s of the 1,284.57 s gap. Each 31B rank transmitted a median of approximately 822 GB from scoring through Adam, including gradient and weight traffic. The 31B run had 54 scoring packs and seven synchronized backward rounds. The separate two-host 12B measurement of 2,503 actions/s ended before Adam and measures only partial rollout. The 31B wall-time ceiling is 417.68 s. At the measured eight-host price the dollar ceiling requires 314.32 s.
+
+### Bounded gradient accumulation and paired rollout scheduling
+
+The ZeRO scorer can hold selected original BF16 gradients in FP32 CPU accumulators across scoring rounds. On the last round it sends tiled FP32 sums to the existing shard owners. Remaining tensors use the existing BF16 exchange with FP32 owner summation. The scoring packs, signed advantages, action masks, global normalization, clipping and Adam schedule are preserved. The new stage option `rl_host_gradient_cache_bytes` is per rank and requires `rl_gradient_reduction: bf16_exchange_fp32_sum`. Preflight includes the host cache on every local rank, and a collective check requires the cache to be drained before Adam.
+
+For the released 31B layout and the same seven-round draw, a 56 GiB per-rank budget changes the logical remote gradient payload from 752.08 to 244.58 GB per rank. Those figures exclude weight gathers, protocol overhead and host-device copies. Eight CPU/Gloo ranks executed three successive 32×8 updates in each reduced Gemma geometry. The worst full-tensor relative L2 difference across gradients, master updates, both moments and BF16 weights was 5.17×10⁻⁷. All sampled old-policy log probabilities matched. A CUDA full-update speed measurement is pending. [Recipe and payload calculation](../outputs/rl-tool-fix/ops/multinode-31b/firm-cohort-extension/host-gradient-cache/qualification.json)
+
+Paged rollout can now claim two siblings at a time using `rollout_dynamic_groups: true` and `rollout_group_shard_size: 2`. This allows idle replicas to take more work while each prompt retains eight globally ordered samples. A fixed-action control through two isolated, pinned EnvScaler workers matched all 256 transcripts, action masks and rewards with the reference. Each schedule completed 512 tool calls and 256 closes. The full CPU suite passed 416 tests with 102 skips. This change has no released-policy GPU timing yet. [Paired native-worker result](../outputs/rl-tool-fix/ops/multinode-31b/firm-cohort-extension/host-gradient-cache/paired-native.json)

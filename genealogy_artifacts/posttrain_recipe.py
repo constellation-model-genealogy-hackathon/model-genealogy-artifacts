@@ -147,6 +147,7 @@ def validate_stage(step, datasets):
                 "score_pack_tokens",
                 "score_pack_actions",
                 "rl_gradient_reduction",
+                "rl_host_gradient_cache_bytes",
                 "score_best_fit",
                 "score_weight_cache_bytes",
                 "compile_policy_loss",
@@ -196,6 +197,12 @@ def validate_stage(step, datasets):
         "bf16_exchange_fp32_sum",
     ):
         raise ValueError("Unknown RL gradient reduction")
+    if "rl_host_gradient_cache_bytes" in step:
+        integer(step["rl_host_gradient_cache_bytes"], "rl_host_gradient_cache_bytes")
+        if step.get("rl_gradient_reduction") != "bf16_exchange_fp32_sum":
+            raise ValueError(
+                "Host gradient caching requires BF16 exchange with FP32 owner sums"
+            )
     if "final_draw_targets" in step:
         limits = step["final_draw_targets"]
         if not isinstance(limits, dict) or limits.keys() - mix.keys():
@@ -279,14 +286,6 @@ def validate_stage(step, datasets):
             if not paged or type(step["rollout_dynamic_groups"]) is not bool:
                 raise ValueError(
                     "Dynamic prompt groups require a boolean and the vLLM backend"
-                )
-            if (
-                step["rollout_dynamic_groups"]
-                and step.get("rollout_group_shard_size", step["samples_per_prompt"])
-                != step["samples_per_prompt"]
-            ):
-                raise ValueError(
-                    "Dynamic prompt groups keep all samples of each prompt together"
                 )
         if "rollout_expert_parallel_size" in step:
             integer(
