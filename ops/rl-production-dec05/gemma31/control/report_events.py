@@ -32,6 +32,25 @@ def events(lane, now):
                 f"Receipt {root / 'started.json'}. Timing awaits synchronized Adam records."
             ),
         )
+    for name in ("first-64-closed", "first-draw-worker-report"):
+        path = root / (name + ".json")
+        activity = load(path)
+        if activity:
+            counts = activity["training_counts"]
+            stats = activity.get("first_draw_trainer_statistics")
+            groups = (
+                f"{stats['mixed_reward_groups']}/{stats['prompt_groups']} mixed-reward groups on draw 1"
+                if stats else "draw 1 mixed-reward groups unreported"
+            )
+            yield (
+                name,
+                f"Gemma 31B {lane} at {activity['utc']}. Since launch: "
+                f"{counts.get('closes', 0)} native sessions closed, "
+                f"{counts.get('step_responses', 0)} returned worker steps, "
+                f"{counts.get('executed_nonterminal', 0)} executed nonterminal calls, "
+                f"{counts.get('native_terminals', 0)} terminal rewards. "
+                f"{groups}. Private scalar receipt {path}.",
+            )
     for host in progress.get("hosts", []):
         for unit, value in host["units"].items():
             if value.get("ActiveState") == "failed":
