@@ -93,6 +93,12 @@ def main():
             start_controller()
         raise
     pair(lambda i:remote('1b',i,'systemctl stop gemma31-rl-trainer && systemctl stop gemma31-rl-stage gemma31-rl-workers',timeout=140))
+    # systemd keeps failed transient names after the requested stop. Clear only the
+    # retired trainer and workers while both endpoints are still at the checked boundary.
+    pair(lambda i:remote('1b',i,
+        'for name in trainer workers; do unit=gemma31-rl-$name; '
+        'if test "$(systemctl show -p ActiveState --value "$unit")" = failed; '
+        'then systemctl reset-failed "$unit" || exit; fi; done'))
     install=pair(lambda i:json.loads(remote('1b',i,f'python3 {next_dir}/host_switch.py {i} && install -m 0600 {next_dir}/check_staged_template.py {BASE}/control/check_staged_template.py')))
     assert all(row['release']==selected['release'] and row['retained_shards']==24 for row in install)
     save(q/'installed.json',dict(utc=utc(),hosts=install))
