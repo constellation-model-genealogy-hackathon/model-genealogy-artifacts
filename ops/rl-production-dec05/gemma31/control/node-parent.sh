@@ -37,3 +37,12 @@ mkdir -p "$cache/large-mixed"
 rsync -a --partial --bwlimit="$limit" --stats "${transport[@]}" "$src/large-mixed/" "$cache/large-mixed/" >logs/parent-rsync.log
 [[ $(find "$cache/large-mixed" -maxdepth 1 -type f -name '*.safetensors' | wc -l) == 832 ]]
 date -u +%FT%TZ > logs/parent.received
+# Rank one can already copy the received bytes while this rank rehashes its own trained parent.
+until test -f logs/prepare.ready; do
+    if [[ -s logs/prepare.exit ]] && [[ $(cat logs/prepare.exit) != 0 ]]; then exit 1; fi
+    sleep 2
+done
+python=/srv/distillation/trainer/.venv/bin/python
+"$python" control/profile/verify_parent.py "$endpoint" --source-out "$cache" --staged "$cache/large-mixed" --execution-recipe "$source_recipe" >logs/transfer-verified.next.json
+jq -e --arg fp "$fp" --arg recipe "$source_recipe" '.fingerprint==$fp and .sft_recipe==$recipe and .stage=="large-mixed"' logs/transfer-verified.next.json >/dev/null
+mv -T logs/transfer-verified.next.json logs/transfer-verified.json

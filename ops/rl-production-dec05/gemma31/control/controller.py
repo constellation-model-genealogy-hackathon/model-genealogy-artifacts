@@ -553,7 +553,7 @@ def tick(lane):
                 return
         for rank in (0, 1):
             if (
-                states[rank]["received"]
+                states[rank]["restored_parent"]
                 and states[rank]["prepared"]
                 and not (loc / f"stage-{rank}.json").exists()
             ):

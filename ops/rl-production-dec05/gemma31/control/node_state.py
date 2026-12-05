@@ -134,6 +134,7 @@ def report(rank):
         network=(logs / "network.ready").exists(),
         prepared=(logs / "prepare.ready").exists(),
         received=(logs / "parent.received").exists(),
+        restored_parent=obj(logs / "transfer-verified.json"),
         stage=(logs / "stage.ready").exists(),
         verified_parent=obj(logs / "parent.verified.json"),
         verified_template=obj(logs / "template.verified.json"),
