@@ -18,11 +18,54 @@ def load(file):
     return json.loads(file.read_bytes()) if file.exists() else {}
 
 
+def receiver_receipts(root, progress):
+    parent = progress.get("parent") or {}
+    for host in progress.get("hosts", []):
+        proof = host.get("restored_parent") or {}
+        if not proof:
+            continue
+        if (proof["fingerprint"], proof["sft_recipe"], proof["endpoint"]) != (
+            parent["fingerprint"], parent["sft_execution_recipe"], parent["endpoint"]
+        ):
+            raise ValueError("Receiver fingerprint or execution recipe differs from the assigned parent")
+        rank = host["rank"]
+        path = root / f"receiver-parent-{rank}.json"
+        if not path.exists():
+            save(path, dict(utc=progress["as_of"], rank=rank, instance=progress["instances"][rank]["id"],
+                            pointer_sha256=parent["pointer_sha256"], proof=proof))
+        yield path.stem, (
+            f"Gemma 31B {parent['endpoint']} passed full receiver verification on logical host {rank}. "
+            f"Fingerprint {proof['fingerprint']}. Receipt {path}."
+        )
+    first = next((row for row in progress.get("updates", []) if row.get("step") == 1), None)
+    if not first or not progress.get("hosts"):
+        return
+    writer = progress["hosts"][0]
+    commit = next((row for row in writer["events"]
+                   if row.get("event") == "checkpoint_committed" and row.get("step") == 1), None)
+    if not commit or first["policy_updates"] != 1:
+        return
+    path = root / "first-optimizer-checkpoint.json"
+    profile = progress["selected_profile"]
+    if not path.exists():
+        save(path, dict(utc=progress["as_of"], instances=progress["instances"], parent=parent["fingerprint"],
+                        release=profile["release"], train_worker=profile["training_worker"],
+                        eval_worker=profile["evaluation_worker"], update=first, checkpoint_commit=commit))
+    yield path.stem, (
+        f"Gemma 31B {parent['endpoint']} completed its first Adam update and synchronous native save. "
+        f"{first['generated_actions']:,} sampled actions, {first['generation_seconds']:.2f}s rollout, "
+        f"{first['backward_seconds']:.2f}s scoring/backward, {first['optimizer_seconds']:.2f}s Adam, "
+        f"{first['step_seconds_before_checkpoint']:.2f}s before checkpoint. Receipt {path}."
+    )
+
+
 def events(lane, now):
     root = D / lane
     progress = load(root / "progress.json")
     if not progress or now >= progress["scheduled_end"]:
         return
+    if lane in ("small", "gpt"):
+        yield from receiver_receipts(root, progress)
     if lane == "gpt":
         for name in ("offline-parent-start-0", "offline-parent-verified-0"):
             path = root / (name + ".json")
@@ -134,7 +177,7 @@ def run():
                 for event, message in events(lane, time.time()):
                     recipients = (PORTFOLIO, RL_OWNER)
                     if (lane == "gpt" and event.startswith("offline-parent-")) or (
-                        lane in ("small", "gpt") and event.startswith("launched")
+                        lane in ("small", "gpt") and event.startswith(("launched", "receiver-parent-"))
                     ):
                         recipients += (RICHMOND_CUSTODIAN,)
                     for rid in recipients:
