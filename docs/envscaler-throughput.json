@@ -5918,5 +5918,84 @@
       "eager_passed_under_limit": false,
       "private_receipt_sha256": "6b32a5d2b43300f260120bfc9c2df917bd5d30af11cd60a7c14fa5fe3f411712"
     }
+  },
+  "gemma31_eight_private_vpc_h200s": {
+    "physical_source": "c6af9d7f68e3c7961a2167fa12a8368d6ec6e516",
+    "precision": "BF16",
+    "hardware": "8 on-demand H200 SXM guests with 1 GPU each, NCCL Socket over private Ethernet",
+    "hourly_usd": 43.463866666666675,
+    "from_trained_parent": false,
+    "reference_prefixes": {
+      "checked_prefixes": 4,
+      "matching_argmax": 4,
+      "max_top8_logprob_error": 1.0255417823791504,
+      "sampling_temperature": 0.8,
+      "max_sampling_tv": 0.012108593289232139,
+      "max_sampling_kl": 0.0028361392606613897
+    },
+    "trainer_ready_seconds_by_rank": [
+      178.82195982000007,
+      178.933465393,
+      178.943249381,
+      178.6281295,
+      178.8867693960001,
+      178.802846197,
+      178.76553042299997,
+      178.59849694499997
+    ],
+    "round_seconds_rank_zero": [
+      220.6505,
+      140.382140625,
+      138.533359375,
+      135.641625,
+      123.0571171875,
+      121.66709375,
+      118.2763125
+    ],
+    "step": {
+      "step": 1,
+      "seconds": 1523.023767854,
+      "episodes_per_hour": 605.112027436427,
+      "generated_tokens_per_second": 1088.7680019960842,
+      "action_tokens": 563164,
+      "end_to_end_action_tokens_per_second": 369.76704624480027,
+      "new_prefill_tokens": 1115343,
+      "scoring_tokens": 1521211,
+      "scoring_seconds": 998.2486104919999,
+      "rollout_seconds": 517.2488528019999,
+      "optimizer_seconds": 7.094926381999812,
+      "scoring_tokens_per_second": 1523.8799072810643,
+      "end_to_end_parameter_mfu": 0.03180323953283436,
+      "flop_parameters": 30697345280,
+      "scoring_parameter_mfu": 0.035474520484626806,
+      "mean_reward": 0.4676859375,
+      "mixed_reward_groups": 23,
+      "grad_norm": [
+        23.285564422607422
+      ],
+      "peak_allocated_gib": 112.78589868545532,
+      "estimated_compute_usd": 18.38791721560293,
+      "within_cohort_cost_margin": false,
+      "checkpoint_staging_seconds": 0,
+      "valid_update": true,
+      "within_margin": false
+    },
+    "gradient_norm": [
+      23.285564422607422
+    ],
+    "reset_step_terminal_close": {
+      "reset": 256,
+      "step": 3356,
+      "terminal": 176,
+      "close": 256
+    },
+    "peak_observed_entire_device_gib": 125.2021484375,
+    "wall_gate_seconds": 417.6791888,
+    "economic_gate_seconds": 314.32063425940464,
+    "three_update_gate_passed": false,
+    "estimated_trial_compute_storage_usd": 31.92450731283558,
+    "trial_transfer_usd_upper": 2.5,
+    "provider_final_inventory_utc": "2026-12-05T00:49:57.537280+00:00",
+    "continuing_trial_hourly_usd": 0
   }
 }

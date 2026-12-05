@@ -8,7 +8,7 @@ Each student must complete three consecutive live updates with at least 20% time
 
 ## Model-specific RL targets
 
-The cost benchmark allocates $4,000 to the December 4 plan of 17 RL continuations across six students. Its 20% margin leaves $3,200 for optimizer updates, with 64 updates per continuation. The reference rates are $22.13/hour for four H200s and $40.87/hour for eight. Initialization, checkpoint writes, transfers and held-out evaluation require separate allowances. Historical 16-continuation receipts used the ceilings in the final column. The production owner's subsequent removal of the Apertus 1B endpoint brings the live campaign to 16 continuations, including GPT-OSS 120B.
+The cost benchmark allocates $4,000 to the December 4 plan of 17 RL continuations across six students. Its 20% margin leaves $3,200 for optimizer updates, with 64 updates per continuation. The reference rates are $22.13/hour for four H200s and $40.87/hour for eight. Initialization, checkpoint writes, transfers and held-out evaluation require separate allowances. Historical 16-continuation receipts used the ceilings in the final column. The production owner restored the Apertus 1B endpoint and began its RL continuation on December 4.
 
 | Student | Runs | H200s | Budget s/update | 20%-under s/update | Hours / 64 at ceiling | Cost / 64 at ceiling | All runs at ceiling | Prior 16-run ceiling s/update |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -660,7 +660,7 @@ Four on-demand VMs each ran one H200 SXM, a colocated BF16 vLLM replica and one 
 
 The complete rollout produced 485,493 actions with 3,467 native tool calls, 256 closed sessions and 20 mixed-reward groups. Rollout and planning took 553.91 seconds, or 876.48 actions/s, exceeding the 417.68-second full-update target before scoring. The trainer assigned 1,257,091 transcript positions to 12 packed scoring rounds. The first backward exhausted device memory. Rank zero requested 22.46 GiB with 22.37 GiB free. This run produced zero Adam updates. Full-update throughput and MFU on four physical hosts are open. [Machine-readable measurements](envscaler-throughput.json)
 
-The Gemma policy objective now limits each FP32 vocabulary tile to 256 MiB and recomputes its token losses during backward. Ordinary policy updates apply the change to both packed and dense Gemma scoring. The H200 control used the released tied projection with 23,000 selected positions, a 262,144-token vocabulary, soft cap 30 and temperature 0.8. Peak memory fell from 103.96 to 59.04 GiB. All loss values, hidden-state gradients and weight gradients were byte-identical. With a 69.90 GiB allocator limit the repaired head passed and the original head exhausted memory. The repaired full-model multi-host GRPO update still requires qualification.
+The Gemma policy objective now limits each FP32 vocabulary tile to 256 MiB and recomputes its token losses during backward. Ordinary policy updates apply the change to both packed and dense Gemma scoring. The H200 control used the released tied projection with 23,000 selected positions, a 262,144-token vocabulary, soft cap 30 and temperature 0.8. Peak memory fell from 103.96 to 59.04 GiB. All loss values, hidden-state gradients and weight gradients were byte-identical. With a 69.90 GiB allocator limit the repaired head passed and the original head exhausted memory. The eight-host test below subsequently exercised the repaired head in a complete update.
 
 ## Multi-host rollout and scoring qualification
 
@@ -694,4 +694,18 @@ The qualification verifier reports both the retained wall-time threshold and the
 
 When each host already has the full initializer at the same recipe path, set `model.replicated_initializer: true`. Host leaders hash their local files concurrently and compare them to the run contract. Each rank reads the contiguous BF16 slice for its own ZeRO partition. This avoids broadcasting temporary constructor values and gathering and broadcasting the full weights during first-stage initialization. Following stages can still read their portable parent from rank zero alone. The stage report records elapsed time for model construction and loading.
 
-Three local Gloo ranks used the pinned DeepSpeed ZeRO-3 loader on reduced Apertus, Gemma 12B/31B, Llama and GPT-OSS configurations. The tests checked every gathered tensor and the reference logits exactly, checked tied embeddings and partition padding, and detected a changed third-host initializer before constructing the model. They disallowed DeepSpeed weight broadcasts and gathers during replicated loading. The earlier four-H200 trials took 452–475 seconds from trainer start to readiness, including other startup work. The effect on released-model startup and the duration of a full optimizer update still require physical timing.
+Three local Gloo ranks used the pinned DeepSpeed ZeRO-3 loader on reduced Apertus, Gemma 12B/31B, Llama and GPT-OSS configurations. The tests checked every gathered tensor and the reference logits exactly, checked tied embeddings and partition padding, and detected a changed third-host initializer before constructing the model. They disallowed DeepSpeed weight broadcasts and gathers during replicated loading. The earlier four-H200 trials took 452–475 seconds from trainer start to readiness, including other startup work. The eight-host released-model timing below used the replicated initializer.
+
+## Gemma 31B on eight private-Ethernet H200 hosts
+
+One full 32×8 GRPO update from the verified released initializer completed in **1,523.02 s**, with 563,164 sampled action tokens, 3,356 worker tool calls, 256 closed sessions, 23 mixed-reward groups and a gradient norm of 23.286. End-to-end throughput was **369.77 action tokens/s** and parameter MFU was **3.18%**. All eight hosts used resident BF16 rollout weights. The first backward passed the 23,332-action vocabulary-head case. [Machine-readable results](envscaler-throughput.json)
+
+| Phase | Wall time | Work and throughput |
+| --- | ---: | --- |
+| Rollout and planning | 517.31 s | 563,164 action tokens, 1,088.64/s |
+| Scoring, including backward | 998.25 s | 1,521,211 scored positions, 1,523.88/s |
+| AdamW | 7.09 s | One update across eight physical hosts |
+
+The historical wall target was 417.68 s. At the actual fleet price of $43.46/h, the $3.795/update target required 314.32 s. This update cost $18.39. At this single observed pace, 64 updates project to **27.08 h and $1,176.83** before initialization, evaluation, checkpoint writes and export. The trial stopped after its first update. The three-update speed qualification remains open.
+
+Peak sampled device use across serving and training was 125.20 GiB. The trainer separately reported 112.79 GiB peak allocation. Round times on rank zero were 220.7, 140.4, 138.5, 135.6, 123.1, 121.7, 118.3 s. The first round included the initial scoring weight gather. Scoring on subsequent rounds continued to exchange full-model gradients over sockets. The optional BF16 exchange with FP32 shard-owner summation has reduced-model CPU evidence. Its physical speed is unmeasured.
