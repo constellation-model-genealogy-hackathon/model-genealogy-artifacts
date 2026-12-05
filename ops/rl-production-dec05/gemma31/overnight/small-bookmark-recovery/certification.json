@@ -1,0 +1,20 @@
+{
+  "method": "add_bookmark",
+  "physical_line": 366,
+  "operand": "integer tags",
+  "old_pins": [
+    "be6aab6ead02b8a0d62627a7b41b7b3010c5b2502dd1143bd01fc25a00408f06",
+    "c153600d7477cc3c480296f4635c28babecf1bad3130e44fc9742b7cec35e0e7"
+  ],
+  "candidate_pin": "f9dcf7012dfff6a96787db4194fbb5a5986ace6cb1b2f73530f469e847b71608",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "original_errors": 400,
+  "corrected_calls": 200,
+  "matching_native_responses": 450,
+  "matched_terminal_rewards": 50,
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "environment_sha256": "cb5b11d5fd63eb7507fb7b1dba97d600d44d03c18bf362839927ab71c345d09c",
+  "original_leaf_sha256": "970010492b63cf3aed9f49e55dc58d10ac4442ec5ec1f8439447c61c81b1e636",
+  "prior_bookmark_qualification": "32b7abbf203b3aaa50afebf838e15dee7e18e679ba2c6203fb040b5def11200b",
+  "prior_ingredient_qualification": "a8b711ccf12c269a4782edb50de8a914ea1d46b19e11368021fbf07005747781"
+}

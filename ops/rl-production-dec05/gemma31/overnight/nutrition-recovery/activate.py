@@ -21,6 +21,7 @@ directory, profile_name, marker_name = {
         "worker-recovery-selected.json",
     ),
     "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart", "worker-recovery-selected.json"),
+    "small-bookmark": ("small-bookmark-recovery", "candidate-bookmark-skip", "bookmark-worker-selected.json"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip", "bulk-worker-selected.json"),
     "gpt-ingredients": ("gpt-ingredient-recovery", "candidate-null-ingredients", "ingredient-worker-selected.json"),
     "gpt": ("gpt-native-failure", "candidate-cart", "worker-recovery-selected.json"),
@@ -30,7 +31,7 @@ if lane == "gpt-ingredients":
     lane = "gpt"
 elif lane == "1b-cart":
     lane = "1b"
-elif lane == "small-bulk":
+elif lane in ("small-bulk", "small-bookmark"):
     lane = "small"
 q = D / "overnight" / directory
 loc = D / lane

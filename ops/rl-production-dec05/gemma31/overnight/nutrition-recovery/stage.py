@@ -13,6 +13,7 @@ directory, profile_name = {
     "1b": ("nutrition-recovery", "candidate-nutrition"),
     "small": ("small-native-failure", "candidate-medical-skip"),
     "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart"),
+    "small-bookmark": ("small-bookmark-recovery", "candidate-bookmark-skip"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip"),
     "gpt-ingredients": ("gpt-ingredient-recovery", "candidate-null-ingredients"),
     "gpt": ("gpt-native-failure", "candidate-cart"),
@@ -22,7 +23,7 @@ if lane == "gpt-ingredients":
     lane = "gpt"
 elif lane == "1b-cart":
     lane = "1b"
-elif lane == "small-bulk":
+elif lane in ("small-bulk", "small-bookmark"):
     lane = "small"
 q = D / "overnight" / directory
 name = read(D / lane / "selection.json")["endpoint"]

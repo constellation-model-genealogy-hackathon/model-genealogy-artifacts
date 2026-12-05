@@ -48,6 +48,16 @@ def folder(lane):
 
 
 def production_profile(lane):
+    bookmark = folder(lane) / "bookmark-worker-selected.json"
+    if bookmark.exists():
+        if lane != "small":
+            raise ValueError("Bookmark worker recovery belongs to the 200M lane")
+        profile = D / "candidate-bookmark-skip"
+        selected, expected = read(bookmark), read(profile / "profile.json")
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if selected[field] != expected[field]:
+                raise ValueError(f"Bookmark worker binding differs at {field}")
+        return profile
     ingredient = folder(lane) / "ingredient-worker-selected.json"
     if ingredient.exists():
         if lane != "gpt":
