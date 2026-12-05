@@ -171,6 +171,19 @@ def sft_metrics(tasks, nll, tokens):
     }
 
 
+def evaluation_metrics(rows):
+    case_ids, rewards, truncated, generated = zip(*rows, strict=True)
+    return {
+        "task_ids": list(case_ids),
+        "scores": list(rewards),
+        "count": len(rows),
+        "mean_reward": sum(rewards) / len(rows),
+        "successes": sum(reward == 1 for reward in rewards),
+        "truncated": sum(truncated),
+        "generated_tokens": sum(generated),
+    }
+
+
 def evaluate_cases(
     model,
     tokenizer,
@@ -219,15 +232,12 @@ def evaluate_cases(
             temperature=0,
             seed=recipe.seed,
         )
-        metrics[name] = {
-            "task_ids": [task.key for task in tasks],
-            "scores": [item.reward for item in trajectories],
-            "count": count,
-            "mean_reward": sum(item.reward for item in trajectories) / count,
-            "successes": sum(item.reward == 1 for item in trajectories),
-            "truncated": sum(item.truncated for item in trajectories),
-            "generated_tokens": sum(sum(item.mask) for item in trajectories),
-        }
+        metrics[name] = evaluation_metrics(
+            [
+                (task.key, item.reward, item.truncated, sum(item.mask))
+                for task, item in zip(tasks, trajectories, strict=True)
+            ]
+        )
         print(
             json.dumps(
                 {

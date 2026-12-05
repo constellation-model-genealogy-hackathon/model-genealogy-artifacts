@@ -28,6 +28,7 @@ from .lora import base_identity
 from .posttrain import (
     aggregate,
     evaluate_cases,
+    evaluation_metrics,
     evaluation_changes,
     log_stage_quotas,
     sft_metrics,
@@ -717,6 +718,89 @@ class CollectiveRollouts:
         if self.mesh.rank == 0:
             return sft_metrics(tasks, loss.item(), tokens)
 
+    def evaluate_gpt_replicas(self, recipe, sources, phase):
+        """Greedy Harmony evaluation on resident replicas, with one real row per forward."""
+        mesh = self.mesh
+        self.model.eval()
+        stops = list(
+            dict.fromkeys([*self.adapter.stops, *eos_ids(self.model, self.tokenizer)])
+        )
+        sampler = partial(sample, synced_gpus=False, stops=stops)
+        metrics = {}
+        for name, spec in recipe.evaluations.items():
+
+            def select_cases():
+                cases = [
+                    sources[name][i]
+                    for i in range(min(spec["limit"], len(sources[name])))
+                ]
+                print(
+                    json.dumps(
+                        dict(
+                            event="evaluation_started",
+                            phase=phase,
+                            dataset=name,
+                            count=len(cases),
+                        )
+                    ),
+                    flush=True,
+                )
+                return cases
+
+            tasks = mesh.root(select_cases)
+            indices = list(range(mesh.rank, len(tasks), mesh.world))
+
+            def score(check_cancelled):
+                local = [tasks[i] for i in indices]
+                rows = rollout(
+                    self.model,
+                    self.tokenizer,
+                    local,
+                    dict(spec, rollout_batch_size=1, agent_rollout_batch_size=1),
+                    temperature=0,
+                    seed=recipe.seed,
+                    episode_indices=indices,
+                    adapter=self.adapter,
+                    sampler=sampler,
+                    check_cancelled=check_cancelled,
+                )
+                return [
+                    (i, (item.task.key, item.reward, item.truncated, sum(item.mask)))
+                    for i, item in zip(indices, rows, strict=True)
+                ]
+
+            score_shards = mesh.gather(mesh.live_rollouts(score))
+
+            def report():
+                ordered = [
+                    row
+                    for _, row in sorted(
+                        entry for shard in score_shards for entry in shard
+                    )
+                ]
+                result = evaluation_metrics(ordered)
+                if result["task_ids"] != [task.key for task in tasks]:
+                    raise ValueError(
+                        "Held-out replicas returned different cases or case order"
+                    )
+                print(
+                    json.dumps(
+                        dict(
+                            event="evaluation_finished",
+                            phase=phase,
+                            dataset=name,
+                            count=len(ordered),
+                            successes=result["successes"],
+                            mean_reward=result["mean_reward"],
+                        )
+                    ),
+                    flush=True,
+                )
+                return result
+
+            metrics[name] = mesh.root(report)
+        return metrics
+
     def evaluate(self, recipe, sources, phase):
         rollout_fn = self.rollout
         if (
@@ -742,6 +826,17 @@ class CollectiveRollouts:
         try:
             devices = [self.model.device] if self.model.device.type == "cuda" else []
             with torch.random.fork_rng(devices=devices), self.evaluation_weights():
+                if (
+                    self.model.config.model_type == "gpt_oss"
+                    and len(recipe.stages) == 1
+                    and recipe.stages[0].get("rollout_backend")
+                    == "replicated_envscaler"
+                    and all(
+                        recipe.datasets[k]["kind"] == "envscaler"
+                        for k in recipe.evaluations
+                    )
+                ):
+                    return self.evaluate_gpt_replicas(recipe, sources, phase)
                 return self.serve(
                     partial(
                         evaluate_cases,
@@ -2219,7 +2314,7 @@ def run_locked(
             if (
                 recipe.evaluations
                 and stage.get("rollout_backend") == "replicated_envscaler"
-                and engine.module.config.model_type == "apertus1p5_text"
+                and engine.module.config.model_type in {"apertus1p5_text", "gpt_oss"}
             ):
                 evaluation_weights = partial(
                     rollout_weight_context, engine, mesh, stage
