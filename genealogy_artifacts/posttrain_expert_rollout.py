@@ -164,7 +164,7 @@ def sharded_rollout(controller, batch, spec, seed):
         dict.fromkeys(
             [
                 *(controller.adapter.stops if controller.adapter else ()),
-                *eos_ids(model, tokenizer),
+                *eos_ids(model, tokenizer, spec.get("rollout_action_format")),
             ]
         )
     )

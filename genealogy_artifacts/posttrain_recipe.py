@@ -500,10 +500,16 @@ def validate_stage(step, datasets):
             or step["rollout_lookup_backend"] not in ("transformers", "batched")
         ):
             raise ValueError("A lookup backend requires an enabled prompt-lookup width")
+        if step.get("rollout_action_format") == "gemma_native_tool_turn" and step["rollout_backend"] not in (
+            "replicated_envscaler",
+            "tensor_parallel_envscaler",
+        ):
+            raise ValueError("Gemma native tool turns require replicated or tensor-parallel EnvScaler rollout")
         if step.get("rollout_action_format", "json") not in (
             "json",
             "apertus_closed_thought_json",
             "gemma_native_or_json",
+            "gemma_native_tool_turn",
             "gemma_native_dialogue",
         ):
             raise ValueError("Unknown EnvScaler rollout action format")

@@ -665,7 +665,7 @@ class CollectiveRollouts:
                 dict.fromkeys(
                     [
                         *(self.adapter.stops if self.adapter else []),
-                        *eos_ids(self.model, self.tokenizer),
+                        *eos_ids(self.model, self.tokenizer, spec.get("rollout_action_format")),
                     ]
                 )
             )
@@ -764,11 +764,12 @@ class CollectiveRollouts:
         """Run each held-out case on one resident greedy policy, preserving its ordinal."""
         mesh = self.mesh
         self.model.eval()
+        action_format = recipe.stages[0].get("rollout_action_format", "json")
         stops = list(
             dict.fromkeys(
                 [
                     *(self.adapter.stops if self.adapter else []),
-                    *eos_ids(self.model, self.tokenizer),
+                    *eos_ids(self.model, self.tokenizer, action_format),
                 ]
             )
         )
@@ -805,7 +806,7 @@ class CollectiveRollouts:
                     self.model,
                     self.tokenizer,
                     local,
-                    dict(spec, rollout_batch_size=1, agent_rollout_batch_size=1),
+                    dict(spec, rollout_batch_size=1, agent_rollout_batch_size=1, rollout_action_format=action_format),
                     temperature=0,
                     seed=recipe.seed,
                     episode_indices=indices,

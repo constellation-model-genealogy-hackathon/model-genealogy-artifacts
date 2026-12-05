@@ -64,13 +64,23 @@ def padded(rows, pad_id, device, *, left=False):
     )
 
 
-def eos_ids(model, tokenizer):
+def eos_ids(model, tokenizer, action_format=None):
     default = model.generation_config.eos_token_id
     if default is None:
         default = tokenizer.eos_token_id
     if default is None:
         raise ValueError("The policy must define an end-of-sequence token")
-    return [default] if isinstance(default, int) else list(default)
+    stops = [default] if isinstance(default, int) else list(default)
+    if action_format == "gemma_native_tool_turn":
+        from .posttrain_weights import GEMMA_TEXT
+
+        if model.config.model_type not in GEMMA_TEXT:
+            raise ValueError("Native Gemma tool-turn stops require a Gemma text policy")
+        close = tokenizer.convert_tokens_to_ids("<tool_call|>")
+        if tokenizer.convert_ids_to_tokens(close) != "<tool_call|>":
+            raise ValueError("Tokenizer lacks the Gemma tool-call closing delimiter")
+        stops = list(dict.fromkeys([*stops, close]))
+    return stops
 
 
 @torch.no_grad()
@@ -677,7 +687,7 @@ def rollout(
         sampler = sample_cached if spec.get("rollout_backend") == "cached" else sample
     model.eval()
     max_new_tokens = spec["max_new_tokens"]
-    stops = adapter.stops if adapter else eos_ids(model, tokenizer)
+    stops = adapter.stops if adapter else eos_ids(model, tokenizer, spec.get("rollout_action_format"))
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
     action_format = spec.get("rollout_action_format", "json")
@@ -689,13 +699,13 @@ def rollout(
             for token in ("<|inner_prefix|>", "<|inner_suffix|>")
         )
         advance = partial(stop_or_advance, apertus_delimiters=delimiters)
-    if action_format in ("gemma_native_or_json", "gemma_native_dialogue"):
+    if action_format in ("gemma_native_or_json", "gemma_native_dialogue", "gemma_native_tool_turn"):
         from .posttrain_weights import GEMMA_TEXT
 
         if model.config.model_type not in GEMMA_TEXT or adapter is not None:
             raise ValueError("Gemma native actions require a Gemma text policy")
         parser = GemmaToolAction(
-            tokenizer, native_feedback=action_format == "gemma_native_dialogue"
+            tokenizer, native_feedback=action_format in ("gemma_native_dialogue", "gemma_native_tool_turn")
         )
         advance = partial(stop_or_advance, native_parser=parser)
     context = spec["context"]
