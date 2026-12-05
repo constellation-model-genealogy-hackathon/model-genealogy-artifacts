@@ -371,10 +371,42 @@ def tick(lane):
         scheduled_end=END,
         committed_updates=0,
     )
-    if time.time() < SLOTS[lane][1] or any(row["status"] != "running" for row in rows):
+    now = time.time()
+    contraction = datetime(2026, 12, 5, 11, tzinfo=timezone.utc).timestamp()
+    if lane == "1b" and contraction - 900 <= now < contraction + 900:
+        target = D / (
+            "retention-before-0300.json"
+            if now < contraction
+            else "retention-after-0300.json"
+        )
+        if not target.exists() or now - target.stat().st_mtime >= 45:
+            four = rows + inventory("small")
+            save(
+                target,
+                {
+                    "as_of": utc(),
+                    "all_four_running_critical": all(
+                        r["status"] == "running" and r["priority_level"] == "critical"
+                        for r in four
+                    ),
+                    "instances": four,
+                },
+            )
+    if now < SLOTS[lane][1] or any(row["status"] != "running" for row in rows):
+        if now >= SLOTS[lane][1]:
+            result["phase"] = (
+                "partial allocation"
+                if any(row["status"] == "running" for row in rows)
+                else "awaiting allocation"
+            )
+            result["blocking_hosts"] = [
+                row["id"] for row in rows if row["status"] != "running"
+            ]
         save(loc / "progress.json", result)
         return
-    if not (loc / "critical.json").exists():
+    if not (loc / "critical.json").exists() or any(
+        row["priority_level"] != "critical" for row in rows
+    ):
         protect(lane, rows)
     pair(lambda rank: bootstrap(lane, rank))
     states = pair(lambda rank: state(lane, rank))
