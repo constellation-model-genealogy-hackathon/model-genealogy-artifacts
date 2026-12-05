@@ -1,0 +1,16 @@
+{
+  "original_successes_unchanged": 100,
+  "range_checks": 300,
+  "original_errors": 400,
+  "invalid_responses_unchanged": 100,
+  "matched_terminal_rewards": 50,
+  "old_pins": [
+    "23b0e25daead52eb98c180ada68808591f133a34f0a7548a5ab13db711db62d3",
+    "e95d9beacad0a15fb99d39f0ac80c5d9d5374547246749760769878018f91acf"
+  ],
+  "candidate_pin": "dbcc34950235dd85a1fc5da601d7f8785f90081bff340e74e41df84d1a20af1f",
+  "environment_sha256": "c7a3b58bba002e9549b0925a64df216294343acea3c72724484c16abf93f020c",
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "method": "get_user_nutrition_summary",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773"
+}

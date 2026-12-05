@@ -48,6 +48,23 @@ def folder(lane):
 
 
 def production_profile(lane):
+    repair = folder(lane) / "worker-recovery-selected.json"
+    if repair.exists():
+        selected = read(repair)
+        profile = D / {"small": "candidate-medical-skip", "gpt": "candidate-cart"}[lane]
+        expected = read(profile / "profile.json")
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if selected[field] != expected[field]:
+                raise ValueError(f"Worker repair binding differs at {field}")
+        return profile
+    nutrition = folder(lane) / "nutrition-worker-selected.json"
+    if nutrition.exists():
+        profile = D / ("candidate-nutrition-skip" if lane == "small" else "candidate-nutrition")
+        selected, expected = read(nutrition), read(profile / "profile.json")
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if selected[field] != expected[field]:
+                raise ValueError(f"Nutrition worker binding differs at {field}")
+        return profile
     future = folder(lane) / "skip-heldout-selected.json"
     if future.exists():
         profile = D / "candidate-skip-heldout"

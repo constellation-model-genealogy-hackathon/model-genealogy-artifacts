@@ -1,0 +1,16 @@
+{
+  "method": "mark_patient_medically_ready",
+  "setter": "update_medical_record",
+  "old_pins": [
+    "e95d9beacad0a15fb99d39f0ac80c5d9d5374547246749760769878018f91acf"
+  ],
+  "candidate_pin": "2cead3435e7567e6f8aedebde62002aef3d0165882f13efb142038943cdbc023",
+  "matched_terminal_rewards": 50,
+  "matching_native_responses": 250,
+  "corrected_calls": 50,
+  "original_errors": 50,
+  "environment_sha256": "5f4453796521a1f42f9a0b3662919ef10cade8a19d0a1a047972b88565c9ffbb",
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "prior_qualification_sha256": "b82edcdfc1b02920b03ceab76be502b2eb96f80b41b4478b1077ec16253b0aec"
+}
