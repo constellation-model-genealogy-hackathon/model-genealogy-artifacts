@@ -17,6 +17,10 @@ flock -n 9 || exit 75
 trap 'echo $? >logs/parent.exit' EXIT
 cache="$root/ingress/$endpoint"
 mkdir -p "$cache"
+# A receiver may already be reading the immutable parent while the previous
+# trainer still owns its GPUs. Join that transfer, then verify the local bytes.
+exec 8>"$cache/.transfer.lock"
+flock 8
 if [[ "$slot" == 0 ]]; then
     addr=10.78.40.40; key=source-read; known=source.known; limit=32000
     if [[ "$lane" == 1b ]]; then limit=64000; fi
@@ -36,6 +40,7 @@ jq -e --arg recipe "$source_recipe" --arg fp "$fp" '.stage == 1 and .contract.re
 mkdir -p "$cache/large-mixed"
 rsync -a --partial --bwlimit="$limit" --stats "${transport[@]}" "$src/large-mixed/" "$cache/large-mixed/" >logs/parent-rsync.log
 [[ $(find "$cache/large-mixed" -maxdepth 1 -type f -name '*.safetensors' | wc -l) == 832 ]]
+flock -u 8
 date -u +%FT%TZ > logs/parent.received
 # Rank one can already copy the received bytes while this rank rehashes its own trained parent.
 until test -f logs/prepare.ready; do
