@@ -285,6 +285,29 @@ def cutoff(label):
     )
 
 
+def verify_contraction():
+    receipt = o / "contraction-0300.json"
+    if (
+        receipt.is_file()
+        or time.time() < datetime(2026, 12, 5, 11, tzinfo=timezone.utc).timestamp()
+    ):
+        return
+    actual = {lane: inventory(lane) for lane in SPECS}
+    healthy = all(
+        row["status"] == "running" and row["priority_level"] == "critical"
+        for pair_rows in actual.values()
+        for row in pair_rows
+    )
+    save(receipt, dict(utc=utc(), all_six_running_critical=healthy, lanes=actual))
+    send(
+        "contraction",
+        f"03:00 PST Richmond inventory readback. All six assigned 31B "
+        f"hosts running and critical: {healthy}. Exact IDs, IPs, priorities, provider "
+        f"states and shutdown forecasts: {receipt}.",
+        (PORTFOLIO, RICHMOND_CUSTODIAN, dispatcher),
+    )
+
+
 def main():
     os.umask(0o077)
     o.mkdir(exist_ok=True)
@@ -301,6 +324,13 @@ def main():
                         dict(utc=utc(), error=str(e)[-600:]),
                     )
             announce()
+            try:
+                verify_contraction()
+            except Exception as e:
+                save(
+                    o / "contraction-read-error.json",
+                    dict(utc=utc(), error=str(e)[:400]),
+                )
             if now >= END - 35 and not (o / "closing-snapshot.json").exists():
                 cutoff("closing-snapshot")
             if now >= END:
