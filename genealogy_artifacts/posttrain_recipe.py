@@ -146,6 +146,7 @@ def validate_stage(step, datasets):
                 "rollout_response_quantum",
                 "score_pack_tokens",
                 "score_pack_actions",
+                "sync_first_checkpoint",
                 "rl_gradient_reduction",
                 "rl_host_gradient_cache_bytes",
                 "score_best_fit",
@@ -526,6 +527,11 @@ def validate_stage(step, datasets):
             del step["rollout_decode"]
         if step["logprob_backend"] not in ("dense", "selected", "packed"):
             raise ValueError("logprob_backend must be dense, selected or packed")
+        if "sync_first_checkpoint" in step:
+            if not isinstance(step["sync_first_checkpoint"], bool):
+                raise ValueError("sync_first_checkpoint must be a boolean")
+            if step["sync_first_checkpoint"] and 1 in step.get("export_at", ()):
+                raise ValueError("The first synchronous native checkpoint cannot overlap an asynchronous portable export")
         if "score_weight_cache_bytes" in step:
             integer(step["score_weight_cache_bytes"], "score_weight_cache_bytes")
             if step["logprob_backend"] != "packed":

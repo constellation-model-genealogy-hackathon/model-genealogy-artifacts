@@ -466,9 +466,13 @@ def rollout_weight_context(engine, mesh, stage):
                 + sum(allocated)
                 + (3 if width else 2) * max(allocated)
             )
-            if torch.cuda.mem_get_info()[0] < required:
+            free = torch.cuda.mem_get_info()[0]
+            if free < required:
+                free = gathered_policy_free_bytes(required, reclaim=True, rank=mesh.rank)
+            if free < required:
                 raise ValueError(
-                    "Insufficient free VRAM for tensor-parallel policy weights"
+                    f"Tensor-parallel policy weights need {required} bytes on rank "
+                    f"{mesh.rank}, but the CUDA driver reports {free} after reclamation"
                 )
             return matrices, kv, groups, shared
 
@@ -2697,8 +2701,10 @@ def run_locked(
                     mesh.root(read_committed_midpoint)
                 interval = stage["checkpoint_every"]
                 record["step_seconds_before_checkpoint"] = perf_counter() - step_start
+                sync_first = step == 0 and stage.get("sync_first_checkpoint", False)
                 if (
-                    due
+                    sync_first
+                    or due
                     or step + 1 in milestones
                     or step + 1 == stage["steps"]
                     or interval
@@ -2710,7 +2716,7 @@ def run_locked(
                         engine,
                         state,
                         record,
-                        pending=writes if step + 1 < stage["steps"] else None,
+                        pending=writes if step + 1 < stage["steps"] and not sync_first else None,
                         hybrid=hybrid,
                         lr=lr,
                         publish_state=publish_progress,
