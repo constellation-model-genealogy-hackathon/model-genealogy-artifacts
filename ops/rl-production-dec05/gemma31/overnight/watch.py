@@ -177,6 +177,36 @@ def poll(lane):
         if path.exists():
             out[key] = read(path)["utc"]
     save(o / lane / "latest.json", out)
+    for step, asset in v.items():
+        controls = asset["private_control_pointer_sha256"]
+        verified = asset["private_native"]
+        prefix = f"31B {lane} native {step}/16"
+        proof = loc / "custody" / step
+        if controls and asset["native_files_pinned"] == 48:
+            send(
+                f"{lane}-{step}-private-controls-{controls}",
+                f"{prefix} pinned 24 shards on each host. Both owner markers and the original "
+                f"resume pointer passed private storage readback. Pointer {controls}. {proof / 'private-controls.json'}",
+                (PORTFOLIO,),
+            )
+        if (
+            asset["private_files_linked"] == [24, 24]
+            and not verified
+            and (proof / "private-linked.json").exists()
+        ):
+            send(
+                f"{lane}-{step}-all-linked-{controls}",
+                f"{prefix} has all 48 private payloads linked. Full SHA readback is in progress. "
+                f"{proof / 'private-linked.json'}",
+                (PORTFOLIO,),
+            )
+        if verified:
+            send(
+                f"{lane}-{step}-private-verified-{controls}",
+                f"{prefix} has independently verified SHA-256 and length for all 48 private "
+                f"objects and the restore manifest. {loc / ('private-native-' + step + '.json')}",
+                (PORTFOLIO,),
+            )
     if "released_at" in out:
         return
     states = p.get("hosts", [])
