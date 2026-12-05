@@ -1,7 +1,7 @@
 """Retain each milestone on both physical hosts and archive it using scoped grants."""
 
 import argparse, fcntl, gzip, importlib.util, json, os, shlex, sys, subprocess, time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from controller import (
     BASE,
@@ -36,6 +36,8 @@ def loadfile(name, path):
 
 
 def archive(lane, step, receipts, source):
+    import httpx
+
     sys.path.insert(0, str(R / "outputs/rl-deadline-dec05/private-native"))
     from archive_objects import archive_file, store
     from remote_object import execute
@@ -92,7 +94,7 @@ def archive(lane, step, receipts, source):
     if owners[0]["run_id"] != owners[1]["run_id"]:
         raise ValueError("Native owners belong to different runs")
     store.checked_upload(controls)
-    save(
+    keep_link_time(
         local / "private-controls.json",
         dict(
             time=utc(),
@@ -124,6 +126,8 @@ def archive(lane, step, receipts, source):
 
     def guest_pass(rank, commit_only):
         receipt = receipts[rank]
+        workers = 4 if lane == "small" and step == 8 and commit_only else 2
+        started = time.monotonic()
         directory = local / (
             f"linked-objects-{rank}" if commit_only else f"objects-{rank}"
         )
@@ -136,15 +140,36 @@ def archive(lane, step, receipts, source):
             if path.exists():
                 row = read(path)
             else:
-                row = archive_file(
-                    lambda cmd, **kw: proc(lane, rank, cmd, **kw),
-                    PYTHON,
-                    receipt["retained"] + f"/zero-shards/{tag}/{filename}",
-                    key,
-                    identity,
-                    commit_only=commit_only,
-                    independent_reader=None if commit_only else independent_read,
-                )
+                attempts = 3 if lane == "small" and step == 8 and commit_only else 1
+                for attempt in range(attempts):
+                    try:
+                        row = archive_file(
+                            lambda cmd, **kw: proc(lane, rank, cmd, **kw),
+                            PYTHON,
+                            receipt["retained"] + f"/zero-shards/{tag}/{filename}",
+                            key,
+                            identity,
+                            commit_only=commit_only,
+                            independent_reader=None
+                            if commit_only
+                            else independent_read,
+                        )
+                        break
+                    except (
+                        OSError,
+                        RuntimeError,
+                        subprocess.SubprocessError,
+                        httpx.HTTPError,
+                    ) as exc:
+                        if (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code < 500
+                            and exc.response.status_code != 429
+                        ):
+                            raise
+                        if attempt + 1 == attempts:
+                            raise
+                        time.sleep(2**attempt)
             if (row["path"], row["bytes"]) != (key, identity["bytes"]) or not row[
                 "xet_hash"
             ]:
@@ -160,16 +185,38 @@ def archive(lane, step, receipts, source):
                     raise ValueError(
                         "Readback differs from the saved object and source"
                     )
-            save(path, row)
+            if not path.exists():
+                save(path, row)
             return row
 
-        with ThreadPoolExecutor(2) as pool:
-            return list(pool.map(move, sorted(receipt["files"].items())))
+        with ThreadPoolExecutor(workers) as pool:
+            entries = sorted(
+                receipt["files"].items(), key=lambda kv: (-kv[1]["bytes"], kv[0])
+            )
+            rows = list(pool.map(move, entries))
+        if commit_only and len(rows) == 24:
+            keep_link_time(
+                local / f"host-{rank}-linked.json",
+                dict(
+                    time=utc(),
+                    rank=rank,
+                    tag=tag,
+                    step=step,
+                    endpoint=name,
+                    owner_sha256=receipt["owner_sha256"],
+                    pointer_sha256=sha(source),
+                    files=len(rows),
+                    bytes=sum(r["bytes"] for r in rows),
+                    source_upload_workers=workers,
+                    pass_seconds=time.monotonic() - started,
+                ),
+            )
+        return rows
 
     linked = pair(lambda rank: guest_pass(rank, True))
     if [len(h) for h in linked] != [24, 24]:
         raise ValueError("Incomplete linked native generation")
-    save(
+    keep_link_time(
         local / "private-linked.json",
         dict(
             time=utc(),
@@ -203,6 +250,31 @@ def archive(lane, step, receipts, source):
         [(json.dumps(manifest, sort_keys=True).encode(), prefix + "manifest.json")]
     )
     save(folder(lane) / f"private-native-{step}.json", manifest)
+
+
+def keep_link_time(path, receipt):
+    if not path.exists():
+        save(path, receipt)
+        return
+    previous = read(path)
+    for k in (
+        "prefix",
+        "tag",
+        "step",
+        "endpoint",
+        "pointer_sha256",
+        "owner_sha256",
+        "rank",
+        "files",
+        "bytes",
+    ):
+        if previous.get(k) != receipt.get(k):
+            raise ValueError("Conflicting private checkpoint link receipt")
+    if "host_files" in receipt and any(
+        {r["path"]: r for r in old} != {r["path"]: r for r in new}
+        for old, new in zip(previous["host_files"], receipt["host_files"], strict=True)
+    ):
+        raise ValueError("Linked generation differs from the first complete inventory")
 
 
 def write_exact(path, raw):
@@ -343,15 +415,35 @@ def publish_portable(lane, step, receipt):
     save(folder(lane) / f"published-{step}.json", verified)
 
 
+MID_EXPORT = "intermediate-checkpoints/envscaler/step-000008"
+
+
+def keep_portable_control(local, name, step, source, state):
+    sys.path.insert(0, str(R / "outputs/apertus-prod-dec04"))
+    import store
+
+    if (
+        store.bucket != "henryac/runstore-a782c1d4"
+        or not store.api.bucket_info(store.bucket).private
+    ):
+        raise ValueError("Portable control records require the private bucket")
+    digest = sha(source)
+    key = f"rl-native-dec05/{name}/step-{step:03}/{state['tag']}/pointers/{digest}.json"
+    write_exact(local / ("portable-control-" + digest + ".json"), source)
+    receipt = local / "private-portable-control.json"
+    previous = read(receipt) if receipt.exists() else {}
+    if (previous.get("key"), previous.get("sha256")) != (key, digest):
+        store.checked_upload([(source, key)])
+        save(receipt, dict(time=utc(), key=key, sha256=digest))
+
+
 def capture(lane, step, source):
     local = folder(lane) / "custody" / str(step)
     local.mkdir(parents=True, exist_ok=True)
     state = json.loads(source)
     name = read(folder(lane) / "selection.json")["endpoint"]
     portable = (state.get("stage") == 1 and step == 16) or (
-        step == 8
-        and "intermediate-checkpoints/envscaler/step-000008"
-        in state["report"].get("intermediate_exports", {})
+        step == 8 and MID_EXPORT in state["report"].get("intermediate_exports", {})
     )
     if [r["step"] for r in state["report"]["stages"]["envscaler"]["steps"]] != list(
         range(1, step + 1)
@@ -367,7 +459,7 @@ def capture(lane, step, source):
         for k in ("tag", "contract", "checkpoint_files", "checkpoint_files_by_host")
     ):
         raise ValueError("Retained and current native checkpoint generations differ")
-    remote_ptr = BASE + "/control/capture-" + sha(source) + ".json"
+    fast_midpoint = lane == "small" and step == 8
     native_report = folder(lane) / f"native-{step}.json"
     pinned_report = folder(lane) / f"native-pinned-{step}.json"
     tool = (D / "control/retain.py").read_bytes()
@@ -380,6 +472,8 @@ def capture(lane, step, source):
         args = [PYTHON, remote_tool, str(rank), str(step), raw_path]
         if mode == "pin":
             args.append("pin")
+        elif fast_midpoint and rank == 0:
+            args.append("verify-for-export")
         h = json.loads(remote(lane, rank, shlex.join(args), timeout=3600))
         if (
             h["pointer_sha256"] != sha(original)
@@ -402,37 +496,80 @@ def capture(lane, step, source):
     if not (folder(lane) / f"private-native-{step}.json").exists():
         start_async(lane, step, "archive")
     if not native_report.exists():
-        hosts = pair(lambda rank: check(rank, "verify"))
+        if fast_midpoint:
+            # The producer can commit the portable control while the two native
+            # inventories are being rehashed. Preserve those bytes immediately.
+            with ThreadPoolExecutor(1) as pool:
+                verification = pool.submit(pair, lambda rank: check(rank, "verify"))
+                if not portable:
+                    while not wait([verification], timeout=4).done:
+                        candidate = remote(
+                            lane,
+                            0,
+                            "cat "
+                            + shlex.quote(
+                                BASE + "/store/runs/" + name + "/resume-zero3.json"
+                            ),
+                        )
+                        newer = json.loads(candidate)
+                        if MID_EXPORT not in newer["report"].get(
+                            "intermediate_exports", {}
+                        ):
+                            continue
+                        if (
+                            any(
+                                newer[k] != committed[k]
+                                for k in (
+                                    "tag",
+                                    "contract",
+                                    "checkpoint_files",
+                                    "checkpoint_files_by_host",
+                                )
+                            )
+                            or newer["report"]["stages"]["envscaler"]["steps"]
+                            != committed["report"]["stages"]["envscaler"]["steps"]
+                        ):
+                            raise ValueError(
+                                "Portable control is for another native generation"
+                            )
+                        source, state, portable = candidate, newer, True
+                        break
+                if portable:
+                    keep_portable_control(local, name, step, source, state)
+                hosts = verification.result()
+        else:
+            hosts = pair(lambda rank: check(rank, "verify"))
         save(native_report, dict(time=utc(), step=step, hosts=hosts))
     carrier = folder(lane) / f"portable-{step}.json"
     if portable and not carrier.exists():
-        sys.path.insert(0, str(R / "outputs/apertus-prod-dec04"))
-        import store
-
-        if (
-            store.bucket != "henryac/runstore-a782c1d4"
-            or not store.api.bucket_info(store.bucket).private
-        ):
-            raise ValueError("Portable control records require the private bucket")
-        pointer_key = f"rl-native-dec05/{name}/step-{step:03}/{state['tag']}/pointers/{sha(source)}.json"
-        write_exact(local / ("portable-control-" + sha(source) + ".json"), source)
-        store.checked_upload([(source, pointer_key)])
-        save(
-            local / "private-portable-control.json",
-            dict(time=utc(), key=pointer_key, sha256=sha(source)),
-        )
+        keep_portable_control(local, name, step, source, state)
+        remote_ptr = BASE + "/control/capture-" + sha(source) + ".json"
         put(lane, 0, remote_ptr, source)
+        if fast_midpoint:
+            put(lane, 0, remote_tool, tool)
         cmd = shlex.join(
             [
                 PYTHON,
-                BASE + "/control/retain.py",
+                remote_tool if fast_midpoint else BASE + "/control/retain.py",
                 "0",
                 str(step),
                 remote_ptr,
-                "portable",
+                "portable-from-verified" if fast_midpoint else "portable",
             ]
         )
         receipt = json.loads(remote(lane, 0, cmd, timeout=3600))
+        if (
+            receipt["pointer_sha256"] != sha(source)
+            or receipt["tag"] != state["tag"]
+            or not receipt["all_bytes_rehashed"]
+        ):
+            raise ValueError("Portable receipt differs from its authenticated source")
+        if (
+            step == 8
+            and receipt["portable"][MID_EXPORT]
+            != state["report"]["intermediate_exports"][MID_EXPORT]
+        ):
+            raise ValueError("Portable fingerprint differs from its midpoint pointer")
         save(carrier, receipt)
         (local / "portable-pointer.json").write_bytes(source)
     if carrier.exists() and not (folder(lane) / f"published-{step}.json").exists():
@@ -524,6 +661,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cutoff = reused_pair.guest_cutoff() if a.lane == "gpt" else END
         while time.time() < cutoff:
+            progress = {}
             try:
                 progress = (
                     read(loc / "progress.json")
@@ -578,7 +716,14 @@ def main():
                         time=utc(), exception=type(exc).__name__, message=str(exc)[:400]
                     ),
                 )
-            time.sleep(15 if (loc / "started.json").exists() else 45)
+            poll_seconds = 15 if (loc / "started.json").exists() else 45
+            if (
+                a.lane == "small"
+                and progress.get("completed_optimizer_updates", 0) >= 7
+                and not (loc / "portable-8.json").exists()
+            ):
+                poll_seconds = 4
+            time.sleep(poll_seconds)
 
 
 if __name__ == "__main__":

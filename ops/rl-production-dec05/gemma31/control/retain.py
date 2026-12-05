@@ -34,7 +34,7 @@ def file_copy(path, data):
             p.unlink()
 
 
-def retain(rank, step, pointer, portable, pin_only=False):
+def retain(rank, step, pointer, portable, pin_only=False, export_proof=False):
     spec = json.loads((D / "control/selection.json").read_bytes())
     name = spec["endpoint"]
     raw = pointer.read_bytes()
@@ -103,14 +103,51 @@ def retain(rank, step, pointer, portable, pin_only=False):
     def check(fn):
         verify_checkpoint_file(folder / fn, all_files[fn], verify_digest=True)
 
+    # A portable pointer for the same generation adds the export fingerprint.
+    # Reuse the earlier full native SHA pass only while every pinned inode
+    # and its metadata still match. Rotation or mutation triggers a fresh pass.
+    def file_stats():
+        stamps = {}
+        for fn in sorted(expected):
+            s = (folder / fn).stat()
+            stamps[fn] = [s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns]
+        return stamps
+
+    proof_path = dest / (tag + "-native-byte-proof.json")
+    proof = None
+    if export_proof:
+        if (rank, step, pin_only) != (0, 8, False):
+            raise ValueError(
+                "Midpoint native proof requires the export owner's full inventory"
+            )
+        proof = dict(
+            tag=tag,
+            rank=rank,
+            endpoint=name,
+            owner_sha256=hashlib.sha256(owner).hexdigest(),
+            files={k: all_files[k] for k in sorted(expected)},
+            stats=file_stats(),
+        )
+    reused = bool(
+        portable
+        and proof is not None
+        and proof_path.is_file()
+        and json.loads(proof_path.read_bytes()) == proof
+    )
     if pin_only:
         if any(
             (folder / fn).stat().st_size != all_files[fn]["bytes"] for fn in expected
         ):
             raise ValueError("Linked native size differs from the committed pointer")
-    else:
+    elif not reused:
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(check, sorted(expected)))
+        if proof is not None:
+            if file_stats() != proof["stats"]:
+                raise ValueError("Native source changed during full hash verification")
+            tmp = proof_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_bytes(encoded(proof))
+            os.replace(tmp, proof_path)
     file_copy(
         dest
         / (
@@ -147,9 +184,12 @@ def retain(rank, step, pointer, portable, pin_only=False):
         ):
             raise ValueError("Portable provenance mismatch")
         fp = export_fingerprint(src)
-        if metadata["fingerprint"] != fp or (
-            step == 16 and state.get("exports", {}).get("envscaler") != fp
-        ):
+        exported = (
+            state.get("exports", {})
+            if step == 16
+            else state["report"].get("intermediate_exports", {})
+        )
+        if metadata["fingerprint"] != fp or exported.get(rel) != fp:
             raise ValueError("Portable fingerprint mismatch")
         for f in src.rglob("*"):
             if f.is_symlink():
@@ -163,6 +203,8 @@ def retain(rank, step, pointer, portable, pin_only=False):
         receipt["portable"] = {rel: fp}
         receipt["stage_complete"] = stage == 1
         receipt["completed_updates"] = step
+        if proof is not None and file_stats() != proof["stats"]:
+            raise ValueError("Native source changed during portable retention")
         file_copy(dest / "verified.json", encoded(receipt))
         file_copy(dest / "resume-zero3.json", raw)
     return receipt
@@ -170,14 +212,24 @@ def retain(rank, step, pointer, portable, pin_only=False):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    mode = sys.argv[4] if len(sys.argv) == 5 else "verify"
+    if mode not in (
+        "verify",
+        "pin",
+        "portable",
+        "verify-for-export",
+        "portable-from-verified",
+    ):
+        raise ValueError("Unknown custody operation")
     print(
         json.dumps(
             retain(
                 int(sys.argv[1]),
                 int(sys.argv[2]),
                 Path(sys.argv[3]),
-                len(sys.argv) == 5 and sys.argv[4] == "portable",
-                len(sys.argv) == 5 and sys.argv[4] == "pin",
+                mode in ("portable", "portable-from-verified"),
+                mode == "pin",
+                mode in ("verify-for-export", "portable-from-verified"),
             )
         )
     )
