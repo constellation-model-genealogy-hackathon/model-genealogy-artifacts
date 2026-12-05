@@ -1,11 +1,29 @@
 {
-  "archive_sha256": "37784881233af9512e264a56176b07cb85abbe092dbe05bd9784eb95787b0131",
+  "archive_sha256": "771d53fd56d4c32da28d12b0ded0e6b63486b2a3560f7415928ef60fd01e2489",
   "release": "6b9396be0271244354bbdf37004cc36f16b595eb0c6f51cce77f07d3a8ad55e0",
   "commit": "933642f6de8f30cdd8ad31df1260b058f3cdec46",
   "recipes": {
-    "gemma-31b-large-100m-each": "5e7222a7a7ace588303affe513577f163f860641ee79458d398efa5a200a4c43",
-    "gemma-31b-large-250m-each": "ead87ec5d0714357e0a67a720b08e6784383465560dcbff3665b878377bc3987",
-    "gemma-31b-large-50m-each": "56accd632682ea4e305217172b3c574af1cef909fca91e04a153bd8738063445"
+    "gemma-31b-large-100m-each": "119e0d1ba567bdcdc9554fbfaa799e8cc28e24e8af71bba3f187b71bf35d0f41",
+    "gemma-31b-large-250m-each": "d807e5c7e5ecff2bff4a879fdcbf66ed23973c7adcd283f75a66ca9cf5d5c83f",
+    "gemma-31b-large-50m-each": "8c2a379b60444e2aed70eae1f5c511d4efcecba91a71bcadbd678e0946a1d146"
   },
-  "bytes": 5334796
+  "bytes": 5333214,
+  "training_worker": "cb48c80fab64008965378f168108eadf5b8a0f0e916eb4ece0da3936a84c181c",
+  "evaluation_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "approval_sha256": "8a4e01b6fe09f847ff59375078ce530510c59d3738614a9b00c490054dac297d",
+  "prior_archive_sha256": "37784881233af9512e264a56176b07cb85abbe092dbe05bd9784eb95787b0131",
+  "validated": {
+    "gemma-31b-large-100m-each": {
+      "ordinary_cli_exit": 0,
+      "yaml_sha256": "119e0d1ba567bdcdc9554fbfaa799e8cc28e24e8af71bba3f187b71bf35d0f41"
+    },
+    "gemma-31b-large-250m-each": {
+      "ordinary_cli_exit": 0,
+      "yaml_sha256": "d807e5c7e5ecff2bff4a879fdcbf66ed23973c7adcd283f75a66ca9cf5d5c83f"
+    },
+    "gemma-31b-large-50m-each": {
+      "ordinary_cli_exit": 0,
+      "yaml_sha256": "8c2a379b60444e2aed70eae1f5c511d4efcecba91a71bcadbd678e0946a1d146"
+    }
+  }
 }

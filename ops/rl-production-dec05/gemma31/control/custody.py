@@ -8,6 +8,7 @@ from controller import (
     D,
     END,
     R,
+    PROFILE,
     folder,
     pair,
     put,
@@ -166,7 +167,7 @@ def publish_portable(lane, step, receipt):
         rel,
         fp,
         step,
-        read(D / "profile.json")["recipes"][name],
+        read(PROFILE / "profile.json")["recipes"][name],
         sha(restore.read_bytes()),
     )
     schema = read(D / "custody/31b-schema.json")

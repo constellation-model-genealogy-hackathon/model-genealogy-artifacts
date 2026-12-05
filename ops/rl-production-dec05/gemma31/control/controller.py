@@ -20,6 +20,7 @@ from fleet import D, END, IB, POOL, SLOTS, save, sf
 
 R = D.parents[1]
 BASE = "/srv/gemma31-rl"
+PROFILE = D / "selected-worker-cb48c80f"
 SPECS = {
     "1b": ["inst_W1AlDz70MprK5LdoiJKFB", "inst_HVexujAOf4hC8wRimSeLm"],
     "small": ["inst_LVQhUBQa1jakPaohoGIHR", "inst_Qtz6GfwYHVEvFkNMORblc"],
@@ -73,7 +74,9 @@ def selection(lane):
         claim = read(alias)
         name = row["name"]
         binding = next(
-            x for x in read(D / "profile/bindings.json")["parents"] if x["id"] == name
+            x
+            for x in read(PROFILE / "profile/bindings.json")["parents"]
+            if x["id"] == name
         )
         assert (
             name in {"gemma-31b-large-50m-each", "gemma-31b-large-100m-each"}
@@ -236,6 +239,8 @@ def bootstrap(lane, rank):
     local = folder(lane)
     marker = local / f"bootstrap-{rank}.json"
     if marker.exists():
+        if read(marker)["profile"] != read(PROFILE / "profile.json")["archive_sha256"]:
+            raise ValueError("Guest bootstrap belongs to a different worker selection")
         return
     check = shlex.quote(" " + addr(lane, rank) + "/")
     remote(
@@ -290,8 +295,8 @@ def bootstrap(lane, rank):
         "umask 077 && tar xzf - -C " + BASE + "/control",
         input=temp.getvalue(),
     )
-    artifact = (D / "profile.tgz").read_bytes()
-    digest = read(D / "profile.json")["archive_sha256"]
+    artifact = (PROFILE / "profile.tgz").read_bytes()
+    digest = read(PROFILE / "profile.json")["archive_sha256"]
     assert sha(artifact) == digest
     put(lane, rank, BASE + "/control/profile.tgz", artifact)
     remote(
@@ -363,6 +368,7 @@ def tick(lane):
     rows = inventory(lane)
     result = dict(
         as_of=utc(),
+        selected_profile=read(PROFILE / "profile.json"),
         order=SLOTS[lane][0],
         instances=rows,
         parent=spec,
@@ -490,7 +496,7 @@ def tick(lane):
                         instances=SPECS[lane],
                         endpoint=spec["endpoint"],
                         parent=spec["fingerprint"],
-                        profile=read(D / "profile.json"),
+                        profile=read(PROFILE / "profile.json"),
                         mode="start",
                         world=16,
                     ),

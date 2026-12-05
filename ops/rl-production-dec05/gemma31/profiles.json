@@ -1,27 +1,27 @@
 {
   "recipes": {
-    "gemma-31b-large-100m-each": "5e7222a7a7ace588303affe513577f163f860641ee79458d398efa5a200a4c43",
-    "gemma-31b-large-250m-each": "ead87ec5d0714357e0a67a720b08e6784383465560dcbff3665b878377bc3987",
-    "gemma-31b-large-50m-each": "56accd632682ea4e305217172b3c574af1cef909fca91e04a153bd8738063445"
+    "gemma-31b-large-100m-each": "119e0d1ba567bdcdc9554fbfaa799e8cc28e24e8af71bba3f187b71bf35d0f41",
+    "gemma-31b-large-250m-each": "d807e5c7e5ecff2bff4a879fdcbf66ed23973c7adcd283f75a66ca9cf5d5c83f",
+    "gemma-31b-large-50m-each": "8c2a379b60444e2aed70eae1f5c511d4efcecba91a71bcadbd678e0946a1d146"
   },
-  "training_worker": "71073952a5f6f454c71de679b798053252eeb22b50ce1257768adef1e3cb7186",
+  "training_worker": "cb48c80fab64008965378f168108eadf5b8a0f0e916eb4ece0da3936a84c181c",
   "evaluation_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
   "release": "6b9396be0271244354bbdf37004cc36f16b595eb0c6f51cce77f07d3a8ad55e0",
   "validation": {
     "gemma-31b-large-100m-each": {
       "reset_prompts": 512,
       "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
-      "ordinary_recipe_digest": "dd28c06413cd67c7e7bbb33005fd8f8226a74cfacbaa5740ddf12c59fa428bf9"
+      "prior_two_fix_recipe_digest": "dd28c06413cd67c7e7bbb33005fd8f8226a74cfacbaa5740ddf12c59fa428bf9"
     },
     "gemma-31b-large-250m-each": {
       "reset_prompts": 512,
       "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
-      "ordinary_recipe_digest": "5125f7927d956ebadf331308123715d58306137b83247672e9876bd848fbd148"
+      "prior_two_fix_recipe_digest": "5125f7927d956ebadf331308123715d58306137b83247672e9876bd848fbd148"
     },
     "gemma-31b-large-50m-each": {
       "reset_prompts": 512,
       "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
-      "ordinary_recipe_digest": "765350ccd25209aa196a420cb300f5358298e492c5b76416182ad48bfb7751a2"
+      "prior_two_fix_recipe_digest": "765350ccd25209aa196a420cb300f5358298e492c5b76416182ad48bfb7751a2"
     }
   }
 }

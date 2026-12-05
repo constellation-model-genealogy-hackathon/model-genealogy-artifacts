@@ -15,7 +15,7 @@ datasets:
     url: http://127.0.0.1:18869
     partition: rl
     manifest_sha256: f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2
-    worker_sha256: 71073952a5f6f454c71de679b798053252eeb22b50ce1257768adef1e3cb7186
+    worker_sha256: cb48c80fab64008965378f168108eadf5b8a0f0e916eb4ece0da3936a84c181c
     replica_urls:
     - http://127.0.0.1:18871
     - http://127.0.0.1:18872

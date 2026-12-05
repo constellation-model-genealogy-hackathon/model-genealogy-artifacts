@@ -1,0 +1,25 @@
+{
+  "approved_utc": "2026-12-05T05:22:55.573422+00:00",
+  "decision": "Use the fix for Gemma and future GPT\u2011OSS 120B",
+  "scope": {
+    "gemma12": 8,
+    "gemma31": 3,
+    "gpt120_preparation_only": 1
+  },
+  "total_endpoints": 12,
+  "previous_training_worker": "71073952a5f6f454c71de679b798053252eeb22b50ce1257768adef1e3cb7186",
+  "training_worker": "cb48c80fab64008965378f168108eadf5b8a0f0e916eb4ece0da3936a84c181c",
+  "evaluation_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "qualification_sha256": "e8732eb72889ae63a742198fb9751adb28c2a5c8994e7ff1bf4641b8b766116c",
+  "clock_qualification_sha256": "ecbbd96a0db143aed49b129b244763bf64ef6531dc8f949f0b17963ecdd2063e",
+  "finland_archive_sha256": "5a014d9f2d7d7029236ffd311f024da165b55ce73ad6b707dd7a6e529ad9cf61",
+  "native_steps": [
+    8,
+    16
+  ],
+  "portable_steps": [
+    8,
+    16
+  ],
+  "source": "direct user answer to call_a75cb4041c7d413d9996dd7475171021; GPT\u2011OSS 20B is separately authorized"
+}
