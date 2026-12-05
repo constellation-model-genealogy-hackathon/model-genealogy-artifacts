@@ -1,0 +1,42 @@
+{
+  "release": "a0da260bfbd894a48c478220c6b876b20e46e801dfd6b036bd84b4076cc3a1ef",
+  "parent": "b173b3dd935ebfff19d7816cae86fa8a78ad71930e111f1ef1d21cd795ef78da",
+  "sidecar_sha256": "639150ef1b6aece2138bb8c5cd767c60bed6ca6ec34847a8ca28a79d11c55009",
+  "sidecar": {
+    "_from_model_config": true,
+    "bos_token_id": 2,
+    "eos_token_id": 1,
+    "output_attentions": false,
+    "output_hidden_states": false,
+    "pad_token_id": 0,
+    "transformers_version": "5.18.0.dev0",
+    "use_cache": true
+  },
+  "routes": {
+    "gemma-31b-large-100m-each": {
+      "backend": "tensor_parallel_envscaler",
+      "decode": "cuda_graph_pipelined",
+      "response_quantum": null,
+      "guard_calls": 0
+    },
+    "gemma-31b-large-250m-each": {
+      "backend": "tensor_parallel_envscaler",
+      "decode": "cuda_graph_pipelined",
+      "response_quantum": null,
+      "guard_calls": 0
+    },
+    "gemma-31b-large-50m-each": {
+      "backend": "tensor_parallel_envscaler",
+      "decode": "cuda_graph_pipelined",
+      "response_quantum": null,
+      "guard_calls": 0
+    }
+  },
+  "sliced_control": "Response slicing is unqualified for generation settings ['output_attentions', 'output_hidden_states', 'use_cache']",
+  "exact_or_omitted_neutral_flags_sampled_ids_equal": true,
+  "seeds": 12,
+  "prompts_per_seed": 2,
+  "sampled_ids_sha256": "011da4498366575593757ba5b16f152033993ee2c4f4233ed1cbca1be3f598b6",
+  "device": "CPU",
+  "scope": "reduced BF16 Gemma, actual decoder prefill and first sample; no CUDA graph replay"
+}
