@@ -258,8 +258,18 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
     completed = chat_ids(tokenizer, sample)
     marker = max((i for i, token in enumerate(completed) if token in stops), default=-1)
     if marker < 0:
+        # Gemma's exported policy can stop on EOS while its chat template
+        # closes an assistant message with the separate <turn|> token.
+        turn_end = tokenizer.convert_tokens_to_ids("<turn|>")
+        if (
+            turn_end is not None
+            and tokenizer.convert_ids_to_tokens(turn_end) == "<turn|>"
+            and turn_end in completed
+        ):
+            marker = len(completed) - completed[::-1].index(turn_end) - 1
+    if marker < 0:
         raise ValueError(
-            "The chat template does not close assistant turns with a stop token"
+            "The chat template does not close assistant turns with a recognized delimiter"
         )
     prefix = completed[: marker + 1]
     through = chat_ids(
