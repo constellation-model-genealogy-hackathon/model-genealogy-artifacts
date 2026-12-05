@@ -142,6 +142,8 @@ def fixture(args):
         stage["score_pack_tokens"] = args.score_pack_tokens
     if getattr(args, "score_pack_actions", None) is not None:
         stage["score_pack_actions"] = args.score_pack_actions
+    if getattr(args, "rl_gradient_reduction", None) is not None:
+        stage["rl_gradient_reduction"] = args.rl_gradient_reduction
     if args.response_quantum is not None:
         stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
@@ -649,6 +651,7 @@ def verify(args):
         "rollout_session_batch_size",
         "score_pack_tokens",
         "score_pack_actions",
+        "rl_gradient_reduction",
         "score_best_fit",
         "score_weight_cache_bytes",
         "rollout_prompt_lookup_tokens",
@@ -729,6 +732,20 @@ def verify(args):
         )
         norm = step["grad_norm"]
         ok = valid_native_update(step, i, stage["batch_size"], expected_episodes)
+        if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+            exchanges = [
+                m.get("rl_gradient_exchange", {}) for m in step["memory_by_rank"]
+            ]
+            ok = (
+                ok
+                and len(exchanges) == len(workers)
+                and all(
+                    e.get("buckets", 0) > 0
+                    and e.get("exchanges", 0) >= e["buckets"]
+                    and e.get("unpadded_bf16_bytes", 0) > 0
+                    for e in exchanges
+                )
+            )
         scoring_tokens = step["update_tokens"]
         rank_metrics = step.get("rollout_by_rank", [])
         prefill = (
@@ -1129,6 +1146,11 @@ def main():
     )
     f.add_argument(
         "--score-pack-tokens", type=int, help="Total transcript tokens per scoring pack"
+    )
+    f.add_argument(
+        "--rl-gradient-reduction",
+        choices=("fp32_reduce_scatter", "bf16_exchange_fp32_sum"),
+        help="ZeRO gradient reduction for the qualification stage",
     )
     f.add_argument(
         "--score-pack-actions",

@@ -115,6 +115,8 @@ def engine_config(stage, world, placement="cpu"):
             "pipeline_loading_checkpoint": True,
         },
     }
+    if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+        config["communication_data_type"] = "bf16"
     if stage.get("zero3_cpu_parameter_shards"):
         config["zero_optimization"]["offload_param"] = {
             "device": "cpu",
@@ -2068,6 +2070,11 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         )
         try:
             mesh.all(verify_layout, engine, layout)
+            gradient_exchange = None
+            if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+                from .grpo_reduction import install_owner_gradient_reduction
+
+                gradient_exchange = mesh.all(install_owner_gradient_reduction, engine)
             if optimizer_placement == "cpu_shared_grad":
                 from .posttrain_hybrid import share_cpu_gradients
 
@@ -2297,6 +2304,9 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     metrics["generated_tokens_per_second"] = plan[0] / elapsed
                 if writes is not None:
                     writes.before_update()
+                if gradient_exchange is not None:
+                    for key in gradient_exchange:
+                        gradient_exchange[key] = 0
                 metrics.update(
                     update(engine, mesh, tokenizer, stage, minibatches, plan)
                 )
@@ -2309,7 +2319,10 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     metrics["sample_ids"] = mesh.root(
                         lambda: [[source, row.key] for source, row in batch]
                     )
-                memory = mesh.gather(memory_metrics())
+                rank_memory = memory_metrics()
+                if gradient_exchange is not None:
+                    rank_memory["rl_gradient_exchange"] = gradient_exchange.copy()
+                memory = mesh.gather(rank_memory)
                 record = {"stage": name, "step": step + 1, "lr": lr, **metrics}
                 if mesh.rank == 0:
                     record["memory_by_rank"] = memory

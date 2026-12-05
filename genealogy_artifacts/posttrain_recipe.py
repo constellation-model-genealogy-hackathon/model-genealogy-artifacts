@@ -146,6 +146,7 @@ def validate_stage(step, datasets):
                 "rollout_response_quantum",
                 "score_pack_tokens",
                 "score_pack_actions",
+                "rl_gradient_reduction",
                 "score_best_fit",
                 "score_weight_cache_bytes",
                 "compile_policy_loss",
@@ -190,6 +191,11 @@ def validate_stage(step, datasets):
         number(portion, source, exclusive=True)
         if datasets[source].get("partition") == "evaluation":
             raise ValueError("Held-out EnvScaler partition in training")
+    if "rl_gradient_reduction" in step and step["rl_gradient_reduction"] not in (
+        "fp32_reduce_scatter",
+        "bf16_exchange_fp32_sum",
+    ):
+        raise ValueError("Unknown RL gradient reduction")
     if "final_draw_targets" in step:
         limits = step["final_draw_targets"]
         if not isinstance(limits, dict) or limits.keys() - mix.keys():
@@ -768,6 +774,8 @@ def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
         backend != "zero3" or any(stage["kind"] != "sft" for stage in recipe.stages)
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
+    if backend != "zero3" and any("rl_gradient_reduction" in s for s in recipe.stages):
+        raise ValueError("RL gradient reduction requires the ZeRO-3 backend")
     if backend == "single":
         if recipe.model.get("replicated_initializer"):
             raise ValueError("A replicated initializer requires the ZeRO-3 backend")
