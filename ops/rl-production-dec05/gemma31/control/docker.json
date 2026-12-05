@@ -1,0 +1,1 @@
+{"features": {"containerd-snapshotter": false}, "storage-driver": "overlay2", "hosts": ["unix:///run/gemma31-rl-docker.sock"], "data-root": "/srv/gemma31-rl/docker-data", "exec-root": "/run/gemma31-rl-docker", "pidfile": "/run/gemma31-rl-docker.pid", "bridge": "none", "iptables": false, "ip6tables": false, "ip-masq": false, "ip-forward": false}

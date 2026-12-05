@@ -1,0 +1,11 @@
+{
+  "archive_sha256": "37784881233af9512e264a56176b07cb85abbe092dbe05bd9784eb95787b0131",
+  "release": "6b9396be0271244354bbdf37004cc36f16b595eb0c6f51cce77f07d3a8ad55e0",
+  "commit": "933642f6de8f30cdd8ad31df1260b058f3cdec46",
+  "recipes": {
+    "gemma-31b-large-100m-each": "5e7222a7a7ace588303affe513577f163f860641ee79458d398efa5a200a4c43",
+    "gemma-31b-large-250m-each": "ead87ec5d0714357e0a67a720b08e6784383465560dcbff3665b878377bc3987",
+    "gemma-31b-large-50m-each": "56accd632682ea4e305217172b3c574af1cef909fca91e04a153bd8738063445"
+  },
+  "bytes": 5334796
+}

@@ -1,0 +1,71 @@
+version: 2
+seed: 8102
+model:
+  checkpoint: ../parents/gemma-31b-large-100m-each
+  lora: null
+  activation_checkpointing: true
+  replicated_initializer: true
+datasets:
+  rl:
+    kind: envscaler
+    path: ../workers/rl.json
+    num_samples: 1700
+    max_turns: 24
+    max_observation_tokens: 1024
+    url: http://127.0.0.1:18869
+    partition: rl
+    manifest_sha256: f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2
+    worker_sha256: 71073952a5f6f454c71de679b798053252eeb22b50ce1257768adef1e3cb7186
+    replica_urls:
+    - http://127.0.0.1:18871
+    - http://127.0.0.1:18872
+    - http://127.0.0.1:18873
+  evaluation:
+    kind: envscaler
+    path: ../workers/evaluation.json
+    num_samples: 299
+    max_turns: 24
+    max_observation_tokens: 1024
+    url: http://127.0.0.1:18870
+    partition: evaluation
+    manifest_sha256: cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365
+    worker_sha256: 44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773
+stages:
+- name: envscaler
+  kind: rl
+  mix:
+    rl: 1.0
+  steps: 16
+  batch_size: 32
+  samples_per_prompt: 8
+  micro_batch_size: 2
+  agent_micro_batch_size: 4
+  rollout_batch_size: 16
+  agent_rollout_batch_size: 8
+  max_new_tokens: 1024
+  context: 16384
+  lr: 1.0e-05
+  temperature: 0.8
+  logprob_backend: packed
+  checkpoint_every: 8
+  export_at:
+  - 8
+  update_epochs: 1
+  rollout_backend: tensor_parallel_envscaler
+  rollout_decode: cuda_graph_pipelined
+  rollout_tensor_parallel_size: 2
+  rollout_hierarchical_weights: true
+  rollout_group_shard_size: 2
+  rollout_sliding_attention: grouped
+  rollout_session_batch_size: 8
+  score_weight_cache_bytes: 8589934592
+  score_best_fit: true
+  score_pack_tokens: 32768
+  zero3_cpu_parameter_shards: true
+  compile_policy_loss: true
+evaluations:
+  evaluation:
+    limit: 299
+    context: 16384
+    max_new_tokens: 1024
+    batch_size: 32

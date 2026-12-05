@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# One source-head transfer, followed by a private copy to the other RL host.
+set -Eeuo pipefail
+umask 077
+root=/srv/gemma31-rl
+cd "$root"
+spec=control/selection.json
+endpoint=$(jq -er .endpoint "$spec")
+fp=$(jq -er .fingerprint "$spec")
+pointer=$(jq -er .pointer_sha256 "$spec")
+source_recipe=$(jq -er .sft_execution_recipe "$spec")
+[[ "$endpoint" =~ ^gemma-31b-large-(50|100|250)m-each$ && "$fp" =~ ^[a-f0-9]{64}$ && "$pointer" =~ ^[a-f0-9]{64}$ ]]
+slot=${1:?rank}
+exec 9>logs/parent.lock
+flock -n 9 || exit 75
+trap 'echo $? >logs/parent.exit' EXIT
+cache="$root/ingress/$endpoint"
+mkdir -p "$cache"
+if [[ "$slot" == 0 ]]; then
+    addr=10.78.40.40; key=source-read; known=source.known; limit=64000
+else
+    addr=${2:?peer address}; key=peer-key; known=peer.known; limit=900000
+fi
+rsh="ssh -i $root/control/$key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$root/control/$known -o ConnectTimeout=12"
+rsync -az --partial --timeout=180 -e "$rsh" "root@$addr:$endpoint/resume-tensor.json" "$cache/"
+echo "$pointer  $cache/resume-tensor.json" | sha256sum --quiet -c -
+jq -e --arg recipe "$source_recipe" --arg fp "$fp" '.stage == 1 and .contract.recipe == $recipe and .exports["large-mixed"] == $fp' "$cache/resume-tensor.json" >/dev/null
+mkdir -p "$cache/large-mixed"
+rsync -a --partial --timeout=180 --bwlimit="$limit" --stats -e "$rsh" "root@$addr:$endpoint/large-mixed/" "$cache/large-mixed/" >logs/parent-rsync.log
+[[ $(find "$cache/large-mixed" -maxdepth 1 -type f -name '*.safetensors' | wc -l) == 832 ]]
+date -u +%FT%TZ > logs/parent.received

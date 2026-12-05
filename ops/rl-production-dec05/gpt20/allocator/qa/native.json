@@ -1,0 +1,21 @@
+{
+  "full_state_json_identity_except_two_contract_fields": true,
+  "idempotent_apply_and_byte_exact_rollback": true,
+  "locked_writer_stale_pointer_wrong_contract_changed_shard_rejected": true,
+  "native_bytes": 250980434468,
+  "native_files": 48,
+  "native_tag": "step-382df9a54eb14f5389df30aefbe34834",
+  "original_contract": "498899525d4029d75f3352a6714a632d2b146967eb57500a8ec91db95fc367ba",
+  "original_release": "78a276efd1801a3af2ffbe9dc1ac5b6c0bf6ebe4fc94328ab672fb74866e4403",
+  "payloads": "48 sparse size fixtures; real optimizer payloads not copied",
+  "real_source_pointer": true,
+  "recipe_file_sha256": "d22fd302113b9010aaa60c3bb0a0e3d406abc277b40e4f7b548ca7007d2f879c",
+  "shard_inventory_sha256": "964c2639a855b8164691fc107f5a1bfb79b730040b4ae4a7adcf35fc1b914835",
+  "source_module_sha256": "d3288456950889de0a04b2136ee797bc1bb86a7bbf26f5c0a2f4ea88d8624309",
+  "source_pointer_sha256": "06ca32f8b7f2c53b0085a13584f9bbb062d114f039c653011674a6caf51620a9",
+  "step": 1,
+  "target_contract": "26b056fb92e39218df5746199187ba4bf827af45ea94f11f395346cae351c201",
+  "target_module_sha256": "c04316a2adfbdc396d846bfd74095e4c1077bf33eb039625f424afa84bb2534f",
+  "target_pointer_sha256": "6aa081fde41422eebbdae8d5bf2de3eb92805bd558f694dd9fb0ed303d7ed5d1",
+  "target_release": "0e1addc29e044dbb86213d030c59252bf9c291fb6f425fa2536a32ddd18351d1"
+}

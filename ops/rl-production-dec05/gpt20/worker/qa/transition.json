@@ -1,0 +1,20 @@
+{
+  "complete_idempotent_rollback_and_partial_write_repair": true,
+  "eval_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "native_bytes": 250980434468,
+  "native_files": 48,
+  "original_recipe": "954480c60394da1bbdd789b09ad1c04e2719fb61b7bf7c4be77bf06317c1b0c2",
+  "original_worker": "b1919a446fb6025370deeb46f967a154e173524b91779243a9936b95d24e7ea0",
+  "preserved_all_training_history": true,
+  "preserved_untouched_eval": true,
+  "release": "0e1addc29e044dbb86213d030c59252bf9c291fb6f425fa2536a32ddd18351d1",
+  "selected_recipe": "3594d3f4370f7f446c0ad0e7edfe4da69c31e9db02c0c68e881e9ebb755718dc",
+  "selected_worker": "71073952a5f6f454c71de679b798053252eeb22b50ce1257768adef1e3cb7186",
+  "source_contract": "26b056fb92e39218df5746199187ba4bf827af45ea94f11f395346cae351c201",
+  "source_pointer": "6aa081fde41422eebbdae8d5bf2de3eb92805bd558f694dd9fb0ed303d7ed5d1",
+  "sparse_rank_file_fixtures": 48,
+  "step": 1,
+  "tag": "step-382df9a54eb14f5389df30aefbe34834",
+  "target_contract": "ca2b59fddcafa1c94971d0686222f8e99715796b3c1e47dacea39d0749fa5286",
+  "target_pointer": "3d1173fe14d39d02a9a773a8acc4427ab19836722059f3b969eb6a2db60283bc"
+}

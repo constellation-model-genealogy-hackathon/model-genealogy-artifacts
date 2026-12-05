@@ -1,0 +1,43 @@
+{
+  "cases": 299,
+  "tool_and_terminal_calls": 598,
+  "closes": 299,
+  "matched_all_native_transcripts_masks_rewards_ordinal_seeds_and_metrics": true,
+  "rng_restored": true,
+  "source_cases_per_rank": [
+    299,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "selected_cases_per_rank": [
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    19,
+    18,
+    18,
+    18,
+    18,
+    18
+  ]
+}
