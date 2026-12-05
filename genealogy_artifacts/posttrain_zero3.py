@@ -2000,6 +2000,7 @@ def run_locked(
     optimizer_placement,
     sft_cache,
     defer_initial_evaluation=False,
+    skip_heldout_evaluations=False,
 ):
     import deepspeed
 
@@ -2111,6 +2112,16 @@ def run_locked(
     )
     if release := os.environ.get("GENEALOGY_RL_RELEASE"):
         contract["rl_release"] = release
+    if skip_heldout_evaluations:
+        if (
+            defer_initial_evaluation
+            or len(recipe.stages) != 1
+            or recipe.stages[0]["kind"] != "rl"
+        ):
+            raise ValueError(
+                "Skipping held-out evaluations requires one RL stage without deferral"
+            )
+        contract["heldout_evaluations"] = "skipped_by_user"
     if defer_initial_evaluation:
         if mesh.root(read_config, recipe.model["checkpoint"]).model_type not in {
             "apertus1p5_text",
@@ -2463,10 +2474,14 @@ def run_locked(
                         weights_only=True,
                     )
                 )
-            if "initial_evaluation" not in report and not state.get(
-                "parent_evaluation_pending"
+            if (
+                "initial_evaluation" not in report
+                and "initial_evaluation_status" not in report
+                and not state.get("parent_evaluation_pending")
             ):
-                if defer_initial_evaluation:
+                if skip_heldout_evaluations:
+                    report["initial_evaluation_status"] = "skipped_by_user"
+                elif defer_initial_evaluation:
                     state["parent_evaluation_pending"] = True
                 else:
                     report["initial_evaluation"] = sampler.evaluate(
@@ -2764,15 +2779,18 @@ def run_locked(
                     }
                     del state["parent_evaluation_pending"]
                     mesh.root(publish_progress, path, state)
-                stage_report["evaluation"] = sampler.evaluate(recipe, sources, name)
-                previous = (
-                    report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
-                    if i
-                    else report["initial_evaluation"]
-                )
-                stage_report["evaluation_vs_previous"] = evaluation_changes(
-                    previous, stage_report["evaluation"]
-                )
+                if skip_heldout_evaluations:
+                    stage_report["evaluation_status"] = "skipped_by_user"
+                else:
+                    stage_report["evaluation"] = sampler.evaluate(recipe, sources, name)
+                    previous = (
+                        report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
+                        if i
+                        else report["initial_evaluation"]
+                    )
+                    stage_report["evaluation_vs_previous"] = evaluation_changes(
+                        previous, stage_report["evaluation"]
+                    )
                 state["pending_export"] = True
                 mesh.root(publish_progress, path, state)
 
@@ -2828,6 +2846,7 @@ def run_zero3(
     sft_cache=None,
     node_local_output=False,
     defer_initial_evaluation=False,
+    skip_heldout_evaluations=False,
 ):
     if device != "cuda" or "LOCAL_RANK" not in os.environ:
         raise ValueError("ZeRO-3 requires torchrun with one process per CUDA GPU")
@@ -2846,6 +2865,7 @@ def run_zero3(
             resume,
             node_local_output,
             defer_initial_evaluation,
+            skip_heldout_evaluations,
             os.environ.get("GENEALOGY_RL_RELEASE"),
         )
         expected = mesh.broadcast(launch if mesh.rank == 0 else None)
@@ -2881,6 +2901,7 @@ def run_zero3(
                 optimizer_placement,
                 sft_cache,
                 defer_initial_evaluation,
+                skip_heldout_evaluations,
             )
     finally:
         dist.destroy_process_group()

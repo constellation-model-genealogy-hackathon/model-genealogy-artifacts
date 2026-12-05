@@ -310,7 +310,9 @@ def run(args):
         raise ValueError(
             "Deferred production evaluation supports Apertus, GPT-OSS 20B and Gemma 31B"
         )
-    if (
+    if args.skip_heldout_evaluations:
+        sys.argv.append("--skip-heldout-evaluations")
+    elif (
         student == "apertus-8b" or args.defer_initial_evaluation
     ) and recipe.evaluations:
         sys.argv.append("--defer-initial-evaluation")
@@ -356,7 +358,13 @@ def main():
     mode.add_argument("--validate", action="store_true")
     launch.add_argument("--node-local-output", action="store_true")
     launch.add_argument("--resume", action="store_true")
-    launch.add_argument(
+    evaluation = launch.add_mutually_exclusive_group()
+    evaluation.add_argument(
+        "--skip-heldout-evaluations",
+        action="store_true",
+        help="Omit opening and final held-out runs on this continuation",
+    )
+    evaluation.add_argument(
         "--defer-initial-evaluation",
         action="store_true",
         help="Evaluate the authenticated frozen SFT parent after GRPO",

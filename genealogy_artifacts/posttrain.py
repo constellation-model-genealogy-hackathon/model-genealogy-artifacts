@@ -579,6 +579,21 @@ def validate_deferred_evaluation(recipe, backend):
         )
 
 
+def validate_heldout_skip(recipe, backend, defer_initial_evaluation):
+    if (
+        backend != "zero3"
+        or defer_initial_evaluation
+        or len(recipe.stages) != 1
+        or recipe.stages[0]["kind"] != "rl"
+        or any(
+            recipe.datasets[name]["kind"] != "envscaler" for name in recipe.evaluations
+        )
+    ):
+        raise ValueError(
+            "Skipping held-out evaluations requires one ZeRO-3 EnvScaler RL stage"
+        )
+
+
 def run(
     recipe,
     output,
@@ -590,7 +605,10 @@ def run(
     sft_cache=None,
     node_local_output=False,
     defer_initial_evaluation=False,
+    skip_heldout_evaluations=False,
 ):
+    if skip_heldout_evaluations:
+        validate_heldout_skip(recipe, backend, defer_initial_evaluation)
     if defer_initial_evaluation:
         validate_deferred_evaluation(recipe, backend)
     if node_local_output and backend != "zero3":
@@ -606,6 +624,7 @@ def run(
             device=str(device),
             node_local_output=node_local_output,
             defer_initial_evaluation=defer_initial_evaluation,
+            skip_heldout_evaluations=skip_heldout_evaluations,
             optimizer_placement=optimizer_placement,
             sft_cache=sft_cache,
         )
@@ -632,7 +651,13 @@ def main():
         action="store_true",
         help="Write ZeRO shards on owning hosts and portable exports on rank zero",
     )
-    parser.add_argument(
+    evaluation = parser.add_mutually_exclusive_group()
+    evaluation.add_argument(
+        "--skip-heldout-evaluations",
+        action="store_true",
+        help="Omit opening and final evaluations and record their disposition",
+    )
+    evaluation.add_argument(
         "--defer-initial-evaluation",
         action="store_true",
         help="Evaluate the immutable Apertus parent after the last optimizer update",
@@ -650,6 +675,8 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     recipe = read_posttrain_recipe(args.recipe)
+    if args.skip_heldout_evaluations:
+        validate_heldout_skip(recipe, args.backend, args.defer_initial_evaluation)
     if args.defer_initial_evaluation:
         validate_deferred_evaluation(recipe, args.backend)
     if args.prepare_sft_cache:
@@ -678,6 +705,7 @@ def main():
             sft_cache=args.sft_cache,
             node_local_output=args.node_local_output,
             defer_initial_evaluation=args.defer_initial_evaluation,
+            skip_heldout_evaluations=args.skip_heldout_evaluations,
         )
     else:
         parser.error("--out is required unless using --validate")
