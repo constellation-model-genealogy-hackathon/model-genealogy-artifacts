@@ -71,7 +71,7 @@ def eos_ids(model, tokenizer, action_format=None):
     if default is None:
         raise ValueError("The policy must define an end-of-sequence token")
     stops = [default] if isinstance(default, int) else list(default)
-    if action_format == "gemma_native_tool_turn":
+    if action_format in ("gemma_native_tool_turn", "gemma_native_tool_turn_json"):
         from .posttrain_weights import GEMMA_TEXT
 
         if model.config.model_type not in GEMMA_TEXT:
@@ -296,9 +296,10 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
 class GemmaToolAction:
     """Decode one complete released Gemma tool-call envelope."""
 
-    def __init__(self, tokenizer, *, native_feedback=False):
+    def __init__(self, tokenizer, *, native_feedback=False, wrapped_json=False):
         self.tokenizer = tokenizer
         self.native_feedback = native_feedback
+        self.wrapped_json = wrapped_json
         self.open, self.close = tokenizer.convert_tokens_to_ids(
             ["<|tool_call>", "<tool_call|>"]
         )
@@ -318,6 +319,18 @@ class GemmaToolAction:
         raw = self.tokenizer.decode(ids, skip_special_tokens=False).strip()
         if not (raw.startswith("<|tool_call>") and raw.endswith("<tool_call|>")):
             raise ValueError("Expected an isolated Gemma tool call")
+        if self.wrapped_json and raw.startswith("<|tool_call>call:{"):
+            body = raw.removeprefix("<|tool_call>call:").removesuffix("<tool_call|>")
+            action = json.loads(body, object_pairs_hook=unique_json_fields, parse_constant=invalid_json_constant)
+            if (
+                not isinstance(action, dict)
+                or set(action) != {"name", "arguments"}
+                or not isinstance(action["name"], str)
+                or not action["name"]
+                or not isinstance(action["arguments"], dict)
+            ):
+                raise ValueError("Expected one named tool with an argument object")
+            return action
         parsed = self.tokenizer.parse_response(raw, prefix="")
         if not isinstance(parsed, dict):
             raise ValueError("Malformed Gemma response")
@@ -353,6 +366,17 @@ class GemmaToolAction:
         if not suffix or suffix[0] != opening:
             raise ValueError("Gemma's template did not open a native tool response")
         return suffix[1:] if previous == opening else suffix
+
+
+def unique_json_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Repeated JSON field in a Gemma tool call")
+    return fields
+
+
+def invalid_json_constant(_value):
+    raise ValueError("Nonfinite JSON number in a Gemma tool call")
 
 
 def json_action(text):
@@ -699,13 +723,15 @@ def rollout(
             for token in ("<|inner_prefix|>", "<|inner_suffix|>")
         )
         advance = partial(stop_or_advance, apertus_delimiters=delimiters)
-    if action_format in ("gemma_native_or_json", "gemma_native_dialogue", "gemma_native_tool_turn"):
+    if action_format in ("gemma_native_or_json", "gemma_native_dialogue", "gemma_native_tool_turn", "gemma_native_tool_turn_json"):
         from .posttrain_weights import GEMMA_TEXT
 
         if model.config.model_type not in GEMMA_TEXT or adapter is not None:
             raise ValueError("Gemma native actions require a Gemma text policy")
         parser = GemmaToolAction(
-            tokenizer, native_feedback=action_format in ("gemma_native_dialogue", "gemma_native_tool_turn")
+            tokenizer,
+            native_feedback=action_format in ("gemma_native_dialogue", "gemma_native_tool_turn", "gemma_native_tool_turn_json"),
+            wrapped_json=action_format == "gemma_native_tool_turn_json",
         )
         advance = partial(stop_or_advance, native_parser=parser)
     context = spec["context"]
