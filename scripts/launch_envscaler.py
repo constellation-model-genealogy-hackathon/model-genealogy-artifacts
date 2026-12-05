@@ -16,7 +16,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 BRANCH = "refs/heads/codex/envscaler-rl-throughput"
 PROFILE = Path("configs/distillation/rl/execution.yaml")
-CONTENTS = ("genealogy_artifacts", "scripts", str(PROFILE), "uv.lock", "pyproject.toml")
+PRODUCTION = Path("configs/distillation/rl/envscaler.yaml")
+CONTENTS = (
+    "genealogy_artifacts",
+    "scripts",
+    str(PROFILE),
+    str(PRODUCTION),
+    "uv.lock",
+    "pyproject.toml",
+)
 NATIVE = {
     "replicated_envscaler",
     "tensor_parallel_envscaler",
@@ -39,7 +47,10 @@ def stage(output):
             for entry in archive
             if entry.isfile()
         }
-    if "scripts/launch_envscaler.py" not in files or str(PROFILE) not in files:
+    if (
+        not {"scripts/launch_envscaler.py", str(PROFILE), str(PRODUCTION)}
+        <= files.keys()
+    ):
         raise ValueError("The published RL branch lacks the fresh-launch runtime")
     receipt = json.dumps({"commit": commit, "files": files}, sort_keys=True).encode()
     with tempfile.NamedTemporaryFile(dir=output.parent) as pending:
@@ -81,10 +92,40 @@ def verify_release(pin):
     return manifest["commit"]
 
 
+def future_student(checkpoint, requested, *, allow_pending):
+    from scripts.benchmark_envscaler import checkpoint_student
+
+    if allow_pending and not (Path(checkpoint) / "config.json").is_file() and requested:
+        student = requested
+    else:
+        student = checkpoint_student(checkpoint)
+        if requested and requested != student:
+            raise ValueError(f"Expected {requested}, found {student} at {checkpoint}")
+    if student == "llama-70b":
+        raise ValueError("Llama RL was removed from the production campaign")
+    return student
+
+
+def schedule():
+    import yaml
+
+    stage = yaml.safe_load((ROOT / PRODUCTION).read_text())["stages"][0]
+    return {key: stage[key] for key in ("steps", "checkpoint_every", "export_at")}
+
+
 def checked_stage(recipe, student):
     if len(recipe.stages) != 1 or recipe.stages[0]["kind"] != "rl":
         raise ValueError("Expected a single EnvScaler continuation stage")
     stage = recipe.stages[0]
+    if any(stage.get(k) != v for k, v in schedule().items()):
+        raise ValueError(
+            "Fresh production runs require 16 updates and exports at 8 and 16"
+        )
+    if len(recipe.evaluations) != 1 or any(
+        spec["limit"] != 299 or recipe.datasets[name].get("partition") != "evaluation"
+        for name, spec in recipe.evaluations.items()
+    ):
+        raise ValueError("Fresh production runs require the 299 held-out cases")
     if any(recipe.datasets[name]["kind"] != "envscaler" for name in stage["mix"]):
         raise ValueError("Expected the bound EnvScaler training partition")
     backend = stage.get("rollout_backend")
@@ -112,10 +153,11 @@ def bind(args):
         read_posttrain_recipe,
         validate_backend,
     )
-    from scripts.benchmark_envscaler import checkpoint_student
 
     recipe = read_posttrain_recipe(args.recipe)
-    student = checkpoint_student(recipe.model["checkpoint"])
+    student = future_student(
+        recipe.model["checkpoint"], args.student, allow_pending=True
+    )
     if len(recipe.stages) != 1 or recipe.stages[0]["kind"] != "rl":
         raise ValueError("Expected a single RL stage")
     if args.output.parent.resolve() != args.recipe.parent.resolve():
@@ -124,6 +166,7 @@ def bind(args):
         )
     raw = yaml.load(args.recipe.read_text(), Loader=UniqueYaml)
     stage_spec = raw["stages"][0]
+    stage_spec.update(schedule())
     backend = stage_spec.get("rollout_backend", "transformers")
     profile = yaml.safe_load((ROOT / PROFILE).read_text())[student]
     if backend not in NATIVE | {"vllm_envscaler"}:
@@ -176,10 +219,11 @@ def bind(args):
 def run(args):
     commit = verify_release(args.release)
     from genealogy_artifacts import posttrain
-    from scripts.benchmark_envscaler import checkpoint_student
 
     recipe = posttrain.read_posttrain_recipe(args.recipe)
-    student = checkpoint_student(recipe.model["checkpoint"])
+    student = future_student(
+        recipe.model["checkpoint"], args.student, allow_pending=args.validate
+    )
     settings = checked_stage(recipe, student)
     if args.out and student == "apertus-8b":
         import torch
@@ -275,6 +319,17 @@ def main():
     launch.add_argument("--node-local-output", action="store_true")
     launch.add_argument("--resume", action="store_true")
     for command in (binder, launch):
+        command.add_argument(
+            "--student",
+            choices=(
+                "apertus-8b",
+                "gemma-12b",
+                "gemma-31b",
+                "gpt-oss-20b",
+                "gpt-oss-120b",
+            ),
+            help="Plan before parent delivery. Training verifies its geometry.",
+        )
         command.add_argument(
             "--optimizer-placement", choices=("cpu", "cpu_shared_grad"), default="cpu"
         )

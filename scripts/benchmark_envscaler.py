@@ -29,6 +29,8 @@ COHORT = {
 
 
 def cohort_targets(budget=4000.0, steps=64, *, exclude_120b=False):
+    # The original 64-update cost envelope defines the fixed performance targets.
+    # verify() uses the bound production dose for time and cost projections.
     cohort = {
         k: v for k, v in COHORT.items() if not (exclude_120b and k == "gpt-oss-120b")
     }

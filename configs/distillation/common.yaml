@@ -34,12 +34,12 @@ rl:
   name: envscaler
   algorithm: grpo
   recipe: configs/distillation/rl/envscaler.yaml
-  steps: 64
+  steps: 16
   batch_size: 32  # Global prompts per update.
   samples_per_prompt: 8
   update_epochs: 1
-  checkpoint_every: 32
-  retain_steps: [32, 64]
+  checkpoint_every: 8
+  retain_steps: [8, 16]
   mix: {rl: 1.0}
   sources:
     envscaler:

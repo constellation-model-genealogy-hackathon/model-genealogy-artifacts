@@ -49,7 +49,13 @@ def test_new_binding_preserves_production_objective(tmp_path, student):
         h100=True,
         optimizer_placement="cpu",
         apertus_closed_thought=student == "apertus-8b",
+        student=None,
     )
+    if student == "llama-70b":
+        with pytest.raises(ValueError, match="Llama RL"):
+            launch.bind(args)
+        assert not args.output.exists()
+        return
     launch.bind(args)
     assert recipe.read_text() == original
     after = yaml.safe_load(args.output.read_text())
@@ -57,6 +63,19 @@ def test_new_binding_preserves_production_objective(tmp_path, student):
         k: v for k, v in config.items() if k != "stages"
     }
     checked = launch.checked_stage(read_posttrain_recipe(args.output), student)
+    common = yaml.safe_load(
+        (launch.ROOT / "configs/distillation/common.yaml").read_text()
+    )["rl"]
+    assert (common["steps"], common["checkpoint_every"], common["retain_steps"]) == (
+        16,
+        8,
+        [8, 16],
+    )
+    assert (checked["steps"], checked["checkpoint_every"], checked["export_at"]) == (
+        16,
+        8,
+        [8],
+    )
     for key in (
         "mix",
         "lr",
@@ -78,6 +97,23 @@ def test_new_binding_preserves_production_objective(tmp_path, student):
         launch.bind(args)
     with pytest.raises(ValueError, match="packed scoring"):
         launch.checked_stage(read_posttrain_recipe(recipe), student)
+    old = yaml.safe_load(args.output.read_text())
+    old["stages"][0].update(steps=64, checkpoint_every=32, export_at=[32])
+    recipe.write_text(yaml.safe_dump(old))
+    with pytest.raises(ValueError, match="16 updates"):
+        launch.checked_stage(read_posttrain_recipe(recipe), student)
+    args.output = tmp_path / "short.yaml"
+    launch.bind(args)
+    old["stages"][0].update(steps=16, checkpoint_every=8, export_at=[8])
+    assert yaml.safe_load(args.output.read_text()) == old
+    assert (
+        launch.future_student(tmp_path / "pending", student, allow_pending=True)
+        == student
+    )
+    with pytest.raises(FileNotFoundError):
+        launch.future_student(tmp_path / "pending", student, allow_pending=False)
+    with pytest.raises(ValueError, match="Expected "):
+        launch.future_student(parent, "another-student", allow_pending=False)
 
 
 def test_release_is_immutable_and_detects_drift(tmp_path, monkeypatch):
@@ -92,6 +128,7 @@ def test_release_is_immutable_and_detects_drift(tmp_path, monkeypatch):
         "genealogy_artifacts/__init__.py",
         "scripts/launch_envscaler.py",
         str(launch.PROFILE),
+        str(launch.PRODUCTION),
         "pyproject.toml",
         "uv.lock",
     ):
