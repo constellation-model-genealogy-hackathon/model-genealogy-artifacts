@@ -554,7 +554,10 @@ def task_on_replica(task, rank):
 
 
 class CollectiveRollouts:
-    def __init__(self, mesh, model, tokenizer, template_date):
+    def __init__(
+        self, mesh, model, tokenizer, template_date, evaluation_weights=nullcontext
+    ):
+        self.evaluation_weights = evaluation_weights
         self.mesh = mesh
         self.model = model
         self.tokenizer = tokenizer
@@ -713,7 +716,8 @@ class CollectiveRollouts:
         python_rng = random.getstate()
         numpy_rng = np.random.get_state()
         try:
-            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            devices = [self.model.device] if self.model.device.type == "cuda" else []
+            with torch.random.fork_rng(devices=devices), self.evaluation_weights():
                 return self.serve(
                     partial(
                         evaluate_cases,
@@ -2092,7 +2096,18 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 if optimizer_placement == "hybrid"
                 else None
             )
-            sampler = CollectiveRollouts(mesh, engine.module, tokenizer, template_date)
+            evaluation_weights = nullcontext
+            if (
+                recipe.evaluations
+                and stage.get("rollout_backend") == "replicated_envscaler"
+                and engine.module.config.model_type == "apertus1p5_text"
+            ):
+                evaluation_weights = partial(
+                    rollout_weight_context, engine, mesh, stage
+                )
+            sampler = CollectiveRollouts(
+                mesh, engine.module, tokenizer, template_date, evaluation_weights
+            )
             if state.get("tag"):
                 tag = state["tag"]
                 folder = mesh.shard_root(path) / "zero-shards"
