@@ -8,6 +8,28 @@ import torch.distributed as dist
 WIRE_BYTES = 32 << 20
 
 
+class GradientHierarchy:
+    """Reduce within contiguous torchrun hosts before crossing between shard owners."""
+
+    def __init__(self, local_world):
+        world = dist.get_world_size()
+        rank = dist.get_rank()
+        if not 1 < local_world < world or world % local_world:
+            raise ValueError(
+                "Hierarchical gradients need multiple equal multi-GPU hosts"
+            )
+        self.local_world = local_world
+        self.hosts = world // local_world
+        first = rank // local_world * local_world
+        self.local = dist.new_group(
+            list(range(first, first + local_world)), use_local_synchronization=True
+        )
+        self.peers = dist.new_group(
+            list(range(rank % local_world, world, local_world)),
+            use_local_synchronization=True,
+        )
+
+
 class HostGradientCache:
     """Accumulate selected dense gradients locally until the last scoring round."""
 
@@ -100,7 +122,7 @@ class HostGradientCache:
 
 
 @torch.no_grad()
-def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES):
+def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES, hierarchy=None):
     """Return each local, unpadded partition in DeepSpeed bucket order."""
     if not tensors or any(
         tensor.dtype != torch.bfloat16 or tensor.device != tensors[0].device
@@ -109,6 +131,8 @@ def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES):
         raise ValueError("Expected BF16 gradients on one device")
     world = dist.get_world_size(group)
     rank = dist.get_rank(group)
+    local = world if hierarchy is None else hierarchy.local_world
+    hosts = 1 if hierarchy is None else hierarchy.hosts
     stripe = max_wire_bytes // (2 * world)
     if stripe < 1:
         raise ValueError("The exchange buffer must fit one BF16 value per rank")
@@ -122,7 +146,15 @@ def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES):
     for start in range(0, width, stripe):
         stop = min(width, start + stripe)
         if len(flats) == 1 and flats[0].numel() == world * width:
-            send = flats[0].view(world, width)[:, start:stop].contiguous()
+            # The local all-to-all splits by destination GPU, then host. The
+            # original ZeRO partition order is host, then GPU.
+            send = (
+                flats[0]
+                .view(hosts, local, width)[:, :, start:stop]
+                .transpose(0, 1)
+                .contiguous()
+                .view(world, stop - start)
+            )
         else:
             send = torch.zeros(
                 (world, stop - start), dtype=torch.bfloat16, device=device
@@ -139,17 +171,31 @@ def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES):
                     count = min(end - begin, flats[i].numel() - lo)
                     if count > 0:
                         sources.append(flats[i].narrow(0, lo, count))
-                        destinations.append(send[owner].narrow(0, begin - start, count))
+                        wire_row = (owner % local) * hosts + owner // local
+                        destinations.append(
+                            send[wire_row].narrow(0, begin - start, count)
+                        )
             torch._foreach_copy_(destinations, sources)
             del destinations, sources
         receive = torch.empty_like(send)
-        dist.all_to_all_single(receive, send, group=group)
+        dist.all_to_all_single(
+            receive, send, group=hierarchy.local if hierarchy is not None else group
+        )
         # Stock ZeRO divides before summing. Ordering by sending rank gives a
         # deterministic FP32 reduction and never rounds a partial sum to BF16.
         destination = output[start:stop]
-        destination.zero_()
-        for peer in range(world):
-            destination.add_(receive[peer].float().div_(world))
+        if hierarchy is None:
+            partial = destination.view(1, -1).zero_()
+        else:
+            partial = torch.zeros(
+                (hosts, stop - start), dtype=torch.float32, device=device
+            )
+        for contribution in receive.view(local, hosts, stop - start).unbind(0):
+            partial.add_(contribution.float().div_(world))
+        if hierarchy is not None:
+            dist.reduce_scatter_tensor(
+                destination, partial.flatten(), group=hierarchy.peers
+            )
         del send, receive
     partitions = []
     for i, flat in enumerate(flats):
@@ -160,7 +206,7 @@ def owner_average(tensors, group, *, max_wire_bytes=WIRE_BYTES):
 
 
 def install_owner_gradient_reduction(
-    engine, *, max_wire_bytes=WIRE_BYTES, host_cache_bytes=0
+    engine, *, max_wire_bytes=WIRE_BYTES, host_cache_bytes=0, hierarchy=None
 ):
     """Replace only this engine's ordinary data-parallel gradient reduce-scatter."""
     optimizer = engine.optimizer
@@ -176,6 +222,12 @@ def install_owner_gradient_reduction(
         raise ValueError("BF16 exchange requires standard unquantized ZeRO-3 reduction")
     group = optimizer._get_param_partition_group(parameters[0])
     world = dist.get_world_size(group)
+    if hierarchy is not None and (
+        host_cache_bytes
+        or world != hierarchy.hosts * hierarchy.local_world
+        or dist.get_process_group_ranks(group) != list(range(world))
+    ):
+        raise ValueError("Hierarchical gradients require the full ordered ZeRO group")
     if (
         optimizer._gradient_averaging_world_size(parameters, world) != world
         or max_wire_bytes < 2 * world
@@ -194,6 +246,8 @@ def install_owner_gradient_reduction(
     counts = dict(
         buckets=0, exchanges=0, unpadded_bf16_bytes=0, logical_remote_send_bytes=0
     )
+    if hierarchy is not None:
+        counts.update(local_bf16_send_bytes=0, interhost_fp32_send_bytes=0)
     cache = None
     if host_cache_bytes:
         cache = HostGradientCache(parameters, host_cache_bytes, group, max_wire_bytes)
@@ -219,14 +273,14 @@ def install_owner_gradient_reduction(
         if cache is not None:
             immediate = []
             final = optimizer.is_gradient_accumulation_boundary()
+            before = cache.stats["host_cache_remote_bytes"]
             for p in bucket:
                 if p.ds_id in cache.selected:
                     deferred[p.ds_id] = cache.partition(p, final)
                 else:
                     immediate.append(p)
             counts["logical_remote_send_bytes"] += (
-                cache.stats["host_cache_remote_bytes"]
-                - counts["host_cache_remote_bytes"]
+                cache.stats["host_cache_remote_bytes"] - before
             )
             counts.update(cache.stats)
             counts["immediate_bf16_input_bytes"] += (
@@ -236,10 +290,21 @@ def install_owner_gradient_reduction(
         width = sum((g.numel() + world - 1) // world for g in grads)
         stripe = max_wire_bytes // (2 * world)
         partitions = (
-            owner_average(grads, group, max_wire_bytes=max_wire_bytes) if grads else []
+            owner_average(
+                grads, group, max_wire_bytes=max_wire_bytes, hierarchy=hierarchy
+            )
+            if grads
+            else []
         )
         counts["exchanges"] += (width + stripe - 1) // stripe
-        counts["logical_remote_send_bytes"] += width * (world - 1) * 2
+        if hierarchy is None:
+            counts["logical_remote_send_bytes"] += width * (world - 1) * 2
+        else:
+            within = width * hierarchy.hosts * (hierarchy.local_world - 1) * 2
+            between = width * (hierarchy.hosts - 1) * 4
+            counts["local_bf16_send_bytes"] += within
+            counts["interhost_fp32_send_bytes"] += between
+            counts["logical_remote_send_bytes"] += within + between
         if deferred:
             deferred.update(
                 (p.ds_id, shard) for p, shard in zip(immediate, partitions, strict=True)

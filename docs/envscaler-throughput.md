@@ -1,5 +1,7 @@
 # EnvScaler RL qualification
 
+For Gemma 31B scoring on eight-GPU H100 hosts, the cluster guide includes the hierarchical reducer, the fabric probe and paired trainer commands. [H100 GRPO scoring](gemma-h100-grpo.md)
+
 The production unit is one 256-episode GRPO update. The approved recipe draws 32 prompts and samples eight episodes per prompt, allows 24 native tool turns, limits each response to 1,024 tokens, and uses a 16,384-token context. One endpoint receives 64 updates, or 16,384 episodes. The rollout length and the amount of policy scoring depend on the sampled trajectories and rewards.
 
 Per-update counts and memory are available in the measurement file. [Machine-readable results](envscaler-throughput.json)

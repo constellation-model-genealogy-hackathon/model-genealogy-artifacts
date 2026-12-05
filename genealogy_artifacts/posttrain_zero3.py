@@ -115,7 +115,10 @@ def engine_config(stage, world, placement="cpu"):
             "pipeline_loading_checkpoint": True,
         },
     }
-    if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+    if stage.get("rl_gradient_reduction") in {
+        "bf16_exchange_fp32_sum",
+        "hierarchical_bf16_exchange_fp32_sum",
+    }:
         config["communication_data_type"] = "bf16"
     if stage.get("zero3_cpu_parameter_shards"):
         config["zero_optimization"]["offload_param"] = {
@@ -1404,7 +1407,11 @@ def run_contract(recipe, world, recorded_workers=None, *, base=None):
     files = Path(__file__).parent
     gradient_files = (
         [files / "grpo_reduction.py"]
-        if any(stage.get("rl_host_gradient_cache_bytes") for stage in recipe.stages)
+        if any(
+            stage.get("rl_gradient_reduction")
+            in {"bf16_exchange_fp32_sum", "hierarchical_bf16_exchange_fp32_sum"}
+            for stage in recipe.stages
+        )
         else []
     )
     return {
@@ -1604,6 +1611,7 @@ def preflight(
     share_cpu_grad=False,
     score_weight_cache_bytes=0,
     rl_host_gradient_cache_bytes=0,
+    hierarchical_gradients=False,
 ):
     if not writes_checkpoints and (needs_restore or committed_bytes or extra_exports):
         raise ValueError("A resume or export requires checkpoint workspace")
@@ -1661,6 +1669,12 @@ def preflight(
             )
         scoring_cache = min(score_weight_cache_bytes, 2 * total * mesh.world)
         gpu_floor = gpu_bytes + gpu_transient + scoring_cache
+        if hierarchical_gradients:
+            from .grpo_reduction import WIRE_BYTES
+
+            # Two BF16 communication stripes plus an FP32 partial, conversion
+            # scratch and the output shard. Local ranks share no device memory.
+            gpu_floor += 2 * WIRE_BYTES + 6 * WIRE_BYTES // mesh.local_world
         if rl_host_gradient_cache_bytes:
             from .grpo_reduction import WIRE_BYTES
 
@@ -1772,6 +1786,14 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     import deepspeed
 
     started = perf_counter()
+    hierarchical_groups = None
+    if any(
+        stage.get("rl_gradient_reduction") == "hierarchical_bf16_exchange_fp32_sum"
+        for stage in recipe.stages
+    ):
+        from .grpo_reduction import GradientHierarchy
+
+        hierarchical_groups = mesh.all(GradientHierarchy, mesh.local_world)
     attention_runtime = None
     if any(
         stage["kind"] == "sft" or stage.get("logprob_backend") == "packed"
@@ -2032,6 +2054,10 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             share_cpu_grad=optimizer_placement == "cpu_shared_grad",
             score_weight_cache_bytes=stage.get("score_weight_cache_bytes", 0),
             rl_host_gradient_cache_bytes=stage.get("rl_host_gradient_cache_bytes", 0),
+            hierarchical_gradients=(
+                stage.get("rl_gradient_reduction")
+                == "hierarchical_bf16_exchange_fp32_sum"
+            ),
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()
@@ -2088,13 +2114,24 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         try:
             mesh.all(verify_layout, engine, layout)
             gradient_exchange = None
-            if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+            reduction = stage.get("rl_gradient_reduction")
+            if reduction in {
+                "bf16_exchange_fp32_sum",
+                "hierarchical_bf16_exchange_fp32_sum",
+            }:
                 from .grpo_reduction import install_owner_gradient_reduction
+
+                hierarchy = (
+                    hierarchical_groups
+                    if reduction == "hierarchical_bf16_exchange_fp32_sum"
+                    else None
+                )
 
                 gradient_exchange = mesh.all(
                     partial(
                         install_owner_gradient_reduction,
                         host_cache_bytes=stage.get("rl_host_gradient_cache_bytes", 0),
+                        hierarchy=hierarchy,
                     ),
                     engine,
                 )

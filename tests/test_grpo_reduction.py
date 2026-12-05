@@ -5,7 +5,11 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from genealogy_artifacts.grpo_reduction import HostGradientCache, owner_average
+from genealogy_artifacts.grpo_reduction import (
+    GradientHierarchy,
+    HostGradientCache,
+    owner_average,
+)
 from genealogy_artifacts.posttrain_recipe import validate_backend, validate_stage
 from genealogy_artifacts.posttrain_zero3 import engine_config
 
@@ -16,6 +20,28 @@ def _compare_partitions(rank, tmp_dir):
         "gloo", init_method=Path(tmp_dir, "rdzv").as_uri(), world_size=4, rank=rank
     )
     try:
+        hierarchy = GradientHierarchy(2)
+        for sizes in ([64], [0, 1, 5, 0, 41]):
+            local = [
+                torch.sin(torch.arange(size) * 0.125 + rank).bfloat16()
+                for size in sizes
+            ]
+            if rank == 2:
+                for tensor in local:
+                    tensor.zero_()
+            before = [tensor.clone() for tensor in local]
+            reference = owner_average(local, dist.group.WORLD, max_wire_bytes=24)
+            candidate = owner_average(
+                local, dist.group.WORLD, max_wire_bytes=24, hierarchy=hierarchy
+            )
+            for expected, observed, source, original in zip(
+                reference, candidate, local, before, strict=True
+            ):
+                torch.testing.assert_close(observed, expected, rtol=1e-6, atol=1e-7)
+                assert torch.equal(source, original)
+        for width in (1, 3, 4):
+            with pytest.raises(ValueError, match="multiple equal"):
+                GradientHierarchy(width)
         for ranks in ([0, 1, 2, 3], [1, 3]):
             group = dist.new_group(ranks)
             if rank not in ranks:
@@ -103,6 +129,12 @@ def test_reduction_recipe_keeps_the_approved_default():
     cfg = engine_config(chosen, 8)
     assert cfg["communication_data_type"] == "bf16"
     assert cfg["data_types"]["grad_accum_dtype"] == "fp32"
+    hierarchical = validate_stage(
+        dict(spec, rl_gradient_reduction="hierarchical_bf16_exchange_fp32_sum"), data
+    )
+    assert engine_config(hierarchical, 16)["communication_data_type"] == "bf16"
+    with pytest.raises(ValueError, match="Host gradient caching"):
+        validate_stage(dict(hierarchical, rl_host_gradient_cache_bytes=1024), data)
     assert (
         validate_stage(
             dict(

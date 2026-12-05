@@ -195,6 +195,7 @@ def validate_stage(step, datasets):
     if "rl_gradient_reduction" in step and step["rl_gradient_reduction"] not in (
         "fp32_reduce_scatter",
         "bf16_exchange_fp32_sum",
+        "hierarchical_bf16_exchange_fp32_sum",
     ):
         raise ValueError("Unknown RL gradient reduction")
     if "rl_host_gradient_cache_bytes" in step:

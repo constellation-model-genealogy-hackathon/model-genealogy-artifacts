@@ -736,7 +736,13 @@ def verify(args):
         )
         norm = step["grad_norm"]
         ok = valid_native_update(step, i, stage["batch_size"], expected_episodes)
-        if stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum":
+        hierarchical = (
+            stage.get("rl_gradient_reduction") == "hierarchical_bf16_exchange_fp32_sum"
+        )
+        if (
+            hierarchical
+            or stage.get("rl_gradient_reduction") == "bf16_exchange_fp32_sum"
+        ):
             exchanges = [
                 m.get("rl_gradient_exchange", {}) for m in step["memory_by_rank"]
             ]
@@ -745,6 +751,16 @@ def verify(args):
                 and len(exchanges) == len(workers)
                 and all(
                     e.get("buckets", 0) > 0
+                    and (
+                        not hierarchical
+                        or (
+                            e.get("local_bf16_send_bytes", 0) > 0
+                            and e.get("interhost_fp32_send_bytes", 0) > 0
+                            and e["local_bf16_send_bytes"]
+                            + e["interhost_fp32_send_bytes"]
+                            == e["logical_remote_send_bytes"]
+                        )
+                    )
                     and (
                         (
                             0
@@ -811,6 +827,12 @@ def verify(args):
                 if peak and prefill is not None
                 else None,
                 flop_parameters=parameters,
+                rollout_parameter_mfu=2
+                * parameters
+                * (prefill + generated)
+                / (step["generation_seconds"] * peak)
+                if peak and prefill is not None and step["generation_seconds"]
+                else None,
                 scoring_parameter_mfu=6
                 * parameters
                 * scoring_tokens
@@ -1171,7 +1193,11 @@ def main():
     )
     f.add_argument(
         "--rl-gradient-reduction",
-        choices=("fp32_reduce_scatter", "bf16_exchange_fp32_sum"),
+        choices=(
+            "fp32_reduce_scatter",
+            "bf16_exchange_fp32_sum",
+            "hierarchical_bf16_exchange_fp32_sum",
+        ),
         help="ZeRO gradient reduction for the qualification stage",
     )
     f.add_argument(

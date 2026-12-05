@@ -11,7 +11,7 @@ from time import perf_counter
 import torch
 import torch.distributed as dist
 
-from genealogy_artifacts.grpo_reduction import owner_average
+from genealogy_artifacts.grpo_reduction import GradientHierarchy, owner_average
 
 
 def main():
@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--elements", type=int, default=16 * 1024**2)
     parser.add_argument("--warm-trials", type=int, default=6)
     parser.add_argument("--max-wire-mib", type=int, default=32)
+    parser.add_argument("--hierarchical", action="store_true")
     args = parser.parse_args()
     if min(args.elements, args.warm_trials, args.max_wire_mib) < 1:
         parser.error("sizes and trial count must be positive")
@@ -66,6 +67,42 @@ def main():
                 torch.cuda.synchronize()
 
         methods = {"fp32_reduce_scatter": stock, "bf16_exchange_fp32_sum": exchange}
+        interhost_bytes = None
+        if args.hierarchical:
+            local_world = int(os.environ["LOCAL_WORLD_SIZE"])
+            groups = GradientHierarchy(local_world)
+            if args.device == "cuda":
+                nodes = [
+                    {
+                        item["physical_host"] or item["host"]
+                        for item in hosts[i : i + local_world]
+                    }
+                    for i in range(0, world, local_world)
+                ]
+                if (
+                    list(item["local_rank"] for item in hosts)
+                    != [i % local_world for i in range(world)]
+                    or any(len(node) != 1 for node in nodes)
+                    or len(set.union(*nodes)) != groups.hosts
+                    or len({item["uuid"] for item in hosts}) != world
+                ):
+                    raise ValueError(
+                        "Expected distinct hosts and GPUs in torchrun order"
+                    )
+
+            def hierarchical_exchange():
+                return owner_average(
+                    [source],
+                    dist.group.WORLD,
+                    max_wire_bytes=args.max_wire_mib << 20,
+                    hierarchy=groups,
+                )[0]
+
+            methods["hierarchical_bf16_exchange_fp32_sum"] = hierarchical_exchange
+            interhost_bytes = {
+                "flat_bf16_direct_to_owner": width * (world - local_world) * 2,
+                "hierarchical_fp32_reduce_scatter": width * (groups.hosts - 1) * 4,
+            }
         times = {name: [] for name in methods}
         reference = stock()
         maximum_error = 0.0
@@ -95,6 +132,15 @@ def main():
                 del result
         if rank == 0:
             medians = {k: statistics.median(v) for k, v in times.items()}
+            logical_bytes = {
+                "fp32_reduce_scatter": width * (world - 1) * 4,
+                "bf16_exchange_fp32_sum": width * (world - 1) * 2,
+            }
+            if args.hierarchical:
+                logical_bytes["hierarchical_bf16_exchange_fp32_sum"] = (
+                    width * groups.hosts * (local_world - 1) * 2
+                    + width * (groups.hosts - 1) * 4
+                )
             result = dict(
                 scope=(
                     "Gradient reduction only. Timings include cast, packing, exchange "
@@ -112,14 +158,13 @@ def main():
                 median_seconds=medians,
                 component_speedup=medians["fp32_reduce_scatter"]
                 / medians["bf16_exchange_fp32_sum"],
-                maximum_partition_relative_l2=maximum_error,
-                logical_bytes_sent_per_rank={
-                    k: width * (world - 1) * size
-                    for k, size in (
-                        ("fp32_reduce_scatter", 4),
-                        ("bf16_exchange_fp32_sum", 2),
-                    )
+                component_speedup_by_method={
+                    key: medians["fp32_reduce_scatter"] / seconds
+                    for key, seconds in medians.items()
                 },
+                maximum_partition_relative_l2=maximum_error,
+                logical_interhost_bytes_per_rank=interhost_bytes,
+                logical_bytes_sent_per_rank=logical_bytes,
             )
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
