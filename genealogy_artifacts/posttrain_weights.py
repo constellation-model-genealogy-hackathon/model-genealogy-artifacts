@@ -287,6 +287,17 @@ def replicated_initializer_identity(path, mesh):
     return expected
 
 
+@torch.no_grad()
+def load_apertus_evaluation_parent(path, device):
+    """Restore the pinned parent in a separate BF16 SDPA evaluator."""
+    if read_config(path).model_type != "apertus1p5_text":
+        raise ValueError("Deferred parent evaluation requires an Apertus text policy")
+    model = Apertus1p5TextForCausalLM.from_pretrained(
+        path, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa"
+    )
+    return model.requires_grad_(False).to(device).eval()
+
+
 def load_sharded(
     path, config_dict, *, mesh, activation_checkpointing, replicated=False
 ):

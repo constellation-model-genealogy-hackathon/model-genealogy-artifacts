@@ -330,6 +330,18 @@ class GemmaToolAction:
         return suffix[1:] if previous == opening else suffix
 
 
+def json_action(text):
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I)
+    action = json.loads(fenced[1] if fenced else text)
+    if (
+        not isinstance(action, dict)
+        or not isinstance(action.get("name"), str)
+        or not isinstance(action.get("arguments"), dict)
+    ):
+        raise ValueError("Expected an action object")
+    return action
+
+
 def stop_or_advance(
     trajectory,
     tokenizer,
@@ -341,6 +353,7 @@ def stop_or_advance(
     stops,
     *,
     native_parser=None,
+    apertus_delimiters=None,
 ):
     trajectory.tokens.extend(generated)
     trajectory.mask.extend([True] * len(generated))
@@ -354,16 +367,19 @@ def stop_or_advance(
     action = None
     native = False
     try:
-        fenced = re.fullmatch(
-            r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
-        )
-        action = json.loads(fenced[1] if fenced else text)
-        if (
-            not isinstance(action, dict)
-            or not isinstance(action.get("name"), str)
-            or not isinstance(action.get("arguments"), dict)
-        ):
-            raise ValueError("Expected an action object")
+        if apertus_delimiters and generated and generated[0] == apertus_delimiters[0]:
+            boundary = generated.index(apertus_delimiters[1])
+            tail = generated[boundary + 1 :]
+            if tail and tail[-1] in stops:
+                tail = tail[:-1]
+            if any(token in apertus_delimiters for token in tail):
+                raise ValueError(
+                    "Expected one closed Apertus thought before the action"
+                )
+            action = json_action(tokenizer.decode(tail, skip_special_tokens=False))
+            trajectory.native_envelope_actions += 1
+        else:
+            action = json_action(text)
     except ValueError:
         action = None
         if native_parser is not None:
@@ -650,6 +666,14 @@ def rollout(
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
     action_format = spec.get("rollout_action_format", "json")
+    if action_format == "apertus_closed_thought_json":
+        if model.config.model_type != "apertus1p5_text" or adapter is not None:
+            raise ValueError("Closed-thought actions require an Apertus text policy")
+        delimiters = tuple(
+            tokenizer.convert_tokens_to_ids(token)
+            for token in ("<|inner_prefix|>", "<|inner_suffix|>")
+        )
+        advance = partial(stop_or_advance, apertus_delimiters=delimiters)
     if action_format in ("gemma_native_or_json", "gemma_native_dialogue"):
         from .posttrain_weights import GEMMA_TEXT
 

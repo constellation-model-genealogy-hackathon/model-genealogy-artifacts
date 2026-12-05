@@ -77,8 +77,11 @@ The bounded fixture stops after the first complete update exceeding 417.68 secon
 
 Keep the owner's bound parent, train/eval manifests, rewards, rollout settings, dose, midpoint and final evaluation. Set `rl_gradient_reduction: hierarchical_bf16_exchange_fp32_sum` on the RL stage for a freshly bound launch. The separate host-gradient cache belongs to the flat reducer. Supply the host-local worker endpoints and any serving replicas required by the bound recipe. Rank zero owns the portable exports. All hosts participate in async midpoint recovery and keep their node-local ZeRO/RNG shards.
 
+Stage the optimized runtime for a new job and copy its single receipt to each host. Run the H100 script from the extracted runtime. [Fresh launch commands](envscaler-launch.md)
+
 ```bash
-scripts/multinode/gemma_h100_grpo.sh train "$PRODUCTION_RECIPE" "$PRODUCTION_OUT"
+export RL_RELEASE=$(jq -er .release "$JOB/release.json")
+"$JOB/runtime/scripts/multinode/gemma_h100_grpo.sh" train "$PRODUCTION_RECIPE" "$PRODUCTION_OUT"
 # Resume the identical bound implementation, recipe and rank layout.
-scripts/multinode/gemma_h100_grpo.sh train "$PRODUCTION_RECIPE" "$PRODUCTION_OUT" --resume
+"$JOB/runtime/scripts/multinode/gemma_h100_grpo.sh" train "$PRODUCTION_RECIPE" "$PRODUCTION_OUT" --resume
 ```

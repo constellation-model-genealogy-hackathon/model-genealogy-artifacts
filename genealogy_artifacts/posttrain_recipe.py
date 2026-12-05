@@ -502,6 +502,7 @@ def validate_stage(step, datasets):
             raise ValueError("A lookup backend requires an enabled prompt-lookup width")
         if step.get("rollout_action_format", "json") not in (
             "json",
+            "apertus_closed_thought_json",
             "gemma_native_or_json",
             "gemma_native_dialogue",
         ):

@@ -78,6 +78,7 @@ from .posttrain_weights import (
     TensorWriter,
     checkpoint_tensors,
     construct_sharded_model,
+    load_apertus_evaluation_parent,
     load_sharded,
     read_config,
     replicated_initializer_identity,
@@ -717,6 +718,25 @@ class CollectiveRollouts:
             return sft_metrics(tasks, loss.item(), tokens)
 
     def evaluate(self, recipe, sources, phase):
+        rollout_fn = self.rollout
+        if (
+            self.model.config.model_type == "apertus1p5_text"
+            and len(recipe.stages) == 1
+            and recipe.stages[0].get("rollout_backend") == "replicated_envscaler"
+        ):
+
+            def rollout_fn(model, tokenizer, tasks, spec, **kwargs):
+                spec = dict(
+                    spec,
+                    agent_rollout_batch_size=min(
+                        spec["rollout_batch_size"], self.mesh.world
+                    ),
+                    rollout_action_format=recipe.stages[0].get(
+                        "rollout_action_format", "json"
+                    ),
+                )
+                return self.rollout(model, tokenizer, tasks, spec, **kwargs)
+
         python_rng = random.getstate()
         numpy_rng = np.random.get_state()
         try:
@@ -730,13 +750,45 @@ class CollectiveRollouts:
                         recipe,
                         sources,
                         phase,
-                        rollout_fn=self.rollout,
+                        rollout_fn=rollout_fn,
                         sft_fn=self.request_supervised,
                     )
                 )
         finally:
             random.setstate(python_rng)
             np.random.set_state(numpy_rng)
+
+
+def evaluate_immutable_parent(
+    mesh, recipe, sources, tokenizer, template_date, contract, device
+):
+    """Evaluate the original parent after training in a separately loaded policy."""
+    parent = recipe.model["checkpoint"]
+    specs = {name: recipe.datasets[name] for name in recipe.evaluations}
+
+    def verify_host():
+        if base_identity(parent) != contract["base"]:
+            raise ValueError(
+                "Original parent differs from the committed training identity"
+            )
+        for name, spec in specs.items():
+            if source_identity(spec) != contract["datasets"][name]:
+                raise ValueError(f"Evaluation data changed: {name}")
+        workers = environment_contracts(specs)
+        if any(
+            contract["environment_workers"].get(url) != info
+            for url, info in workers.items()
+        ):
+            raise ValueError(
+                "Evaluation worker differs from the committed training identity"
+            )
+
+    mesh.on_hosts(verify_host)
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        model = mesh.all(load_apertus_evaluation_parent, parent, device)
+        sampler = CollectiveRollouts(mesh, model, tokenizer, template_date)
+        return sampler.evaluate(recipe, sources, "initial")
 
 
 def sft_plan(batch, spec, world):
@@ -1782,7 +1834,15 @@ def clear_uncommitted(path, state, recipe):
                     shutil.rmtree(folder)
 
 
-def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
+def run_locked(
+    recipe,
+    path,
+    mesh,
+    resume,
+    optimizer_placement,
+    sft_cache,
+    defer_initial_evaluation=False,
+):
     import deepspeed
 
     started = perf_counter()
@@ -1891,6 +1951,17 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         sft_cache=None if cache is None else identity(cache),
         optimizer_placement=optimizer_placement,
     )
+    if release := os.environ.get("GENEALOGY_RL_RELEASE"):
+        contract["rl_release"] = release
+    if defer_initial_evaluation:
+        if (
+            mesh.root(read_config, recipe.model["checkpoint"]).model_type
+            != "apertus1p5_text"
+        ):
+            raise ValueError(
+                "Deferred parent evaluation requires an Apertus text policy"
+            )
+        contract["deferred_initial_evaluation"] = True
     if state is not None:
         if state["contract"] != contract:
             raise ValueError("ZeRO-3 resume contract differs")
@@ -2220,10 +2291,15 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         weights_only=True,
                     )
                 )
-            if "initial_evaluation" not in report:
-                report["initial_evaluation"] = sampler.evaluate(
-                    recipe, sources, "initial"
-                )
+            if "initial_evaluation" not in report and not state.get(
+                "parent_evaluation_pending"
+            ):
+                if defer_initial_evaluation:
+                    state["parent_evaluation_pending"] = True
+                else:
+                    report["initial_evaluation"] = sampler.evaluate(
+                        recipe, sources, "initial"
+                    )
                 state["initial_save"] = True
                 save_checkpoint(
                     path,
@@ -2450,6 +2526,24 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         )
                         / seconds,
                     }
+                if state.get("parent_evaluation_pending"):
+                    report["initial_evaluation"] = evaluate_immutable_parent(
+                        mesh,
+                        recipe,
+                        sources,
+                        tokenizer,
+                        template_date,
+                        contract,
+                        engine.module.device,
+                    )
+                    report["initial_evaluation_provenance"] = {
+                        "source": "frozen_parent",
+                        "parent_identity_sha256": identity(contract["base"]),
+                        "recipe_sha256": recipe.digest,
+                        "measured_after_step": state["step"],
+                    }
+                    del state["parent_evaluation_pending"]
+                    mesh.root(publish_progress, path, state)
                 stage_report["evaluation"] = sampler.evaluate(recipe, sources, name)
                 previous = (
                     report["stages"][recipe.stages[i - 1]["name"]]["evaluation"]
@@ -2513,6 +2607,7 @@ def run_zero3(
     optimizer_placement="cpu",
     sft_cache=None,
     node_local_output=False,
+    defer_initial_evaluation=False,
 ):
     if device != "cuda" or "LOCAL_RANK" not in os.environ:
         raise ValueError("ZeRO-3 requires torchrun with one process per CUDA GPU")
@@ -2525,13 +2620,20 @@ def run_zero3(
     )
     try:
         mesh = Mesh(node_local_output=node_local_output)
-        launch = (recipe.digest, optimizer_placement, resume, node_local_output)
+        launch = (
+            recipe.digest,
+            optimizer_placement,
+            resume,
+            node_local_output,
+            defer_initial_evaluation,
+            os.environ.get("GENEALOGY_RL_RELEASE"),
+        )
         expected = mesh.broadcast(launch if mesh.rank == 0 else None)
 
         def verify_launch():
             if launch != expected:
                 raise ValueError(
-                    "Ranks must use identical recipe, placement and resume settings"
+                    "Ranks differ in recipe, release, placement or resume settings"
                 )
 
         mesh.all(verify_launch)
@@ -2552,7 +2654,13 @@ def run_zero3(
                 mesh.root(lock)
                 mesh.verify_shared_output(path)
             return run_locked(
-                recipe, path, mesh, resume, optimizer_placement, sft_cache
+                recipe,
+                path,
+                mesh,
+                resume,
+                optimizer_placement,
+                sft_cache,
+                defer_initial_evaluation,
             )
     finally:
         dist.destroy_process_group()

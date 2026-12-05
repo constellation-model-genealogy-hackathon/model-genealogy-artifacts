@@ -39,8 +39,9 @@ case "$mode" in
         [[ $# -ge 2 ]] || usage
         recipe=$1 out=$2
         shift 2
-        exec "${launcher[@]}" -m genealogy_artifacts.posttrain "$recipe" --out "$out" \
-            --backend zero3 --node-local-output --optimizer-placement cpu_shared_grad "$@"
+        exec "${launcher[@]}" "$repo/scripts/launch_envscaler.py" run "$recipe" \
+            --release "${RL_RELEASE:?set the staged job release digest}" --out "$out" \
+            --node-local-output --optimizer-placement cpu_shared_grad "$@"
         ;;
     *) usage ;;
 esac
