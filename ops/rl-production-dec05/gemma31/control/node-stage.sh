@@ -32,6 +32,12 @@ for n in $(seq 1 60); do
     sleep 2
 done
 jq -e '[.workers[] | select(.closes==1)] | length==5' "$root/logs/workers.verified.json" >/dev/null
+heldout_mode=$(jq -er '.heldout_evaluations // "deferred"' "$root/control/profile/profiles.json")
+case "$heldout_mode" in
+    skipped_by_user) heldout_flag=--skip-heldout-evaluations ;;
+    deferred) heldout_flag=--defer-initial-evaluation ;;
+    *) echo "Unknown held-out policy: $heldout_mode" >&2; exit 1 ;;
+esac
 endpoint=$(jq -er .endpoint "$root/control/selection.json")
-PYTHONPATH=$PWD/runtime "$python" runtime/scripts/launch_envscaler.py run "recipes/$endpoint.yaml" --release "$(jq -er .release release.json)" --student gemma-31b --optimizer-placement cpu --node-local-output --defer-initial-evaluation --validate >"$root/logs/validate.log"
+PYTHONPATH=$PWD/runtime "$python" runtime/scripts/launch_envscaler.py run "recipes/$endpoint.yaml" --release "$(jq -er .release release.json)" --student gemma-31b --optimizer-placement cpu --node-local-output "$heldout_flag" --validate >"$root/logs/validate.log"
 date -u +%FT%TZ >"$root/logs/stage.ready"

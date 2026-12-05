@@ -1,0 +1,19 @@
+{
+  "world": 2,
+  "backend": "Gloo/ZeRO-3/CPUAdam, reduced model and scripted trajectories",
+  "optimizer_updates": 16,
+  "reference_evaluations": [
+    "opening",
+    "final"
+  ],
+  "candidate_evaluator_calls": 0,
+  "status": "skipped_by_user",
+  "omitted_metrics": [],
+  "signed_step_losses_norms_equal": 16,
+  "portable_tensors_bitwise_equal": {
+    "8": 20,
+    "16": 20
+  },
+  "final_native_files_rehashed_per_run": 6,
+  "final_native_optimizer_partitions_bitwise_equal": 2
+}

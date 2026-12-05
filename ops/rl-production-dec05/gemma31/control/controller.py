@@ -48,6 +48,15 @@ def folder(lane):
 
 
 def production_profile(lane):
+    future = folder(lane) / "skip-heldout-selected.json"
+    if future.exists():
+        profile = D / "candidate-skip-heldout"
+        expected = read(profile / "profile.json")
+        marker = read(future)
+        for field in ("release", "archive_sha256", "evaluation_policy_sha256", "heldout_evaluations"):
+            if marker[field] != expected[field]:
+                raise ValueError(f"Selected future evaluation policy differs at {field}")
+        return profile
     cumulative = folder(lane) / "cumulative-worker-selected.json"
     if cumulative.exists():
         profile = D / "candidate-cumulative-worker"
@@ -615,6 +624,10 @@ def tick(lane):
                         "Trained-parent template attestation disagrees with selected runtime"
                     )
             if not (loc / "started.json").exists():
+                if (loc / "hold-first-launch.json").exists():
+                    result["phase"] = "staged; awaiting selected first-launch profile"
+                    save(loc / "progress.json", result)
+                    return
                 transition = loc / "native-tool-turn-resume.json"
                 mode = "resume" if transition.exists() else "start"
                 if mode == "resume":
@@ -665,7 +678,7 @@ def tick(lane):
                 result["projection_excludes"] = [
                     "checkpoint writes",
                     "portable exports",
-                    "both evaluations",
+                    *([] if result["selected_profile"].get("heldout_evaluations") == "skipped_by_user" else ["both evaluations"]),
                 ]
             if any(
                 host["units"]["trainer"].get("ActiveState") == "failed"
