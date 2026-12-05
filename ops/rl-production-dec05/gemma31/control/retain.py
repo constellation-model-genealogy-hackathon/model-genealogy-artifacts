@@ -34,7 +34,7 @@ def file_copy(path, data):
             p.unlink()
 
 
-def retain(rank, step, pointer, portable):
+def retain(rank, step, pointer, portable, pin_only=False):
     spec = json.loads((D / "control/selection.json").read_bytes())
     name = spec["endpoint"]
     raw = pointer.read_bytes()
@@ -93,13 +93,24 @@ def retain(rank, step, pointer, portable):
             os.link(old, new)
 
     for fn in expected:
-        link(host / "zero-shards" / tag / fn, folder / fn)
+        old, kept = host / "zero-shards" / tag / fn, folder / fn
+        if not old.exists() and kept.is_file() and not kept.is_symlink():
+            if kept.stat().st_size != all_files[fn]["bytes"]:
+                raise ValueError(f"Retained native file differs after rotation: {fn}")
+        else:
+            link(old, kept)
 
     def check(fn):
         verify_checkpoint_file(folder / fn, all_files[fn], verify_digest=True)
 
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(check, sorted(expected)))
+    if pin_only:
+        if any(
+            (folder / fn).stat().st_size != all_files[fn]["bytes"] for fn in expected
+        ):
+            raise ValueError("Linked native size differs from the committed pointer")
+    else:
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(check, sorted(expected)))
     file_copy(
         dest
         / (
@@ -117,7 +128,7 @@ def retain(rank, step, pointer, portable):
         native_bytes=sum(all_files[k]["bytes"] for k in expected),
         pointer_sha256=hashlib.sha256(raw).hexdigest(),
         owner_sha256=hashlib.sha256(owner).hexdigest(),
-        all_bytes_rehashed=True,
+        all_bytes_rehashed=not pin_only,
         retained=str(dest),
         files={k: all_files[k] for k in sorted(expected)},
     )
@@ -166,6 +177,7 @@ if __name__ == "__main__":
                 int(sys.argv[2]),
                 Path(sys.argv[3]),
                 len(sys.argv) == 5 and sys.argv[4] == "portable",
+                len(sys.argv) == 5 and sys.argv[4] == "pin",
             )
         )
     )

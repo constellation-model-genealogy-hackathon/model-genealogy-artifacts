@@ -38,57 +38,150 @@ def loadfile(name, path):
 def archive(lane, step, receipts, source):
     sys.path.insert(0, str(R / "outputs/rl-deadline-dec05/private-native"))
     from archive_objects import archive_file, store
+    from remote_object import execute
 
     local = folder(lane) / "custody" / str(step)
     name = receipts[0]["endpoint"]
     tag = receipts[0]["tag"]
-    assert (
-        store.bucket == "henryac/runstore-a782c1d4"
-        and store.api.bucket_info(store.bucket).private
-    )
-    prefix = f"rl-native-dec05/{name}/step-{step:03}/{tag}/"
+    state = json.loads(source)
+    if (
+        store.bucket != "henryac/runstore-a782c1d4"
+        or not store.api.bucket_info(store.bucket).private
+        or [r["rank"] for r in receipts] != [0, 1]
+        or any(
+            (r["tag"], r["step"], r["endpoint"], r["pointer_sha256"])
+            != (tag, step, name, sha(source))
+            for r in receipts
+        )
+        or tag != state["tag"]
+        or [set(r["files"]) for r in receipts]
+        != [set(g) for g in state["checkpoint_files_by_host"]]
+        or any(
+            v != state["checkpoint_files"][k]
+            for r in receipts
+            for k, v in r["files"].items()
+        )
+    ):
+        raise ValueError("Private archive source and native checkpoint disagree")
 
-    def guest(rank):
+    prefix = f"rl-native-dec05/{name}/step-{step:03}/{tag}/"
+    controls = [(source, prefix + "resume-zero3.json")]
+    owners = []
+    for rank, receipt in enumerate(receipts):
+        path = local / f"owner-{rank}.json"
+        if not path.exists():
+            raw = remote(
+                lane,
+                rank,
+                "cat " + shlex.quote(receipt["retained"] + "/.zero3-run.json"),
+            )
+            if sha(raw) != receipt["owner_sha256"]:
+                raise ValueError("Unexpected native owner")
+            write_exact(path, raw)
+        raw = path.read_bytes()
+        owner = json.loads(raw)
+        if (
+            sha(raw) != receipt["owner_sha256"]
+            or owner["recipe"] != state["contract"]["recipe"]
+            or owner.get("node_rank", 0) != rank
+            or not owner["run_id"]
+        ):
+            raise ValueError("Cached owner differs from the committed checkpoint")
+        owners.append(owner)
+        controls.append((raw, prefix + f"host-{rank}/.zero3-run.json"))
+    if owners[0]["run_id"] != owners[1]["run_id"]:
+        raise ValueError("Native owners belong to different runs")
+    store.checked_upload(controls)
+    save(
+        local / "private-controls.json",
+        dict(
+            time=utc(),
+            prefix=prefix,
+            step=step,
+            tag=tag,
+            pointer_sha256=sha(source),
+            owner_sha256=[sha(item[0]) for item in controls[1:]],
+        ),
+    )
+
+    def independent_read(key, identity, guest):
+        if (
+            time.time() < END
+            and not (D / "overnight" / lane / "released.json").exists()
+        ):
+            try:
+                return guest("verify", url=store.url(key))
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                pass
+        return execute(
+            dict(
+                operation="verify",
+                url=store.url(key),
+                bytes=identity["bytes"],
+                sha256=identity["sha256"],
+            )
+        )
+
+    def guest_pass(rank, commit_only):
         receipt = receipts[rank]
-        base = receipt["retained"]
-        rows = []
+        directory = local / (
+            f"linked-objects-{rank}" if commit_only else f"objects-{rank}"
+        )
+        directory.mkdir(parents=True, exist_ok=True)
 
         def move(item):
-            file, identity = item
-            key = prefix + f"host-{rank}/zero-shards/" + tag + "/" + file
-            path = local / f"objects-{rank}" / (file + ".json")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            filename, identity = item
+            key = prefix + f"host-{rank}/zero-shards/{tag}/{filename}"
+            path = directory / (filename + ".json")
             if path.exists():
-                item = read(path)
-                if (item["path"], item["bytes"], item["sha256"]) != (
+                row = read(path)
+            else:
+                row = archive_file(
+                    lambda cmd, **kw: proc(lane, rank, cmd, **kw),
+                    PYTHON,
+                    receipt["retained"] + f"/zero-shards/{tag}/{filename}",
                     key,
-                    identity["bytes"],
+                    identity,
+                    commit_only=commit_only,
+                    independent_reader=None if commit_only else independent_read,
+                )
+            if (row["path"], row["bytes"]) != (key, identity["bytes"]) or not row[
+                "xet_hash"
+            ]:
+                raise ValueError("Private object identity mismatch")
+            if not commit_only:
+                committed = read(
+                    local / f"linked-objects-{rank}" / (filename + ".json")
+                )
+                if (row["sha256"], row["xet_hash"]) != (
                     identity["sha256"],
+                    committed["xet_hash"],
                 ):
-                    raise ValueError("Prior object verification mismatch")
-                return item
-            result = archive_file(
-                lambda cmd, **kw: proc(lane, rank, cmd, **kw),
-                PYTHON,
-                base + "/zero-shards/" + tag + "/" + file,
-                key,
-                identity,
-            )
-            save(path, result)
-            return result
+                    raise ValueError(
+                        "Readback differs from the saved object and source"
+                    )
+            save(path, row)
+            return row
 
         with ThreadPoolExecutor(2) as pool:
-            rows = list(pool.map(move, sorted(receipt["files"].items())))
-        owner = remote(lane, rank, "cat " + shlex.quote(base + "/.zero3-run.json"))
-        assert sha(owner) == receipt["owner_sha256"]
-        store.checked_upload([(owner, prefix + f"host-{rank}/.zero3-run.json")])
-        return rows
+            return list(pool.map(move, sorted(receipt["files"].items())))
 
-    inventory = pair(guest)
-    state = json.loads(source)
-    assert set(row["path"].split("/")[-1] for host in inventory for row in host) == set(
-        state["checkpoint_files"]
+    linked = pair(lambda rank: guest_pass(rank, True))
+    if [len(h) for h in linked] != [24, 24]:
+        raise ValueError("Incomplete linked native generation")
+    save(
+        local / "private-linked.json",
+        dict(
+            time=utc(),
+            prefix=prefix,
+            step=step,
+            tag=tag,
+            pointer_sha256=sha(source),
+            host_files=linked,
+            independent_readback="pending",
+        ),
     )
+    inventory = pair(lambda rank: guest_pass(rank, False))
     manifest = dict(
         time=utc(),
         private_bucket=store.bucket,
@@ -102,15 +195,30 @@ def archive(lane, step, receipts, source):
         ranks_per_host=8,
         host_files=inventory,
         owner_sha256=[r["owner_sha256"] for r in receipts],
-        restore="Place host-i/zero-shards and its owner marker at the original logical host root. Place resume-zero3.json on rank zero. Use the pinned trainer, YAML and authenticated parent in the same paths.",
+        restore="Place host-i/zero-shards and its owner marker at the original logical host root. "
+        "Place resume-zero3.json on rank zero. Use the pinned trainer, YAML and authenticated "
+        "parent in the same paths.",
     )
     store.checked_upload(
-        [
-            (source, prefix + "resume-zero3.json"),
-            (json.dumps(manifest, sort_keys=True).encode(), prefix + "manifest.json"),
-        ]
+        [(json.dumps(manifest, sort_keys=True).encode(), prefix + "manifest.json")]
     )
     save(folder(lane) / f"private-native-{step}.json", manifest)
+
+
+def write_exact(path, raw):
+    if path.exists():
+        if path.read_bytes() != raw:
+            raise ValueError("Existing control file differs: " + path.name)
+        return
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp.write_bytes(raw)
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        if path.read_bytes() != raw:
+            raise ValueError("Conflicting control file: " + path.name)
+    finally:
+        temp.unlink()
 
 
 def publish_portable(lane, step, receipt):
@@ -240,34 +348,79 @@ def capture(lane, step, source):
     local.mkdir(parents=True, exist_ok=True)
     state = json.loads(source)
     name = read(folder(lane) / "selection.json")["endpoint"]
-    remote_ptr = BASE + "/control/capture-" + sha(source) + ".json"
     portable = (state.get("stage") == 1 and step == 16) or (
         step == 8
         and "intermediate-checkpoints/envscaler/step-000008"
         in state["report"].get("intermediate_exports", {})
     )
+    if [r["step"] for r in state["report"]["stages"]["envscaler"]["steps"]] != list(
+        range(1, step + 1)
+    ):
+        raise ValueError("Incomplete signed optimizer history")
     target = local / "native-pointer.json"
     if not target.exists():
-        target.write_bytes(source)
+        write_exact(target, source)
+    original = target.read_bytes()
+    committed = json.loads(original)
+    if any(
+        committed[k] != state[k]
+        for k in ("tag", "contract", "checkpoint_files", "checkpoint_files_by_host")
+    ):
+        raise ValueError("Retained and current native checkpoint generations differ")
+    remote_ptr = BASE + "/control/capture-" + sha(source) + ".json"
     native_report = folder(lane) / f"native-{step}.json"
-    if not native_report.exists():
+    pinned_report = folder(lane) / f"native-pinned-{step}.json"
+    tool = (D / "control/retain.py").read_bytes()
+    remote_tool = BASE + "/control/retain-" + sha(tool) + ".py"
 
-        def check(rank):
-            put(lane, rank, remote_ptr, source)
-            cmd = shlex.join(
-                [PYTHON, BASE + "/control/retain.py", str(rank), str(step), remote_ptr]
+    def check(rank, mode):
+        raw_path = BASE + "/control/capture-" + sha(original) + ".json"
+        put(lane, rank, raw_path, original)
+        put(lane, rank, remote_tool, tool)
+        args = [PYTHON, remote_tool, str(rank), str(step), raw_path]
+        if mode == "pin":
+            args.append("pin")
+        h = json.loads(remote(lane, rank, shlex.join(args), timeout=3600))
+        if (
+            h["pointer_sha256"] != sha(original)
+            or h["native_files"] != 24
+            or h["all_bytes_rehashed"] != (mode == "verify")
+        ):
+            raise ValueError("Unexpected retention receipt")
+        if mode == "pin":
+            owner = remote(
+                lane, rank, "cat " + shlex.quote(h["retained"] + "/.zero3-run.json")
             )
-            return json.loads(remote(lane, rank, cmd, timeout=3600))
+            if sha(owner) != h["owner_sha256"]:
+                raise ValueError("Retained owner does not match the native checkpoint")
+            write_exact(local / f"owner-{rank}.json", owner)
+        return h
 
-        hosts = pair(check)
-        assert {v["pointer_sha256"] for v in hosts} == {sha(source)} and sum(
-            v["native_files"] for v in hosts
-        ) == 48
-        save(native_report, dict(time=utc(), step=step, hosts=hosts))
+    if not pinned_report.exists() and not native_report.exists():
+        hosts = pair(lambda rank: check(rank, "pin"))
+        save(pinned_report, dict(time=utc(), step=step, hosts=hosts))
     if not (folder(lane) / f"private-native-{step}.json").exists():
         start_async(lane, step, "archive")
+    if not native_report.exists():
+        hosts = pair(lambda rank: check(rank, "verify"))
+        save(native_report, dict(time=utc(), step=step, hosts=hosts))
     carrier = folder(lane) / f"portable-{step}.json"
     if portable and not carrier.exists():
+        sys.path.insert(0, str(R / "outputs/apertus-prod-dec04"))
+        import store
+
+        if (
+            store.bucket != "henryac/runstore-a782c1d4"
+            or not store.api.bucket_info(store.bucket).private
+        ):
+            raise ValueError("Portable control records require the private bucket")
+        pointer_key = f"rl-native-dec05/{name}/step-{step:03}/{state['tag']}/pointers/{sha(source)}.json"
+        write_exact(local / ("portable-control-" + sha(source) + ".json"), source)
+        store.checked_upload([(source, pointer_key)])
+        save(
+            local / "private-portable-control.json",
+            dict(time=utc(), key=pointer_key, sha256=sha(source)),
+        )
         put(lane, 0, remote_ptr, source)
         cmd = shlex.join(
             [
@@ -294,7 +447,9 @@ def start_async(lane, step, operation):
     ):
         return
     retry = folder(lane) / f"{operation}-{step}-attempt.json"
-    if retry.exists() and time.time() - retry.stat().st_mtime < 900:
+    if retry.exists() and time.time() - retry.stat().st_mtime < (
+        45 if operation == "archive" else 900
+    ):
         return
     subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
     subprocess.run(
@@ -325,28 +480,45 @@ def main():
     os.umask(0o077)
     loc = folder(a.lane)
     if a.action != "watch":
-        try:
-            if a.action == "archive":
-                archive(
-                    a.lane,
-                    a.step,
-                    read(loc / f"native-{a.step}.json")["hosts"],
-                    (
-                        loc / "custody" / str(a.step) / "native-pointer.json"
-                    ).read_bytes(),
+        for attempt in range(3):
+            try:
+                if a.action == "archive":
+                    pinned = loc / f"native-pinned-{a.step}.json"
+                    verified = loc / f"native-{a.step}.json"
+                    archive(
+                        a.lane,
+                        a.step,
+                        read(pinned if pinned.exists() else verified)["hosts"],
+                        (
+                            loc / "custody" / str(a.step) / "native-pointer.json"
+                        ).read_bytes(),
+                    )
+                else:
+                    publish_portable(
+                        a.lane, a.step, read(loc / f"portable-{a.step}.json")
+                    )
+                return
+            except Exception as exc:
+                save(
+                    loc / f"{a.action}-{a.step}-pending.json",
+                    dict(
+                        time=utc(),
+                        exception=type(exc).__name__,
+                        attempt=attempt + 1,
+                        status=getattr(
+                            getattr(exc, "response", None), "status_code", None
+                        ),
+                    ),
                 )
-            else:
-                publish_portable(a.lane, a.step, read(loc / f"portable-{a.step}.json"))
-        except Exception as exc:
-            save(
-                loc / f"{a.action}-{a.step}-pending.json",
-                dict(
-                    time=utc(),
-                    exception=type(exc).__name__,
-                    status=getattr(getattr(exc, "response", None), "status_code", None),
-                ),
-            )
-            raise SystemExit(1)
+                linked = loc / "custody" / str(a.step) / "private-linked.json"
+                if (
+                    a.action != "archive"
+                    or not linked.exists()
+                    or isinstance(exc, ValueError)
+                    or attempt == 2
+                ):
+                    raise SystemExit(1)
+                time.sleep(30)
         return
     with (loc / "custody.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -359,16 +531,30 @@ def main():
                     else {}
                 )
                 for step in (8, 16):
-                    if (loc / f"native-{step}.json").exists() and not (
-                        loc / f"private-native-{step}.json"
-                    ).exists():
+                    if (
+                        any(
+                            (loc / f"{kind}-{step}.json").exists()
+                            for kind in ("native-pinned", "native")
+                        )
+                        and not (loc / f"private-native-{step}.json").exists()
+                    ):
                         start_async(a.lane, step, "archive")
                     if (loc / f"portable-{step}.json").exists() and not (
                         loc / f"published-{step}.json"
                     ).exists():
                         start_async(a.lane, step, "publish")
-                cursor = progress.get("committed_updates")
-                if cursor in (8, 16) and not (loc / f"portable-{cursor}.json").exists():
+                cursor = progress.get("committed_updates", 0)
+                observed = progress.get("completed_optimizer_updates", 0)
+                approaching = any(
+                    observed >= boundary - 1
+                    and not (loc / f"native-pinned-{boundary}.json").exists()
+                    and not (loc / f"native-{boundary}.json").exists()
+                    for boundary in (8, 16)
+                )
+                awaiting_export = (
+                    cursor in (8, 16) and not (loc / f"portable-{cursor}.json").exists()
+                )
+                if approaching or awaiting_export:
                     name = progress["parent"]["endpoint"]
                     source = remote(
                         a.lane,
@@ -380,8 +566,11 @@ def main():
                     )
                     st = json.loads(source)
                     actual = len(st["report"]["stages"]["envscaler"]["steps"])
-                    if actual == cursor:
-                        capture(a.lane, cursor, source)
+                    if (
+                        actual in (8, 16)
+                        and not (loc / f"portable-{actual}.json").exists()
+                    ):
+                        capture(a.lane, actual, source)
             except Exception as exc:
                 save(
                     loc / "custody-pending.json",

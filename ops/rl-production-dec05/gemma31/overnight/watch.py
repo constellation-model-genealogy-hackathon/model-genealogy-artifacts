@@ -42,6 +42,9 @@ def assets(lane):
     out = {}
     for n in (8, 16):
         native = maybe(base / f"native-{n}.json")
+        pin = maybe(base / f"native-pinned-{n}.json")
+        local = base / "custody" / str(n)
+        controls = maybe(local / "private-controls.json")
         portable = maybe(base / f"portable-{n}.json")
         remote_native = maybe(base / f"private-native-{n}.json")
         pub = maybe(base / f"published-{n}.json")
@@ -73,19 +76,33 @@ def assets(lane):
             )
         if remote_native:
             assert (
-                native
-                and remote_native["tag"] == native["hosts"][0]["tag"]
+                (native or pin)
+                and remote_native["tag"] == (native or pin)["hosts"][0]["tag"]
                 and sum(map(len, remote_native["host_files"])) == 48
             )
         out[str(n)] = dict(
             native_tag=native["hosts"][0]["tag"] if native else None,
             native_files=48 if native else 0,
+            native_files_pinned=48 if pin or native else 0,
+            private_control_pointer_sha256=controls.get("pointer_sha256"),
+            private_owner_sha256=controls.get("owner_sha256", []),
+            private_files_linked=[
+                len(list((local / f"linked-objects-{i}").glob("*.json")))
+                for i in (0, 1)
+            ],
+            private_files_read_back=[
+                len(list((local / f"objects-{i}").glob("*.json"))) for i in (0, 1)
+            ],
             portable=next(iter(portable["portable"].values())) if portable else None,
             private_native=remote_native.get("prefix"),
             public_commit=pub.get("revision"),
             local_proofs=[
                 str(p)
                 for p in (
+                    base / f"native-pinned-{n}.json",
+                    local / "private-controls.json",
+                    local / "private-linked.json",
+                    local / "private-portable-control.json",
                     base / f"native-{n}.json",
                     base / f"portable-{n}.json",
                     base / f"private-native-{n}.json",
