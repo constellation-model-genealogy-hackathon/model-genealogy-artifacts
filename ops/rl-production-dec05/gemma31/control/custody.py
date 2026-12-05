@@ -295,6 +295,7 @@ def write_exact(path, raw):
 
 def publish_portable(lane, step, receipt):
     import yaml
+    from portable_map import receive_map
     from genealogy_artifacts.checkpoint_hub import publish, public_release
 
     sys.path.insert(0, str(R / "outputs/apertus-prod-dec04"))
@@ -327,10 +328,18 @@ def publish_portable(lane, step, receipt):
         ),
         timeout=3000,
     )
-    for file in ("inventory.json", "native-restore.json.gz"):
-        (local / file).write_bytes(
-            remote(lane, 0, "cat " + shlex.quote(dest + "/" + file), timeout=240)
-        )
+    inventory_path = local / "inventory.json"
+    inventory_source = dest + "/inventory.json"
+    inventory_sha = (
+        remote(lane, 0, "sha256sum " + shlex.quote(inventory_source))
+        .decode()
+        .split()[0]
+    )
+    if not inventory_path.exists() or sha(inventory_path.read_bytes()) != inventory_sha:
+        raw = remote(lane, 0, "cat " + shlex.quote(inventory_source), timeout=240)
+        if sha(raw) != inventory_sha:
+            raise ValueError("Retained portable inventory changed during transfer")
+        write_exact(inventory_path, raw)
     inv = read(local / "inventory.json")
     restore = local / "native-restore.json.gz"
     selected = read(folder(lane) / "selection.json")
@@ -341,7 +350,6 @@ def publish_portable(lane, step, receipt):
         inv["fingerprint"],
         inv["step"],
         inv["recipe_sha256"],
-        inv["restore_sha256"],
     ) == (
         name,
         selected["fingerprint"],
@@ -349,13 +357,32 @@ def publish_portable(lane, step, receipt):
         fp,
         step,
         read(production_profile(lane) / "profile.json")["recipes"][name],
-        sha(restore.read_bytes()),
+    )
+    transfer_start = utc()
+    transfer = receive_map(
+        lambda cmd, timeout: remote(lane, 0, cmd, timeout=timeout),
+        dest + "/" + restore.name,
+        restore,
+        inv["restore_sha256"],
     )
     schema = read(D / "custody/31b-schema.json")
     validate_inventory(
         inv,
         json.loads(gzip.decompress(restore.read_bytes())),
         {k: tuple(v) for k, v in schema.items()},
+    )
+    save(
+        local / "map-transfer.json",
+        dict(
+            **transfer,
+            started=transfer_start,
+            verified=utc(),
+            inventory_sha256=inventory_sha,
+            endpoint=name,
+            step=step,
+            fingerprint=fp,
+            tensor_files=len(inv["files"]),
+        ),
     )
     policy = yaml.safe_load((R / "configs/distillation/common.yaml").read_bytes())[
         "checkpoint_release"
