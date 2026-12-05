@@ -138,6 +138,45 @@ def audit(lane, stage, mode):
     )
 
 
+def recovery_scope(state, step_one):
+    if (
+        step_one["endpoint"] != state["endpoint"]
+        or step_one["instances"] != state["instances"]
+    ):
+        raise ValueError("The step-one custody receipt belongs to a different run")
+    assets_by_step = state["milestones"]
+    verified = max(
+        (
+            int(step)
+            for step, asset in assets_by_step.items()
+            if asset["private_native"]
+        ),
+        default=0,
+    )
+    linked = max(
+        (
+            int(step)
+            for step, asset in assets_by_step.items()
+            if asset["private_control_pointer_sha256"]
+            and len(asset["private_owner_sha256"]) == 2
+            and asset["private_files_linked"] == [24, 24]
+        ),
+        default=0,
+    )
+    return dict(
+        last_observed_on_host_native_update=state["recoverable_update"],
+        highest_private_native_update_with_all_shards_linked=linked,
+        highest_private_native_update_fully_read_back=verified,
+        step_one_on_host_evidence_utc=step_one["checked_on_hosts_utc"],
+        step_one_tag=step_one["tag"],
+        step_one_pointer_sha256=step_one["active_pointer_sha256"],
+        step_one_private_control_receipt=str(o / "small/native-1-custody-scope.json"),
+        step_one_off_fleet_shards_verified=step_one["off_fleet_step1_shards_verified"],
+        step_one_post_cutoff_storage_grant=step_one["post_cutoff_step1_storage_grant"],
+        fresh_start_if_no_verified_native_survives=step_one["sft_fresh_start"],
+    )
+
+
 def poll(lane):
     loc = folder(lane)
     p = maybe(loc / "progress.json")
@@ -170,6 +209,10 @@ def poll(lane):
         milestones=v,
         cutoff=p["scheduled_end"],
     )
+    if lane == "small":
+        step_one = maybe(o / lane / "native-1-custody-scope.json")
+        if step_one:
+            out["recovery_after_lease"] = recovery_scope(out, step_one)
     for path, key in (
         (o / lane / "idle.json", "verified_idle_since"),
         (o / lane / "released.json", "released_at"),
@@ -332,6 +375,14 @@ def cutoff(label):
                 else "; no release proven"
             )
         )
+        if (scope := s.get("recovery_after_lease")) is not None:
+            compact.append(
+                f"200M last on-host native {scope['last_observed_on_host_native_update']}; "
+                f"highest complete private links {scope['highest_private_native_update_with_all_shards_linked']}, "
+                f"highest independently read-back private native {scope['highest_private_native_update_fully_read_back']}. "
+                "Step 1 has organizer controls and no confirmed post-cutoff shard storage. "
+                f"Fresh-start 200M SFT fallback {scope['fresh_start_if_no_verified_native_survives']['fingerprint']} restores zero RL updates."
+            )
     send(
         "cutoff-" + label,
         "Richmond 31B "
