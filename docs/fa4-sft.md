@@ -39,8 +39,11 @@ as Apertus. Install the `fa4` and `fused-loss` extras for CUDA posttraining.
   sparse tiles and a 1,024-token window. Global attention uses FlexAttention's
   Triton backend with 128 × 128 sparse tiles. The pinned CuTeDSL backend
   rejects 512-wide Q/K/V on SM90. Each backend must match a bounded FP32
-  reference, including GQA gradients, before use. If both probes fail, SFT
-  stops at preflight. Stage reports record the choice and failed probe for
+  reference, including GQA gradients, before use. For 512-wide global layers
+  the trainer also probes a Triton forward with a tiled grouped-GEMM backward
+  when the native Triton gradient fails that check. This backward processes
+  one document at a time in bounded query tiles and accumulates K/V gradients
+  in FP32. Preflight stops if every candidate fails. Stage reports record the choice and failed probes for
   each geometry. [12B IT checkpoint](https://huggingface.co/google/gemma-4-12B-it/tree/43c9d014b231474fa7212dbb48a762566c2b255d)
   · [31B IT checkpoint](https://huggingface.co/google/gemma-4-31B-it/tree/842da3794eaa0b77d5f08bae87a17459d91ff475)
 

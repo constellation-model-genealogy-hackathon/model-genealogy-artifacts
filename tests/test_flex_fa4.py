@@ -62,6 +62,52 @@ def test_synthetic_long_target_has_32768_labels_and_a_prompt():
         assert sum(len(row["input_ids"]) for row in rows) == 65536
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 CUDA grouped GEMMs")
+@pytest.mark.parametrize("fused_weights", [False, True])
+def test_gemma_global_tiled_backward_matches_independent_documents(fused_weights):
+    from genealogy_artifacts.gemma_global_attention import packed_global_bmm_backward
+
+    device = torch.device("cuda")
+    lengths = (1029, 17)
+    bounds = (0, lengths[0], sum(lengths))
+    heads, kv_heads, width = 4, 2, 512
+    generator = torch.Generator(device=device).manual_seed(1730)
+
+    def sample(n):
+        return torch.randn(
+            1,
+            n,
+            bounds[-1],
+            width,
+            dtype=torch.bfloat16,
+            device=device,
+            generator=generator,
+        )
+
+    q = (sample(heads) * width**-0.5).requires_grad_()
+    k, v = (sample(kv_heads).requires_grad_() for _ in range(2))
+    dy = sample(heads) * width**-0.5
+    mask = packed_block_mask(bounds, device, (128, 128))
+    packed = packed_global_bmm_backward(q, k, v, mask, 1.0, fused_weights=fused_weights)
+    actual = torch.autograd.grad(packed, (q, k, v), dy)
+    separate = []
+    for left, right in zip(bounds[:-1], bounds[1:], strict=True):
+        keys, values = (
+            x[:, :, left:right].float().repeat_interleave(heads // kv_heads, dim=1)
+            for x in (k, v)
+        )
+        scores = q[:, :, left:right].float() @ keys.transpose(-1, -2)
+        causal = torch.ones(
+            right - left, right - left, dtype=torch.bool, device=device
+        ).tril()
+        separate.append(scores.masked_fill(~causal, -torch.inf).softmax(-1) @ values)
+    reference = torch.cat(separate, dim=2)
+    expected = torch.autograd.grad(reference, (q, k, v), dy.float())
+    torch.testing.assert_close(packed.float(), reference, atol=0.025, rtol=0.025)
+    for observed, target in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed, target, atol=0.012, rtol=0.04)
+
+
 @pytest.mark.parametrize("preselect", [False, True])
 def test_collate_keeps_positions_and_assistant_labels(monkeypatch, preselect):
     monkeypatch.setattr(

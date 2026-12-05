@@ -1,9 +1,14 @@
 """Policy sampling with exact token IDs and masks for policy updates."""
 
+import hashlib
 import json
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
+from threading import Lock, local
+from time import perf_counter
 
 import requests
 import torch
@@ -30,6 +35,8 @@ class Trajectory:
     recent: list = field(default_factory=list)
     stop_reason: str | None = None
     tools: dict = field(default_factory=dict)
+    invalid_actions: int = 0
+    native_envelope_actions: int = 0
 
 
 def padded(rows, pad_id, device, *, left=False):
@@ -76,6 +83,8 @@ def sample(
     *,
     synced_gpus=None,
     stops=None,
+    share_prefill=False,
+    custom_generate=None,
 ):
     ids, attention = padded(prompts, tokenizer.pad_token_id, model.device, left=True)
     stops = stops if stops is not None else eos_ids(model, tokenizer)
@@ -87,6 +96,25 @@ def sample(
     with torch.autocast(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
+        kwargs = {}
+        if share_prefill and min(map(len, prompts)) > 1:
+            unique = {}
+            indices = [unique.setdefault(tuple(row), len(unique)) for row in prompts]
+            if len(unique) < len(prompts):
+                prefix, mask = padded(
+                    unique, tokenizer.pad_token_id, model.device, left=True
+                )
+                mask = mask[:, :-1]
+                positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 0)
+                cache = model(
+                    input_ids=prefix[:, :-1],
+                    attention_mask=mask,
+                    position_ids=positions,
+                    logits_to_keep=1,
+                    use_cache=True,
+                ).past_key_values
+                cache.batch_select_indices(torch.tensor(indices, device=model.device))
+                kwargs["past_key_values"] = cache
         output = model.generate(
             ids,
             attention_mask=attention,
@@ -98,7 +126,9 @@ def sample(
             repetition_penalty=1.0,
             num_beams=1,
             return_dict_in_generate=False,
+            custom_generate=custom_generate,
             **sampling,
+            **kwargs,
         )[:, ids.shape[1] :].tolist()
     return trim_responses(output, stops)
 
@@ -179,14 +209,16 @@ def environment_contracts(datasets, recorded=None):
         for source in datasets.values():
             if source["kind"] != "envscaler":
                 continue
-            url = source["url"]
-            if url not in workers:
-                workers[url] = request_worker(client, {"timeout": 15, **source}, "info")
-            if (
-                "worker_sha256" in source
-                and identity(workers[url]) != source["worker_sha256"]
-            ):
-                raise ValueError(f"EnvScaler worker fingerprint mismatch for {url}")
+            for url in (source["url"], *source.get("replica_urls", ())):
+                if url not in workers:
+                    workers[url] = request_worker(
+                        client, {"timeout": 15, **source, "url": url}, "info"
+                    )
+                if (
+                    "worker_sha256" in source
+                    and identity(workers[url]) != source["worker_sha256"]
+                ):
+                    raise ValueError(f"EnvScaler worker fingerprint mismatch for {url}")
     return workers
 
 
@@ -210,9 +242,13 @@ def initial_trajectory(task, tokenizer, client, stack, seed):
     return Trajectory(task, tokens, [False] * len(tokens), session=session)
 
 
-def observation_tokens(tokenizer, text, max_tokens, stops, previous):
+def observation_text(tokenizer, text, max_tokens):
     content = tokenizer.encode(text, add_special_tokens=False)
-    content = tokenizer.decode(content[:max_tokens], skip_special_tokens=True)
+    return tokenizer.decode(content[:max_tokens], skip_special_tokens=True)
+
+
+def observation_tokens(tokenizer, text, max_tokens, stops, previous):
+    content = observation_text(tokenizer, text, max_tokens)
     sample = [{"role": "user", "content": "."}, {"role": "assistant", "content": "."}]
     completed = chat_ids(tokenizer, sample)
     marker = max((i for i, token in enumerate(completed) if token in stops), default=-1)
@@ -232,8 +268,92 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
     return closing + through[len(prefix) :]
 
 
+class GemmaToolAction:
+    """Decode one complete released Gemma tool-call envelope."""
+
+    def __init__(self, tokenizer, *, native_feedback=False):
+        self.tokenizer = tokenizer
+        self.native_feedback = native_feedback
+        self.open, self.close = tokenizer.convert_tokens_to_ids(
+            ["<|tool_call>", "<tool_call|>"]
+        )
+        if not tokenizer.response_template or self.open == self.close:
+            raise ValueError(
+                "Gemma native actions require the released response template"
+            )
+
+    def __call__(self, generated, stops):
+        ids = (
+            generated[:-1]
+            if generated[-1] in stops and generated[-1] != self.close
+            else generated
+        )
+        if ids.count(self.open) != 1 or ids.count(self.close) != 1:
+            raise ValueError("Expected one complete Gemma tool-call envelope")
+        raw = self.tokenizer.decode(ids, skip_special_tokens=False).strip()
+        if not (raw.startswith("<|tool_call>") and raw.endswith("<tool_call|>")):
+            raise ValueError("Expected an isolated Gemma tool call")
+        parsed = self.tokenizer.parse_response(raw, prefix="")
+        if not isinstance(parsed, dict):
+            raise ValueError("Malformed Gemma response")
+        calls = parsed.get("tool_calls", [])
+        if (
+            not isinstance(calls, list)
+            or len(calls) != 1
+            or not isinstance(calls[0], dict)
+            or parsed.get("content")
+            or calls[0].get("type") != "function"
+        ):
+            raise ValueError("Expected a single Gemma function call")
+        action = calls[0].get("function", {})
+        if (
+            not isinstance(action, dict)
+            or not isinstance(action.get("name"), str)
+            or not isinstance(action.get("arguments"), dict)
+        ):
+            raise ValueError("Invalid Gemma function arguments")
+        return {"name": action["name"], "arguments": action["arguments"]}
+
+    def observation(self, name, text, max_tokens, previous):
+        content = observation_text(self.tokenizer, text, max_tokens)
+        call = {"type": "function", "function": {"name": name, "arguments": {}}}
+        messages = [
+            {"role": "user", "content": "."},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "name": name, "content": content},
+        ]
+        rendered = chat_ids(self.tokenizer, messages, generate=True)
+        suffix = rendered[rendered.index(self.close) + 1 :]
+        opening = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
+        if not suffix or suffix[0] != opening:
+            raise ValueError("Gemma's template did not open a native tool response")
+        return suffix[1:] if previous == opening else suffix
+
+
+def json_action(text):
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I)
+    action = json.loads(fenced[1] if fenced else text)
+    if (
+        not isinstance(action, dict)
+        or not isinstance(action.get("name"), str)
+        or not isinstance(action.get("arguments"), dict)
+    ):
+        raise ValueError("Expected an action object")
+    return action
+
+
 def stop_or_advance(
-    trajectory, tokenizer, client, generated, truncated, turn, context, stops
+    trajectory,
+    tokenizer,
+    client,
+    generated,
+    truncated,
+    turn,
+    context,
+    stops,
+    *,
+    native_parser=None,
+    apertus_delimiters=None,
 ):
     trajectory.tokens.extend(generated)
     trajectory.mask.extend([True] * len(generated))
@@ -244,18 +364,34 @@ def stop_or_advance(
         trajectory.reward = trajectory.task.score(text)
         return True
     agent = trajectory.task.agent
+    action = None
+    native = False
     try:
-        fenced = re.fullmatch(
-            r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
-        )
-        action = json.loads(fenced[1] if fenced else text)
-        if (
-            not isinstance(action, dict)
-            or not isinstance(action.get("name"), str)
-            or not isinstance(action.get("arguments"), dict)
-        ):
-            raise ValueError("Expected an action object")
+        if apertus_delimiters and generated and generated[0] == apertus_delimiters[0]:
+            boundary = generated.index(apertus_delimiters[1])
+            tail = generated[boundary + 1 :]
+            if tail and tail[-1] in stops:
+                tail = tail[:-1]
+            if any(token in apertus_delimiters for token in tail):
+                raise ValueError(
+                    "Expected one closed Apertus thought before the action"
+                )
+            action = json_action(tokenizer.decode(tail, skip_special_tokens=False))
+            trajectory.native_envelope_actions += 1
+        else:
+            action = json_action(text)
     except ValueError:
+        action = None
+        if native_parser is not None:
+            try:
+                action = native_parser(generated, stops)
+            except (ValueError, KeyError, TypeError):
+                pass
+            else:
+                native = True
+                trajectory.native_envelope_actions += 1
+    if action is None:
+        trajectory.invalid_actions += 1
         result = {
             "done": False,
             "observation": "Invalid action. Emit a single JSON object.",
@@ -270,12 +406,12 @@ def stop_or_advance(
     if turn >= agent["max_turns"]:
         trajectory.truncated = True
         return True
-    continuation = observation_tokens(
-        tokenizer,
-        str(result["observation"]),
-        agent["max_observation_tokens"],
-        stops,
-        generated[-1],
+    text = str(result["observation"])
+    limit = agent["max_observation_tokens"]
+    continuation = (
+        native_parser.observation(action["name"], text, limit, generated[-1])
+        if native and native_parser.native_feedback
+        else observation_tokens(tokenizer, text, limit, stops, generated[-1])
     )
     if len(trajectory.tokens) + len(continuation) >= context:
         trajectory.truncated = True
@@ -291,8 +427,219 @@ def rollout_batches(tasks, spec):
         width = spec["rollout_batch_size"]
         if agentic:
             width = min(width, spec.get("agent_rollout_batch_size", 4))
+            width = spec.get("rollout_session_batch_size", width)
+            if indices and spec.get("rollout_refill_sessions"):
+                yield indices
+                continue
         for start in range(0, len(indices), width):
             yield indices[start : start + width]
+
+
+def generation_groups(active, context, max_tokens, width):
+    groups = {}
+    for item in active:
+        cap = min(max_tokens, context - len(item.tokens))
+        groups.setdefault(cap, []).append(item)
+    for cap, items in groups.items():
+        for start in range(0, len(items), width):
+            yield cap, items[start : start + width]
+
+
+class WorkerConnections:
+    """Reuse a native HTTP connection per executor thread across episodes and turns."""
+
+    def __init__(self, lifetime):
+        self.lifetime = lifetime
+        self.threads = local()
+        self.lock = Lock()
+
+    def post(self, *args, **kwargs):
+        if not hasattr(self.threads, "client"):
+            client = requests.Session()
+            client.trust_env = False
+            with self.lock:
+                self.lifetime.callback(client.close)
+            self.threads.client = client
+        return self.threads.client.post(*args, **kwargs)
+
+
+def dispatch_responses(sampler, generate, group, accept, timings):
+    """Dispatch each row once, including EOS rows emitted during graph replay."""
+    sent = set()
+
+    def dispatch(index, response):
+        if index in sent:
+            raise RuntimeError("A generated row was dispatched twice")
+        sent.add(index)
+        accept(index, response)
+
+    sampler.on_response = dispatch
+    try:
+        samples = generate()
+        if len(samples) != len(group):
+            raise ValueError("Expected one response per active episode")
+        if timings is not None:
+            timings["early_tool_dispatches"] = timings.get(
+                "early_tool_dispatches", 0
+            ) + len(sent)
+        for index, response in enumerate(samples):
+            if index not in sent:
+                dispatch(index, response)
+    finally:
+        sampler.on_response = None
+
+
+def pipelined_turn(sampler, generate, group, advance, pool, timings):
+    """Start independent native turns as their EOS rows finish decoding."""
+    pending = {}
+
+    def accept(index, response):
+        pending[index] = pool.submit(advance, (group[index], response))
+
+    try:
+        dispatch_responses(sampler, generate, group, accept, timings)
+    finally:
+        start = perf_counter()
+        wait(pending.values())
+        if timings is not None:
+            timings["environment_phase_seconds"] += perf_counter() - start
+    return [pending[index].result() for index in range(len(group))]
+
+
+@dataclass
+class PendingResponse:
+    trajectory: Trajectory
+    turn: int = 1
+    tokens: list = field(default_factory=list)
+
+    def remaining(self, context, max_tokens):
+        return min(max_tokens, context - len(self.trajectory.tokens)) - len(self.tokens)
+
+
+def interleave_responses(
+    batch,
+    sampler,
+    generate,
+    advance,
+    pool,
+    timings,
+    *,
+    quantum,
+    width,
+    context,
+    max_tokens,
+    refill=None,
+    slice_to_shortest=False,
+):
+    """Share decode slots between long actions and other native episodes."""
+    ready = [PendingResponse(item) for item in batch]
+    pending = {}
+
+    try:
+        while ready or pending:
+            if not ready:
+                start = perf_counter()
+                wait(pending, return_when=FIRST_COMPLETED)
+                if timings is not None:
+                    timings["environment_phase_seconds"] += perf_counter() - start
+            for future, state in tuple(pending.items()):
+                if future.done():
+                    del pending[future]
+                    outcome = future.result()
+                    if state is None:
+                        ready.append(PendingResponse(outcome))
+                    elif not outcome:
+                        ready.append(state)
+                    elif refill is not None:
+                        new = refill()
+                        if new is not None:
+                            pending[new] = None
+            if not ready:
+                continue
+
+            limit = quantum if len(ready) + len(pending) > 1 else max_tokens
+            if slice_to_shortest:
+                group, ready = ready[:width], ready[width:]
+                cap = min(limit, *(s.remaining(context, max_tokens) for s in group))
+            else:
+                cap = min(limit, ready[0].remaining(context, max_tokens))
+                group, waiting = [], []
+                for state in ready:
+                    if (
+                        len(group) < width
+                        and min(limit, state.remaining(context, max_tokens)) == cap
+                    ):
+                        group.append(state)
+                    else:
+                        waiting.append(state)
+                ready = waiting
+
+            def sample_group():
+                prompts = [state.trajectory.tokens + state.tokens for state in group]
+                if getattr(sampler, "lookup_backend", None) != "batched":
+                    return generate(prompts, cap)
+                # A resumed slice already contains policy-generated history.
+                # A fresh tool observation starts the repetition check over.
+                sampler.resuming_lookup = all(
+                    len(state.tokens) >= 128 for state in group
+                )
+                try:
+                    return generate(prompts, cap)
+                finally:
+                    sampler.resuming_lookup = False
+
+            def accept(index, response):
+                state = group[index]
+                tokens, capped = response
+                allowance = state.remaining(context, max_tokens)
+                if not tokens or len(tokens) > cap or (capped and len(tokens) != cap):
+                    raise ValueError("Decoder returned an invalid response slice")
+                state.tokens.extend(tokens)
+                if capped and len(tokens) < allowance:
+                    ready.append(state)
+                    return
+                # The worker owns this action and session until its reply arrives.
+                future = pool.submit(
+                    advance, state.trajectory, state.tokens, capped, state.turn
+                )
+                pending[future] = state
+                state.turn += 1
+                state.tokens = []
+
+            dispatch_responses(sampler, sample_group, group, accept, timings)
+    finally:
+        # The caller closes every native session on exit, including on exceptions.
+        wait(pending)
+
+
+def check_response_quantum(model):
+    # Restarting generate mid-response changes processors conditioned on the
+    # initial prompt length (e.g. min_new_tokens or a forced last token).
+    # Accept only model generation settings whose semantics survive a split.
+    from transformers import GenerationConfig
+
+    allowed = {
+        "bos_token_id",
+        "pad_token_id",
+        "eos_token_id",
+        "do_sample",
+        "temperature",
+        "top_k",
+        "top_p",
+        "suppress_tokens",
+        "transformers_version",
+        "_from_model_config",
+    }
+    defaults = GenerationConfig().to_dict()
+    unsupported = sorted(
+        k
+        for k, v in model.generation_config.to_dict().items()
+        if k not in allowed and v != defaults.get(k)
+    )
+    if unsupported:
+        raise ValueError(
+            f"Response slicing is unqualified for generation settings {unsupported}"
+        )
 
 
 def rollout(
@@ -304,6 +651,10 @@ def rollout(
     temperature,
     seed,
     group_size=1,
+    episode_offset=0,
+    episode_indices=None,
+    timings=None,
+    check_cancelled=None,
     sampler=None,
     adapter=None,
 ):
@@ -314,56 +665,200 @@ def rollout(
     stops = adapter.stops if adapter else eos_ids(model, tokenizer)
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
+    action_format = spec.get("rollout_action_format", "json")
+    if action_format == "apertus_closed_thought_json":
+        if model.config.model_type != "apertus1p5_text" or adapter is not None:
+            raise ValueError("Closed-thought actions require an Apertus text policy")
+        delimiters = tuple(
+            tokenizer.convert_tokens_to_ids(token)
+            for token in ("<|inner_prefix|>", "<|inner_suffix|>")
+        )
+        advance = partial(stop_or_advance, apertus_delimiters=delimiters)
+    if action_format in ("gemma_native_or_json", "gemma_native_dialogue"):
+        from .posttrain_weights import GEMMA_TEXT
+
+        if model.config.model_type not in GEMMA_TEXT or adapter is not None:
+            raise ValueError("Gemma native actions require a Gemma text policy")
+        parser = GemmaToolAction(
+            tokenizer, native_feedback=action_format == "gemma_native_dialogue"
+        )
+        advance = partial(stop_or_advance, native_parser=parser)
     context = spec["context"]
+    quantum = spec.get("rollout_response_quantum")
+    if quantum is not None:
+        check_response_quantum(model)
+
+    def generate_rows(prompts, cap):
+        if check_cancelled is not None:
+            check_cancelled()
+        return sampler(model, tokenizer, prompts, cap, temperature)
+
     result = [None] * len(tasks)
-    with requests.Session() as client:
+    if episode_indices is None:
+        episode_indices = range(episode_offset, episode_offset + len(tasks))
+    if len(episode_indices) != len(tasks):
+        raise ValueError("Expected one global rollout index per task")
+    parallel = spec.get("rollout_backend") in {
+        "replicated_envscaler",
+        "expert_parallel_envscaler",
+        "tensor_parallel_envscaler",
+    }
+    pipelined = (
+        parallel and getattr(sampler, "pipeline_tools", False) and len(tasks) > 1
+    )
+    with ExitStack() as lifetime:
+        client = lifetime.enter_context(requests.Session())
         client.trust_env = False
+        shared_pool = None
+        if pipelined:
+            client = WorkerConnections(lifetime.enter_context(ExitStack()))
+            shared_pool = lifetime.enter_context(ThreadPoolExecutor(min(len(tasks), 8)))
         for indices in rollout_batches(tasks, spec):
             with ExitStack() as stack:
-                batch = [
-                    initialize(
-                        tasks[i], tokenizer, client, stack, seed + i // group_size
+                pool = shared_pool
+                if pool is None and parallel and len(indices) > 1:
+                    pool = stack.enter_context(ThreadPoolExecutor(min(len(indices), 8)))
+
+                def ordered(function, values):
+                    start = perf_counter()
+                    try:
+                        if pool is None:
+                            return [function(value) for value in values]
+                        futures = [pool.submit(function, value) for value in values]
+                        wait(futures)
+                        return [future.result() for future in futures]
+                    finally:
+                        if timings is not None:
+                            timings["environment_phase_seconds"] += (
+                                perf_counter() - start
+                            )
+
+                # Each remote session may advance on a different thread from the
+                # preceding turn. Only one operation per episode is ever in flight.
+                episode_stacks = {i: ExitStack() for i in indices}
+                stack.callback(
+                    ordered, lambda item: item.close(), episode_stacks.values()
+                )
+                refilling = bool(
+                    tasks[indices[0]].agent and spec.get("rollout_refill_sessions")
+                )
+                frontier = (
+                    spec["rollout_session_batch_size"] if refilling else len(indices)
+                )
+                remaining = iter(indices[frontier:])
+                clients = {}
+
+                def begin(i):
+                    local = client
+                    if pool and not pipelined:
+                        local = episode_stacks[i].enter_context(requests.Session())
+                        local.trust_env = False
+                    item = initialize(
+                        tasks[i],
+                        tokenizer,
+                        local,
+                        episode_stacks[i],
+                        seed + episode_indices[i] // group_size,
                     )
-                    for i in indices
-                ]
-                if any(not 0 < len(item.tokens) < context for item in batch):
-                    raise ValueError(
-                        "A rollout prompt leaves no room within the configured context"
-                    )
-                for i, trajectory in zip(indices, batch, strict=True):
-                    result[i] = trajectory
+                    if not 0 < len(item.tokens) < context:
+                        raise ValueError(
+                            "A rollout prompt leaves no room within "
+                            "the configured context"
+                        )
+                    clients[id(item)] = local, episode_stacks[i]
+                    result[i] = item
+                    return item
+
+                batch = ordered(begin, indices[:frontier])
+
+                def refill():
+                    index = next(remaining, None)
+                    return pool.submit(begin, index) if index is not None else None
+
+                def advance_episode(item, tokens, capped, turn):
+                    try:
+                        local, session_stack = clients[id(item)]
+                        ended = advance(
+                            item,
+                            tokenizer,
+                            local,
+                            tokens,
+                            capped,
+                            turn,
+                            context,
+                            stops,
+                        )
+                        if ended and refilling:
+                            session_stack.close()
+                        return ended
+                    except requests.HTTPError as error:
+                        fingerprint = hashlib.sha256(item.task.key.encode()).hexdigest()
+                        status = error.response.status_code
+                        raise RuntimeError(
+                            f"Native turn {turn} returned HTTP {status} "
+                            f"for task SHA-256 {fingerprint}"
+                        ) from error
+
                 active = batch
+                decode_width = spec["rollout_batch_size"]
+                if tasks[indices[0]].agent:
+                    decode_width = min(
+                        decode_width, spec.get("agent_rollout_batch_size", 4)
+                    )
+                if (
+                    quantum is not None
+                    and tasks[indices[0]].agent
+                    and (len(batch) > 1 or refilling)
+                ):
+                    if pool is None or not getattr(sampler, "pipeline_tools", False):
+                        raise ValueError(
+                            "Response slicing requires a pipelined native sampler"
+                        )
+                    interleave_responses(
+                        batch,
+                        sampler,
+                        generate_rows,
+                        advance_episode,
+                        pool,
+                        timings,
+                        quantum=quantum,
+                        width=decode_width,
+                        context=context,
+                        max_tokens=max_new_tokens,
+                        refill=refill if refilling else None,
+                        slice_to_shortest=spec.get("rollout_slice_to_shortest", False),
+                    )
+                    continue
                 turn = 0
                 while active:
                     turn += 1
-                    groups = {}
-                    for item in active:
-                        cap = min(max_new_tokens, context - len(item.tokens))
-                        groups.setdefault(cap, []).append(item)
+                    groups = generation_groups(
+                        active, context, max_new_tokens, decode_width
+                    )
                     active = []
-                    for cap, group in groups.items():
-                        samples = sampler(
-                            model,
-                            tokenizer,
-                            [item.tokens for item in group],
-                            cap,
-                            temperature,
-                        )
+                    for cap, group in groups:
+
+                        def generate():
+                            return generate_rows([item.tokens for item in group], cap)
+
+                        def advance_one(pair):
+                            item, (tokens, truncated) = pair
+                            return advance_episode(item, tokens, truncated, turn)
+
+                        if pool is not None and getattr(
+                            sampler, "pipeline_tools", False
+                        ):
+                            done = pipelined_turn(
+                                sampler, generate, group, advance_one, pool, timings
+                            )
+                        else:
+                            done = ordered(
+                                advance_one, zip(group, generate(), strict=True)
+                            )
                         active.extend(
                             item
-                            for item, (tokens, truncated) in zip(
-                                group, samples, strict=True
-                            )
-                            if not advance(
-                                item,
-                                tokenizer,
-                                client,
-                                tokens,
-                                truncated,
-                                turn,
-                                context,
-                                stops,
-                            )
+                            for item, ended in zip(group, done, strict=True)
+                            if not ended
                         )
     if any(not 0 <= item.reward <= 1 for item in result):
         raise ValueError("Verifier rewards must be finite numbers in [0, 1]")

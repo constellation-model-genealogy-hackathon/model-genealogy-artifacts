@@ -1,0 +1,111 @@
+{
+  "scope": "DeepSpeed ZeRO-3 with BF16 reduced Gemma models and FP32 CPUAdam on one CPU host",
+  "physical_h100_updates": 0,
+  "comparisons": [
+    {
+      "model_type": "gemma4_text",
+      "ranks": 8,
+      "logical_hosts": 2,
+      "ranks_per_logical_host": 4,
+      "rounds_per_update": [
+        6,
+        6,
+        6
+      ],
+      "max_gradient_weight_or_optimizer_tensor_relative_l2_per_update": [
+        2.276667156680756e-08,
+        4.36310269602274e-07,
+        3.5280523800882807e-07
+      ],
+      "max_old_action_logp_error": 0,
+      "interhost_fp32_bytes_per_rank_over_three_updates": 4811328,
+      "comparison_sha256": "a0376b2f4ee90ec14ed8a823bf3c17634788455df43575e7ce6d184eb51a80b5"
+    },
+    {
+      "model_type": "gemma4_unified_text",
+      "ranks": 8,
+      "logical_hosts": 2,
+      "ranks_per_logical_host": 4,
+      "rounds_per_update": [
+        6,
+        6,
+        6
+      ],
+      "max_gradient_weight_or_optimizer_tensor_relative_l2_per_update": [
+        2.276667156680756e-08,
+        4.36310269602274e-07,
+        3.5280523800882807e-07
+      ],
+      "max_old_action_logp_error": 0,
+      "interhost_fp32_bytes_per_rank_over_three_updates": 4811328,
+      "comparison_sha256": "a0376b2f4ee90ec14ed8a823bf3c17634788455df43575e7ce6d184eb51a80b5"
+    },
+    {
+      "model_type": "gemma4_text",
+      "ranks": 16,
+      "logical_hosts": 2,
+      "ranks_per_logical_host": 8,
+      "rounds_per_update": [
+        3,
+        3,
+        3
+      ],
+      "max_gradient_weight_or_optimizer_tensor_relative_l2_per_update": [
+        6.45896404804913e-08,
+        3.85961959006991e-08,
+        3.018935129669212e-08
+      ],
+      "max_old_action_logp_error": 0,
+      "interhost_fp32_bytes_per_rank_over_three_updates": 1202832,
+      "comparison_sha256": "73fc198a0f4bc33e3882b2901a454c71e1fd85ac91b9a81a032b2ef7b6428fa4"
+    },
+    {
+      "model_type": "gemma4_unified_text",
+      "ranks": 16,
+      "logical_hosts": 2,
+      "ranks_per_logical_host": 8,
+      "rounds_per_update": [
+        3,
+        3,
+        3
+      ],
+      "max_gradient_weight_or_optimizer_tensor_relative_l2_per_update": [
+        6.45896404804913e-08,
+        3.85961959006991e-08,
+        3.018935129669212e-08
+      ],
+      "max_old_action_logp_error": 0,
+      "interhost_fp32_bytes_per_rank_over_three_updates": 1202832,
+      "comparison_sha256": "73fc198a0f4bc33e3882b2901a454c71e1fd85ac91b9a81a032b2ef7b6428fa4"
+    }
+  ],
+  "released_31b_logical_payload": {
+    "parameters": 30697345280,
+    "gradient_bytes_per_scoring_round": [
+      {
+        "hosts": 2,
+        "gpus_per_host": 8,
+        "flat_bf16_per_rank": 30697345280,
+        "hierarchical_fp32_per_rank": 7674336320
+      },
+      {
+        "hosts": 4,
+        "gpus_per_host": 8,
+        "flat_bf16_per_rank": 46046017920,
+        "hierarchical_fp32_per_rank": 11511504480
+      },
+      {
+        "hosts": 7,
+        "gpus_per_host": 8,
+        "flat_bf16_per_rank": 52624026240,
+        "hierarchical_fp32_per_rank": 13156006560
+      },
+      {
+        "hosts": 8,
+        "gpus_per_host": 8,
+        "flat_bf16_per_rank": 53720354240,
+        "hierarchical_fp32_per_rank": 13430088560
+      }
+    ]
+  }
+}

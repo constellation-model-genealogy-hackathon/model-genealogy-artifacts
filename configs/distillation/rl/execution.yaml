@@ -1,0 +1,82 @@
+# Execution settings for newly bound EnvScaler continuations.
+apertus-8b:
+  agent_micro_batch_size: 8
+  rollout_batch_size: 32
+  agent_rollout_batch_size: 32
+  logprob_backend: packed
+  rollout_backend: replicated_envscaler
+  rollout_decode: cuda_graph
+gemma-12b:
+  agent_micro_batch_size: 8
+  rollout_batch_size: 32
+  agent_rollout_batch_size: 32
+  logprob_backend: packed
+  rollout_backend: replicated_envscaler
+  rollout_decode: cuda_graph_pipelined
+  rollout_group_shard_size: 2
+  rollout_sliding_attention: grouped
+  rollout_session_batch_size: 64
+  score_pack_tokens: 32768
+  rollout_response_quantum: 256
+  rollout_prompt_lookup_tokens: 32
+  rollout_prefix_batches: 2
+  rollout_bucket_prefill: true
+  rollout_lookup_backend: batched
+  rollout_lookup_rows: 3
+gemma-31b:
+  agent_micro_batch_size: 4
+  rollout_batch_size: 16
+  agent_rollout_batch_size: 16
+  logprob_backend: packed
+  rollout_backend: tensor_parallel_envscaler
+  rollout_decode: cuda_graph_pipelined
+  rollout_tensor_parallel_size: 2
+  rollout_hierarchical_weights: true
+  rollout_group_shard_size: 2
+  rollout_sliding_attention: grouped
+  rollout_session_batch_size: 16
+  score_weight_cache_bytes: 8589934592
+  score_best_fit: true
+  score_pack_tokens: 32768
+  zero3_cpu_parameter_shards: true
+  compile_policy_loss: true
+llama-70b:
+  agent_micro_batch_size: 4
+  rollout_batch_size: 16
+  agent_rollout_batch_size: 16
+  logprob_backend: packed
+  compile_policy_loss: true
+  rollout_backend: tensor_parallel_envscaler
+  rollout_decode: cuda_graph_pipelined
+  score_best_fit: true
+  score_pack_tokens: 16384
+  rollout_session_batch_size: 32
+  rollout_tensor_parallel_size: 4
+  rollout_group_shard_size: 2
+gpt-oss-20b:
+  agent_micro_batch_size: 4
+  rollout_batch_size: 16
+  agent_rollout_batch_size: 16
+  logprob_backend: packed
+  compile_policy_loss: true
+  rollout_backend: replicated_envscaler
+  rollout_decode: cuda_graph_pipelined
+  score_best_fit: true
+  score_pack_tokens: 16384
+  rollout_session_batch_size: 32
+  zero3_cpu_parameter_shards: true
+  rollout_group_shard_size: 2
+  score_weight_cache_bytes: 34359738368
+gpt-oss-120b:
+  agent_micro_batch_size: 4
+  rollout_batch_size: 16
+  agent_rollout_batch_size: 16
+  logprob_backend: packed
+  compile_policy_loss: true
+  rollout_backend: expert_parallel_envscaler
+  rollout_decode: cuda_graph_pipelined
+  score_best_fit: true
+  score_pack_tokens: 16384
+  rollout_session_batch_size: 32
+  rollout_expert_parallel_size: 4
+  rollout_group_shard_size: 2

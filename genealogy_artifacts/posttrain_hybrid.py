@@ -58,6 +58,10 @@ def verify_layout(engine, predicted):
             or any(p.ds_tensor.dtype != torch.bfloat16 for p in params)
         ):
             raise ValueError("ZeRO-3 optimizer dtypes differ from preflight")
+        if optimizer.offload_param and any(
+            p.ds_tensor.device.type != "cpu" for p in params
+        ):
+            raise ValueError("ZeRO-3 CPU parameter shards did not remain on the host")
         actual.append(
             {
                 "parameters": [
@@ -70,6 +74,58 @@ def verify_layout(engine, predicted):
         )
     if actual != predicted or optimizer.gradient_accumulation_dtype != torch.float32:
         raise ValueError("DeepSpeed subgroup layout differs from preflight")
+
+
+def share_cpu_gradients(engine):
+    """Bind CPU AdamW gradients to the exact ZeRO FP32 accumulation slices."""
+    optimizer = engine.optimizer
+    accum = optimizer.grad_partitions_flat_buffer
+    if (
+        not optimizer.deepspeed_adam_offload
+        or optimizer.swap_optimizer
+        or optimizer.partial_offload != 1.0
+        or optimizer.optimizer.state
+        or set(optimizer.grad_partitions_flat_buffers) != {torch.float32}
+        or accum.device.type != "cpu"
+    ):
+        raise ValueError(
+            "Shared gradients require fresh CPU AdamW and FP32 accumulation"
+        )
+    # Compare the actual ZeRO addresses and Adam offsets before installing a
+    # single alias. The two views must agree even for padded rank partitions.
+    partitions = optimizer._DeepSpeedZeroOptimizer_Stage3__param_id_to_grad_partition
+    groups = []
+    start = 0
+    for i, (params, master) in enumerate(
+        zip(optimizer.fp16_groups, optimizer.fp32_partitioned_groups_flat, strict=True)
+    ):
+        view = accum.narrow(0, start, master.numel())
+        offset = 0
+        for param in params:
+            count = param.partition_numel()
+            target = view.narrow(0, offset, count)
+            position = optimizer.grad_position[optimizer.get_param_id(param)]
+            actual = partitions[param.ds_id]
+            if list(position) != [i, offset, count] or (
+                actual.shape != target.shape or actual.data_ptr() != target.data_ptr()
+            ):
+                raise ValueError("CPU Adam and ZeRO gradient ranges differ")
+            offset += count
+        if (
+            offset != master.numel()
+            or master.device.type != "cpu"
+            or master.grad.dtype != view.dtype
+        ):
+            raise ValueError("Unexpected CPU Adam gradient subgroup")
+        groups.append((master, view))
+        start += offset
+    if start != accum.numel():
+        raise ValueError("CPU Adam subgroups do not cover the ZeRO gradient buffer")
+    for master, view in groups:
+        master.grad = view
+    # CPU Adam creates its moments on the first step. Return the discarded
+    # pinned subgroup blocks to the OS before allocating those moments.
+    torch._C._host_emptyCache()
 
 
 def set_lr(engine, lr):

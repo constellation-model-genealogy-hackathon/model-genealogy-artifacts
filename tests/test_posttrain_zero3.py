@@ -1195,6 +1195,85 @@ def test_120b_gpu_transients_include_full_precision_reduction():
     assert transient >= 6 * largest + 4 * expert_elements
 
 
+def test_scoring_collective_prefetch_is_opt_in_and_reserves_workspace():
+    from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
+
+    from genealogy_artifacts.posttrain_zero3 import engine_config, gpu_transient_bytes
+
+    stage = {"max_grad_norm": 1.0, "lr": 1e-5, "weight_decay": 0.0}
+    baseline = DeepSpeedZeroConfig(**engine_config(stage, 16)["zero_optimization"])
+    stage.update(zero3_cpu_parameter_shards=True, zero3_overlap_comm=True)
+    pipelined = DeepSpeedZeroConfig(**engine_config(stage, 16)["zero_optimization"])
+    assert not baseline.overlap_comm and baseline.prefetch_bucket_size == 0
+    assert pipelined.overlap_comm and pipelined.prefetch_bucket_size == 50_000_000
+    assert pipelined.offload_param.pin_memory
+    with torch.device("meta"):
+        head = torch.nn.Linear(3072, 32_768, bias=False)
+    original = gpu_transient_bytes(head, 16, baseline.reduce_bucket_size)
+    overlap = gpu_transient_bytes(
+        head,
+        16,
+        pipelined.reduce_bucket_size,
+        prefetch_elements=pipelined.prefetch_bucket_size,
+    )
+    assert overlap[0] == original[0]
+    assert overlap[1] - original[1] >= 4 * (head.weight.numel() + 50_000_000)
+
+
+def test_scalar_timing_fixture_reserves_live_state_and_production_reserves_writes(
+    tiny_gpt_oss, tmp_path, monkeypatch
+):
+    from genealogy_artifacts import posttrain_zero3 as zero
+
+    mesh = SimpleNamespace(
+        world=1,
+        local_world=1,
+        host_count=1,
+        host_index=0,
+        node_local_output=False,
+        shard_root=lambda path: path,
+        root=lambda f: f(),
+        all=lambda f: f(),
+        host_gather=lambda x: [x],
+        gather_hosts=lambda x: [x],
+        on_hosts=lambda f: f(),
+    )
+    config = {
+        "zero_optimization": {
+            "offload_optimizer": {"ratio": 1},
+            "sub_group_size": 1000000,
+            "reduce_bucket_size": 256,
+        }
+    }
+    host = {"usable_host_headroom_bytes": 2**40, "scratch_available_bytes": 2**40}
+    monkeypatch.setattr(zero, "host_resources", lambda path: host)
+    monkeypatch.setattr(zero, "device_resources", lambda: {"free_bytes": 2**40})
+    monkeypatch.setattr(zero, "gpu_topology", lambda devices: {"GPU0": {}})
+    source, _ = tiny_gpt_oss
+    args = (source, config, tmp_path, mesh)
+    options = {"async_rl": True, "needs_restore": False, "committed_bytes": 0}
+    layout, production = zero.preflight(*args, **options)
+    host["scratch_available_bytes"] = 0
+    same_layout, timing = zero.preflight(*args, **options, writes_checkpoints=False)
+    total = sum(group["elements"] for group in layout)
+    assert same_layout == layout
+    assert timing["scratch_bytes_required"] == 0
+    assert (
+        timing["host_bytes_required"] == production["host_bytes_required"] - 12 * total
+    )
+    assert (
+        timing["gpu_bytes_required_per_rank"]
+        == production["gpu_bytes_required_per_rank"]
+    )
+    with pytest.raises(ValueError, match="Insufficient free scratch"):
+        zero.preflight(*args, **options)
+    with pytest.raises(ValueError, match="checkpoint workspace"):
+        zero.preflight(*args, **options, extra_exports=1, writes_checkpoints=False)
+    host["usable_host_headroom_bytes"] = timing["host_bytes_required"] - 1
+    with pytest.raises(ValueError, match="Insufficient host"):
+        zero.preflight(*args, **options, writes_checkpoints=False)
+
+
 def test_checkpoint_receipt_rejects_same_size_swap(tmp_path):
     from genealogy_artifacts.posttrain_zero3 import (
         checkpoint_receipt,
@@ -1317,3 +1396,325 @@ def test_sft_cache_and_uncached_reject_split_overlap(tiny_gpt_oss, tmp_path, kin
         prepare_cache(recipe, tmp_path / "cache")
     with pytest.raises(ValueError, match="Supervised train/evaluation overlap"):
         load_sources(recipe, load_tokenizer(path), "2026-11-30")
+
+
+@pytest.mark.skipif(
+    not os.getenv("POSTTRAIN_ZERO3_CUDA"), reason="opt-in CUDA integration"
+)
+@pytest.mark.parametrize(
+    "family,placement,cpu_shards",
+    [
+        ("apertus", "cpu", False),
+        ("gpt_oss", "cpu_shared_grad", False),
+        pytest.param("apertus", "cpu", True, id="apertus-cpu-shards"),
+    ],
+)
+def test_apertus_async_rl_checkpoint_resume(
+    tiny_gpt_oss, tmp_path, family, placement, cpu_shards
+):
+    """Hold rank writes through the next update, interrupt, then compare exact state."""
+    import yaml
+    from transformers import Apertus1p5TextConfig, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_gpt_oss[0])
+    base = tmp_path / "apertus"
+    tokenizer.save_pretrained(base)
+    config = Apertus1p5TextConfig(
+        vocab_size=16,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=16384,
+        bos_token_id=3,
+        pad_token_id=1,
+        eos_token_id=2,
+    )
+    AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(base)
+    if family == "gpt_oss":
+        base = tiny_gpt_oss[0]
+    data = tmp_path / "data.jsonl"
+    data.write_text(json.dumps({"prompt": "one", "answer": "two"}) + "\n")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "seed": 23,
+                "model": {"checkpoint": str(base)},
+                "datasets": {"math": {"kind": "dapo_math", "path": str(data)}},
+                "stages": [
+                    {
+                        "name": "grpo",
+                        "kind": "rl",
+                        "mix": {"math": 1.0},
+                        "steps": 2,
+                        "batch_size": 2,
+                        "samples_per_prompt": 2,
+                        "micro_batch_size": 1,
+                        "lr": 0.002,
+                        "context": 16,
+                        "max_new_tokens": 4,
+                        "export_at": [1],
+                        "checkpoint_every": 1,
+                    }
+                ],
+            }
+        )
+    )
+    hook = tmp_path / "hook.py"
+    hook.write_text("""
+import json, os, sys, threading
+from pathlib import Path
+from genealogy_artifacts import posttrain_zero3 as z
+from genealogy_artifacts.posttrain import main
+from genealogy_artifacts.posttrain_rollouts import Trajectory
+
+mode = os.environ["CHECKPOINT_TEST"]
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+started = threading.Event()
+advanced = threading.Event()
+def trajectories(self, model, tokenizer, tasks, stage, **kwargs):
+    mask = [False, False, True, True]
+    return [Trajectory(task, [3, 5, 5 + i % 2, 2], mask.copy(), float(i % 2))
+            for i, task in enumerate(tasks)]
+if os.environ.get("TEST_BORROWED") == "yes":
+    native_rollout = trajectories
+    def trajectories(*args, **kwargs):
+        if started.is_set():
+            advanced.set()
+        return native_rollout(*args, **kwargs)
+z.CollectiveRollouts.rollout = trajectories
+native_write = z.SnapshotEngine.write
+def write(snapshot):
+    assert threading.current_thread() is not threading.main_thread()
+    started.set()
+    assert advanced.wait(60), "writer blocked the subsequent rollout or update"
+    return native_write(snapshot)
+original_update = z.update
+updates = 0
+def update(*args):
+    global updates
+    if updates and os.environ.get("TEST_BORROWED") != "yes":
+        assert started.wait(30)
+        assert json.loads((out / "resume-zero3.json").read_text())["step"] == 0
+        assert not (out / "intermediate-checkpoints/grpo/step-000001").exists()
+    result = original_update(*args)
+    updates += 1
+    if updates == 2:
+        advanced.set()
+    return result
+save = z.save_checkpoint
+def checkpoint(*args, **kw):
+    if mode == "sync":
+        kw["pending"] = None
+    if mode == "interrupt" and args[3]["step"] == 2:
+        assert (out / "intermediate-checkpoints/grpo/step-000001").is_dir()
+        assert json.loads((out / "resume-zero3.json").read_text())["step"] == 1
+        raise RuntimeError("interrupt after async publication")
+    return save(*args, **kw)
+z.save_checkpoint = checkpoint
+if mode == "interrupt":
+    z.SnapshotEngine.write = write
+    z.update = update
+if mode == "sync":
+    export = z.export
+    def synchronous(*args, **kw):
+        kw.pop("pending", None)
+        return export(*args, **kw)
+    z.export = synchronous
+main()
+""")
+    world = int(os.environ["POSTTRAIN_ZERO3_CUDA"])
+    launch = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc-per-node={world}",
+        str(hook),
+        str(recipe),
+        "--backend",
+        "zero3",
+    ]
+    sync, resumed = tmp_path / "sync", tmp_path / "async"
+    for mode, directory, extra in [
+        ("sync", sync, []),
+        ("interrupt", resumed, ["--optimizer-placement", placement]),
+        ("resume", resumed, ["--resume", "--optimizer-placement", placement]),
+    ]:
+        if mode == "interrupt" and cpu_shards:
+            document = yaml.safe_load(recipe.read_text())
+            document["stages"][0]["zero3_cpu_parameter_shards"] = True
+            recipe.write_text(yaml.safe_dump(document))
+        run = subprocess.run(
+            [*launch, "--out", str(directory), *extra],
+            env={
+                **os.environ,
+                "CHECKPOINT_TEST": mode,
+                "TEST_BORROWED": "yes" if placement == "cpu_shared_grad" else "no",
+            },
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if mode == "interrupt":
+            assert (
+                run.returncode and "interrupt after async publication" in run.stderr
+            ), run.stdout[-1500:] + run.stderr[-6000:]
+        else:
+            assert run.returncode == 0, run.stdout[-1500:] + run.stderr[-6000:]
+    for model in ["intermediate-checkpoints/grpo/step-000001", "grpo"]:
+        expected = AutoModelForCausalLM.from_pretrained(sync / model)
+        actual = AutoModelForCausalLM.from_pretrained(resumed / model)
+        torch.testing.assert_close(
+            expected.state_dict(), actual.state_dict(), rtol=0, atol=0
+        )
+
+    def shards(run):
+        state = json.loads((run / "resume-zero3.json").read_text())
+        return run / "zero-shards" / state["tag"]
+
+    for name in sorted(shards(sync).glob("*optim_states.pt")):
+
+        def optimizer(file):
+            state = torch.load(file, map_location="cpu", weights_only=False)[
+                "optimizer_state_dict"
+            ]
+            state["loss_scaler"] = vars(state["loss_scaler"])
+            state["zero_stage"] = state["zero_stage"].value
+            return state
+
+        torch.testing.assert_close(
+            optimizer(name), optimizer(shards(resumed) / name.name), rtol=0, atol=0
+        )
+    for rank in range(world):
+        name = f"rng-{rank}.pt"
+        expected = torch.load(shards(sync) / name)
+        actual = torch.load(shards(resumed) / name)
+        assert actual.keys() == expected.keys()
+        for key in ("python", "numpy"):
+            assert actual[key] == expected[key]
+        for key in ("torch", "cuda"):
+            assert torch.equal(actual[key], expected[key])
+
+
+def _expert_rollout_rank(rank, world, model_path, rendezvous):
+    from datetime import timedelta
+
+    import deepspeed
+    import torch.distributed as dist
+    from transformers import AutoTokenizer
+
+    from genealogy_artifacts.posttrain_expert_rollout import ModelParallelSampler
+    from genealogy_artifacts.posttrain_graph_decode import GraphSampler
+    from genealogy_artifacts.posttrain_weights import load_sharded
+    from genealogy_artifacts.posttrain_zero3 import (
+        Mesh,
+        engine_config,
+        gathered_rollout,
+        rollout_weight_context,
+    )
+
+    os.environ.update(
+        RANK=str(rank),
+        WORLD_SIZE=str(world),
+        LOCAL_RANK=str(rank),
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT="29500",
+    )
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(minutes=4),
+        device_id=torch.device("cuda", rank),
+    )
+    try:
+        mesh = Mesh()
+        cfg = engine_config(
+            {"lr": 0.002, "weight_decay": 0.0, "max_grad_norm": 1.0}, world
+        )
+        model = load_sharded(model_path, cfg, mesh=mesh, activation_checkpointing=False)
+        engine, _, _, _ = deepspeed.initialize(model=model, config=cfg)
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        stage = {
+            "rollout_backend": "expert_parallel_envscaler",
+            "rollout_decode": "cuda_graph_pipelined",
+        }
+        inputs = torch.tensor([[3, 4, 6, 5], [5, 6, 3, 4]], device=model.device)
+        prompts = [[3, 5, 6], [3, 6, 5, 4], [3, 5, 6]]
+        shards = [p for name, p in model.named_parameters() if ".mlp.experts." in name]
+        for _ in range(2):
+            model.eval()
+            with torch.no_grad(), gathered_rollout(engine):
+                reference = model(input_ids=inputs, use_cache=False).logits.clone()
+                greedy = GraphSampler([2])(model, tokenizer, prompts, 19, 0)
+            mesh.all(lambda: _assert_zero_placeholders(shards))
+            with rollout_weight_context(engine, mesh, stage):
+                actual = model(input_ids=inputs, use_cache=False).logits
+                torch.testing.assert_close(actual, reference, atol=0.003, rtol=0.025)
+                assert all(p.data_ptr() == p.ds_tensor.data_ptr() for p in shards)
+                sampler = ModelParallelSampler(mesh, [2], stage)
+                torch.manual_seed(147 + rank)
+                if rank:
+                    sampler.participate(model, tokenizer)
+                else:
+                    try:
+                        assert sampler(model, tokenizer, prompts, 19, 0) == greedy
+                        sampled = sampler(model, tokenizer, prompts[:2], 12, 0.8)
+                        assert all(tokens for tokens, _ in sampled)
+                    finally:
+                        mesh.broadcast(None)
+                assert sampler.metrics["decode_graph_captures"] > 0
+            mesh.all(lambda: _assert_zero_placeholders(shards))
+            model.train()
+            before = [p.ds_tensor.clone() for p in shards]
+            task = Task("expert-routing", [3, 4])
+            item = Trajectory(task, [3, 4, 5, 6], [False, False, True, True])
+            from genealogy_artifacts.posttrain_updates import rl_objective
+
+            objective, _ = rl_objective(
+                model,
+                tokenizer,
+                dict(logprob_backend="selected", temperature=0.8, clip_ratio=0.2),
+                [(item, 1.0)],
+                None,
+                forward=engine,
+            )
+            engine.backward(objective)
+            engine.step()
+            assert 0 < engine.get_global_grad_norm() < float("inf")
+            updated = torch.tensor(
+                any(
+                    not torch.equal(p.ds_tensor, old)
+                    for p, old in zip(shards, before, strict=True)
+                ),
+                device=model.device,
+            )
+            dist.all_reduce(updated, op=dist.ReduceOp.MAX)
+            assert updated.item()
+    finally:
+        dist.destroy_process_group()
+
+
+def _assert_zero_placeholders(shards):
+    assert all(p.numel() == 0 for p in shards)
+
+
+@pytest.mark.skipif(
+    os.getenv("POSTTRAIN_ZERO3_CUDA") != "2", reason="requires two CUDA GPUs"
+)
+def test_expert_parallel_graph_replay_and_grpo_on_live_zero_shards(
+    tiny_gpt_oss, tmp_path
+):
+    path, _ = tiny_gpt_oss
+    torch.multiprocessing.spawn(
+        _expert_rollout_rank,
+        args=(2, path, (tmp_path / "ep-rendezvous").as_uri()),
+        nprocs=2,
+    )

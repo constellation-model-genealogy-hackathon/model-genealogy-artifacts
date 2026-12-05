@@ -116,7 +116,10 @@ def packed_block_mask(boundaries, device, block_size, *, pin_memory=False, windo
             allowed = allowed & (key > query - window)
         return allowed
 
-    return BlockMask((total, total), *parts[:-1], block_size, causal_document_mask)
+    mask = BlockMask((total, total), *parts[:-1], block_size, causal_document_mask)
+    mask.pack_boundaries = tuple(map(int, boundaries))
+    mask.pack_window = window
+    return mask
 
 
 @cache
@@ -159,7 +162,9 @@ def compiled_fa4(backend="FLASH", *, probe=False):
 
 
 @cache
-def probe_gemma_layer(device, heads, kv_heads, width, window):
+def probe_gemma_layer(
+    device, heads, kv_heads, width, window, *, fused_global_backward=False
+):
     """Select a packed training kernel on this rank, including GQA backward."""
     import torch
 
@@ -205,11 +210,28 @@ def probe_gemma_layer(device, heads, kv_heads, width, window):
         ref = scores.softmax(-1) @ values
         refs = torch.autograd.grad(ref, (q, k, v), grad.float())
         failures = {}
-        for backend in ("FLASH", "TRITON"):
+        backends = ("FLASH", "TRITON")
+        if width == 512 and window is None:
+            if fused_global_backward:
+                backends += ("TRITON_FUSED_BMM_BACKWARD",)
+            backends += ("TRITON_BMM_BACKWARD",)
+        for backend in backends:
             try:
-                result = compiled_fa4(backend, probe=True)(
-                    q, k, v, mask, 1.0, heads != kv_heads, False
-                )
+                if backend in {"TRITON_FUSED_BMM_BACKWARD", "TRITON_BMM_BACKWARD"}:
+                    from .gemma_global_attention import packed_global_bmm_backward
+
+                    result = packed_global_bmm_backward(
+                        q,
+                        k,
+                        v,
+                        mask,
+                        1.0,
+                        fused_weights=backend == "TRITON_FUSED_BMM_BACKWARD",
+                    )
+                else:
+                    result = compiled_fa4(backend, probe=True)(
+                        q, k, v, mask, 1.0, heads != kv_heads, False
+                    )
                 grads = torch.autograd.grad(result, (q, k, v), grad)
                 torch.testing.assert_close(result.float(), ref, atol=0.025, rtol=0.025)
                 for actual, expected in zip(grads, refs, strict=True):
@@ -274,6 +296,23 @@ def flex_fa4_forward(
     if not isinstance(attention_mask, BlockMask):
         raise ValueError("flex_fa4 requires a packed BlockMask")
     backend = getattr(module, "_packed_backend", "FLASH")
+    if backend in {"TRITON_FUSED_BMM_BACKWARD", "TRITON_BMM_BACKWARD"}:
+        from .gemma_global_attention import packed_global_bmm_backward
+
+        if s_aux is not None or query.shape[-1] != 512:
+            raise ValueError("The tiled backward requires a 512-wide global Gemma head")
+        with torch.autograd.profiler.record_function(
+            "distill.gemma_global_bmm_backward"
+        ):
+            output = packed_global_bmm_backward(
+                query,
+                key,
+                value,
+                attention_mask,
+                scaling,
+                fused_weights=backend == "TRITON_FUSED_BMM_BACKWARD",
+            )
+        return output.transpose(1, 2).contiguous(), None
     scope = (
         "distill.flex_fa4_attention"
         if backend == "FLASH"

@@ -240,20 +240,92 @@ def construct_sharded_model(config):
     return family._from_config(config, dtype=torch.bfloat16, attn_implementation="sdpa")
 
 
-def load_sharded(path, config_dict, *, mesh, activation_checkpointing):
+@torch.no_grad()
+def load_replicated_partitions(model, files):
+    """Copy each rank's contiguous ZeRO slice from its host's verified checkpoint."""
+    import torch.distributed as dist
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    for parameter, names in layout(model, files):
+        if not isinstance(parameter, torch.nn.Parameter):
+            parameter.copy_(
+                read_parameter(files, names, parameter.shape, parameter.dtype)
+            )
+            continue
+        group = parameter.ds_process_group
+        rank, world = dist.get_rank(group), dist.get_world_size(group)
+        width = (parameter.ds_numel + world - 1) // world
+        partition = parameter.ds_tensor
+        if (
+            parameter.ds_status != ZeroParamStatus.NOT_AVAILABLE
+            or parameter.ds_secondary_tensor is not None
+            or partition is None
+            or partition.shape != (width,)
+            or partition.dtype != torch.bfloat16
+            or parameter.dtype != partition.dtype
+        ):
+            raise ValueError(f"Unexpected ZeRO-3 initializer partition for {names}")
+        source = read_parameter(files, names, parameter.ds_shape).view(-1)
+        start = rank * width
+        count = min(width, max(0, source.numel() - start))
+        partition[:count].copy_(source[start : start + count])
+        partition[count:].zero_()
+
+
+def replicated_initializer_identity(path, mesh):
+    """Hash each local copy once, concurrently, and agree on the run contract."""
+    local = mesh.on_hosts(base_identity, path)
+    expected = mesh.broadcast(local if mesh.rank == 0 else None)
+
+    def verify():
+        if local != expected:
+            raise ValueError(
+                f"Replicated initializer differs on host {mesh.host_index}"
+            )
+
+    mesh.on_hosts(verify)
+    return expected
+
+
+@torch.no_grad()
+def load_apertus_evaluation_parent(path, device):
+    """Restore the pinned parent in a separate BF16 SDPA evaluator."""
+    if read_config(path).model_type != "apertus1p5_text":
+        raise ValueError("Deferred parent evaluation requires an Apertus text policy")
+    model = Apertus1p5TextForCausalLM.from_pretrained(
+        path, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa"
+    )
+    return model.requires_grad_(False).to(device).eval()
+
+
+def load_sharded(
+    path, config_dict, *, mesh, activation_checkpointing, replicated=False
+):
     import deepspeed
     from deepspeed.runtime.zero.partition_parameters import DeepSpeedTensorOverride
     from transformers.initialization import no_init_weights
     from transformers.modeling_utils import set_zero3_state
 
-    config = read_config(path)
-    files = TensorFiles(path, config)
+    config = mesh.root(read_config, path)
+    files = mesh.root(TensorFiles, path, config)
+    init = deepspeed.zero.Init
+    if replicated:
+        files.path = Path(path)
+
+        class ReplicatedCheckpointInit(deepspeed.zero.Init):
+            def _zero_init_param(self, param):
+                # Every partition is filled from the verified checkpoint before
+                # forward. Broadcasting the temporary constructor values is redundant.
+                self._convert_to_deepspeed_param(param)
+                param.partition()
+
+        init = ReplicatedCheckpointInit
     config.transformers_weights = None
     # Import the decorated GPT-OSS classes before ZeRO patches module constructors.
     # Preserve explicit FP32 tensors, including the YaRN rotary frequencies.
     with (
         no_init_weights(),
-        deepspeed.zero.Init(
+        init(
             config_dict_or_path=config_dict,
             tensor_overrides=[DeepSpeedTensorOverride.device],
         ),
@@ -269,34 +341,43 @@ def load_sharded(path, config_dict, *, mesh, activation_checkpointing):
         ):
             raise ValueError("Released Gemma text weights require tied embeddings")
         model.config.architectures = [type(model).__name__]
-    with torch.no_grad():
-        for parameter, names in layout(model, files):
-            if not isinstance(parameter, torch.nn.Parameter):
-                buffer = mesh.root(
-                    read_parameter, files, names, parameter.shape, parameter.dtype
-                )
-                parameter.copy_(buffer)
-                continue
-            value = None
-
-            def read_on_root():
-                nonlocal value
-                value = read_parameter(files, names, parameter.ds_shape)
-
-            mesh.root(read_on_root)
-            with deepspeed.zero.GatheredParameters(parameter, modifier_rank=0):
-                if mesh.rank == 0:
-                    parameter.copy_(value)
-            value = None
-    if (Path(path) / "generation_config.json").is_file():
-        model.generation_config = GenerationConfig.from_pretrained(
-            path, local_files_only=True
+    if replicated:
+        mesh.all(load_replicated_partitions, model, files)
+    else:
+        load_root_weights(model, files, mesh)
+    if mesh.root(lambda: (Path(path) / "generation_config.json").is_file()):
+        model.generation_config = mesh.root(
+            GenerationConfig.from_pretrained, path, local_files_only=True
         )
     if activation_checkpointing:
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
     return model
+
+
+@torch.no_grad()
+def load_root_weights(model, files, mesh):
+    import deepspeed
+
+    for parameter, names in layout(model, files):
+        if not isinstance(parameter, torch.nn.Parameter):
+            buffer = mesh.root(
+                read_parameter, files, names, parameter.shape, parameter.dtype
+            )
+            parameter.copy_(buffer)
+            continue
+        value = None
+
+        def read_on_root():
+            nonlocal value
+            value = read_parameter(files, names, parameter.ds_shape)
+
+        mesh.root(read_on_root)
+        with deepspeed.zero.GatheredParameters(parameter, modifier_rank=0):
+            if mesh.rank == 0:
+                parameter.copy_(value)
+        value = None
 
 
 def main():

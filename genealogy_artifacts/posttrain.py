@@ -553,6 +553,21 @@ def run_locked(recipe, path, *, resume, device, sft_cache=None):
     return report
 
 
+def validate_deferred_evaluation(recipe, backend):
+    if (
+        backend != "zero3"
+        or len(recipe.stages) != 1
+        or recipe.stages[0].get("rollout_backend") != "replicated_envscaler"
+        or not recipe.evaluations
+        or any(
+            recipe.datasets[name]["kind"] != "envscaler" for name in recipe.evaluations
+        )
+    ):
+        raise ValueError(
+            "Deferred evaluation requires one replicated ZeRO-3 EnvScaler continuation"
+        )
+
+
 def run(
     recipe,
     output,
@@ -562,7 +577,13 @@ def run(
     backend="single",
     optimizer_placement="cpu",
     sft_cache=None,
+    node_local_output=False,
+    defer_initial_evaluation=False,
 ):
+    if defer_initial_evaluation:
+        validate_deferred_evaluation(recipe, backend)
+    if node_local_output and backend != "zero3":
+        raise ValueError("Node-local shards require ZeRO-3")
     validate_backend(recipe, backend, optimizer_placement=optimizer_placement)
     if backend == "zero3":
         from .posttrain_zero3 import run_zero3
@@ -572,6 +593,8 @@ def run(
             output,
             resume=resume,
             device=str(device),
+            node_local_output=node_local_output,
+            defer_initial_evaluation=defer_initial_evaluation,
             optimizer_placement=optimizer_placement,
             sft_cache=sft_cache,
         )
@@ -593,17 +616,31 @@ def main():
     parser.add_argument("recipe", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--node-local-output",
+        action="store_true",
+        help="Write ZeRO shards on owning hosts and portable exports on rank zero",
+    )
+    parser.add_argument(
+        "--defer-initial-evaluation",
+        action="store_true",
+        help="Evaluate the immutable Apertus parent after the last optimizer update",
+    )
     parser.add_argument("--backend", choices=("single", "zero3"), default="single")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate", action="store_true")
     mode.add_argument("--prepare-sft-cache", type=Path, metavar="DIR")
     parser.add_argument("--sft-cache", type=Path, metavar="DIR")
     parser.add_argument(
-        "--optimizer-placement", choices=("cpu", "hybrid"), default="cpu"
+        "--optimizer-placement",
+        choices=("cpu", "cpu_shared_grad", "hybrid"),
+        default="cpu",
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     recipe = read_posttrain_recipe(args.recipe)
+    if args.defer_initial_evaluation:
+        validate_deferred_evaluation(recipe, args.backend)
     if args.prepare_sft_cache:
         if args.out or args.resume or args.sft_cache:
             parser.error("--prepare-sft-cache is a standalone offline mode")
@@ -628,6 +665,8 @@ def main():
             backend=args.backend,
             optimizer_placement=args.optimizer_placement,
             sft_cache=args.sft_cache,
+            node_local_output=args.node_local_output,
+            defer_initial_evaluation=args.defer_initial_evaluation,
         )
     else:
         parser.error("--out is required unless using --validate")
