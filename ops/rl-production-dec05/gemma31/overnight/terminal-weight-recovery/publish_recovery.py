@@ -45,6 +45,69 @@ def fetch(lane, name):
     return node(command, check=True, timeout=180).stdout
 
 
+def receive_private_controls(lane, proof):
+    # The Slurm stdout relay is line-oriented and slow for multi-megabyte maps.
+    # The original transfer node writes to the same private, content-bound prefix
+    # that must survive its return. The organizer independently checks both files.
+    prefix = "gemma-rl-dec05/" + proof["fingerprint"] + "/"
+    expected = {
+        "inventory.json": proof["inventory_sha256"],
+        "native-restore.json.gz": proof["mapping_sha256"],
+    }
+    if not store.api.bucket_info(store.bucket).private:
+        raise ValueError("Private reconstruction bucket is no longer private")
+    script = """
+from pathlib import Path
+import hashlib, json, sys
+from huggingface_hub import HfApi
+root=Path(sys.argv[1])/'work'
+target=sys.argv[2]
+checks=json.loads(sys.argv[3])
+api=HfApi()
+bucket='henryac/runstore-a782c1d4'
+assert api.whoami()['name']=='henryac' and api.bucket_info(bucket).private
+assert set(checks)=={'inventory.json','native-restore.json.gz'}
+added=[]
+found={v.path:v for v in api.get_bucket_paths_info(bucket,[target+k for k in checks])}
+for name,sha in checks.items():
+    p=root/name
+    assert hashlib.sha256(p.read_bytes()).hexdigest()==sha
+    key=target+name
+    if key not in found: added.append((str(p),key))
+    elif found[key].size!=p.stat().st_size: raise ValueError('Existing private custody object differs')
+if added: api.batch_bucket_files(bucket,add=added)
+"""
+    cmd = (
+        '"'
+        + PYTHON
+        + '" '
+        + shlex.join(["-c", script, lane, prefix, json.dumps(expected)])
+    )
+    result = node(cmd, check=False, timeout=240)
+    data = {}
+    if result.returncode:
+        # This path also works with an account granting DTN reads but no bucket writes.
+        for name in expected:
+            data[name] = node(
+                "cat " + shlex.quote(lane + "/work/" + name), check=True, timeout=900
+            ).stdout
+        store.checked_upload(
+            [
+                (raw, prefix + name)
+                for name, raw in data.items()
+                if sha(raw) == expected[name]
+            ]
+        )
+    for name, expected_sha in expected.items():
+        raw = store.bytes_at(prefix + name)
+        if sha(raw) != expected_sha:
+            raise ValueError(
+                "Private stored recovery control differs from producer " + name
+            )
+        data[name] = raw
+    return data["inventory.json"], data["native-restore.json.gz"]
+
+
 def status(lane):
     result = node(shlex.join(["python3", "-c", STATUS, lane]), check=True, timeout=50)
     return json.loads(result.stdout)
@@ -122,8 +185,7 @@ def publish_verified(lane, proof, qualified):
     ):
         raise ValueError("Independent terminal source slices disagree")
     save(local / "terminal-slices.json", spot)
-    raw_inv = fetch(lane, "inventory.json")
-    mapping = fetch(lane, "native-restore.json.gz")
+    raw_inv, mapping = receive_private_controls(lane, proof)
     inv = json.loads(raw_inv)
     original = json.loads(gzip.decompress(mapping))
     schema = {k: tuple(v) for k, v in read(D / "custody/31b-schema.json").items()}
@@ -158,8 +220,6 @@ def publish_verified(lane, proof, qualified):
     prefix = f"gemma-rl-dec05/{fp}/"
     store.checked_upload(
         [
-            (str(local / "inventory.json"), prefix + "inventory.json"),
-            (str(local / "native-restore.json.gz"), prefix + "native-restore.json.gz"),
             (str(local / "verified.json"), prefix + "reconstruction.json"),
             (str(local / "terminal-slices.json"), prefix + "terminal-slices.json"),
         ]
