@@ -111,6 +111,18 @@ def assets(lane):
                 if p.exists()
             ],
         )
+        if lane == "gpt" and n == 16:
+            verified_pointer = local / "evaluation-pointers/latest-verified.json"
+            if verified_pointer.exists():
+                phase = read(verified_pointer)
+                if (
+                    phase["original_pointer_sha256"] != controls["pointer_sha256"]
+                    or phase["tag"] != controls["tag"]
+                    or phase["owner_sha256"] != controls["owner_sha256"]
+                ):
+                    raise ValueError("Evaluation readback and native controls disagree")
+                out[str(n)]["verified_evaluation_pointer"] = phase
+                out[str(n)]["local_proofs"].append(str(verified_pointer))
     return out
 
 
@@ -260,6 +272,15 @@ def poll(lane):
                 f"objects and the restore manifest. {loc / ('private-native-' + step + '.json')}",
                 (PORTFOLIO,),
             )
+        if (phase := asset.get("verified_evaluation_pointer")) is not None:
+            send(
+                f"{lane}-{step}-eval-pointer-{phase['pointer_sha256']}",
+                f"400M step16 {phase['phase']} pointer {phase['pointer_sha256']} and both native owners "
+                f"passed private byte readback. Completed evaluations: {', '.join(phase['evaluations'])}. "
+                f"Use {phase['key']} with the original same-tag 48 shards. "
+                f"Receipt {proof / 'evaluation-pointers/latest-verified.json'}.",
+                (PORTFOLIO,),
+            )
     if "released_at" in out:
         return
     states = p.get("hosts", [])
@@ -382,6 +403,10 @@ def cutoff(label):
                 f"highest independently read-back private native {scope['highest_private_native_update_fully_read_back']}. "
                 "Step 1 has organizer controls and no confirmed post-cutoff shard storage. "
                 f"Fresh-start 200M SFT fallback {scope['fresh_start_if_no_verified_native_survives']['fingerprint']} restores zero RL updates."
+            )
+        if phase := s["milestones"]["16"].get("verified_evaluation_pointer"):
+            compact.append(
+                f"400M private step16 evaluation pointer {phase['pointer_sha256']} ({phase['phase']})"
             )
     send(
         "cutoff-" + label,

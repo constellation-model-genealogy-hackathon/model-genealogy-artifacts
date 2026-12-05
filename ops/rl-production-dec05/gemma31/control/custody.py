@@ -495,6 +495,15 @@ def capture(lane, step, source):
         save(pinned_report, dict(time=utc(), step=step, hosts=hosts))
     if not (folder(lane) / f"private-native-{step}.json").exists():
         start_async(lane, step, "archive")
+    if lane == "gpt" and step == 16:
+        from evaluation_custody import observe, flush
+
+        manifest = (
+            production_profile(lane) / "profile/workers/evaluation.json"
+        ).read_bytes()
+        observe(local, source, state, original, manifest)
+        if (local / "private-controls.json").is_file():
+            flush(local, manifest)
     if not native_report.exists():
         if fast_midpoint:
             # The producer can commit the portable control while the two native
@@ -709,6 +718,19 @@ def main():
                         and not (loc / f"portable-{actual}.json").exists()
                     ):
                         capture(a.lane, actual, source)
+                if (
+                    a.lane == "gpt"
+                    and (loc / "custody/16/evaluation-pointers").is_dir()
+                ):
+                    from evaluation_custody import flush
+
+                    flush(
+                        loc / "custody/16",
+                        (
+                            production_profile(a.lane)
+                            / "profile/workers/evaluation.json"
+                        ).read_bytes(),
+                    )
             except Exception as exc:
                 save(
                     loc / "custody-pending.json",
@@ -723,7 +745,31 @@ def main():
                 and not (loc / "portable-8.json").exists()
             ):
                 poll_seconds = 4
+            if (
+                a.lane == "gpt"
+                and (loc / "native-pinned-16.json").is_file()
+                and not (loc / "portable-16.json").is_file()
+            ):
+                poll_seconds = 4
             time.sleep(poll_seconds)
+        if a.lane == "gpt" and (loc / "custody/16/evaluation-pointers").is_dir():
+            from evaluation_custody import flush
+
+            manifest = (
+                production_profile(a.lane) / "profile/workers/evaluation.json"
+            ).read_bytes()
+            for attempt in range(3):
+                try:
+                    flush(loc / "custody/16", manifest)
+                    break
+                except Exception as exc:
+                    save(
+                        loc / "evaluation-pointer-pending.json",
+                        dict(time=utc(), exception=type(exc).__name__),
+                    )
+                    if attempt == 2:
+                        raise
+                    time.sleep(5)
 
 
 if __name__ == "__main__":
