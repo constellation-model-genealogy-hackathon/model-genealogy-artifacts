@@ -60,6 +60,12 @@ def receive_map(run, source, target, expected):
         path = cache / str(index)
         count = min(BLOCK, size - index * BLOCK)
         if (
+            target.is_file()
+            and target.stat().st_size == size
+            and digest(target.read_bytes()) == expected
+        ):
+            return None, True
+        if (
             path.is_file()
             and path.stat().st_size == count
             and digest(path.read_bytes()) == parts[index]
@@ -92,6 +98,14 @@ def receive_map(run, source, target, expected):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         received = list(pool.map(fetch, range(len(parts))))
+    if any(path is None for path, _ in received):
+        if target.stat().st_size != size or digest(target.read_bytes()) != expected:
+            raise ValueError("Installed private restore map changed during ranged read")
+        return dict(
+            **details,
+            existing_map=True,
+            reused_ranges=sum(used for _, used in received),
+        )
     temp = target.with_suffix(target.suffix + ".partial")
     full = hashlib.sha256()
     with temp.open("wb") as out:

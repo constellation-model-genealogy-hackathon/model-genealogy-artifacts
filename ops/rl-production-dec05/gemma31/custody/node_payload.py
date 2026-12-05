@@ -64,6 +64,7 @@ def midpoint_map(endpoint, step, source_sha):
         )
     return dict(
         sha256=hashlib.sha256(raw).hexdigest(),
+        bytes=len(raw),
         fingerprint=fp,
         tag=pointer["tag"],
         files=832,

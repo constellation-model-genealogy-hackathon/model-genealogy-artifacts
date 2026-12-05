@@ -77,7 +77,11 @@ def test_origin_pointer_and_original_headers_survive_map_transfer(
         tmp_path / "payloads" / name / ("8-map-" + pin) / "native-restore.json.gz"
     ).read_bytes()
     assert result == dict(
-        sha256=hashlib.sha256(data).hexdigest(), fingerprint=fp, tag=tag, files=832
+        sha256=hashlib.sha256(data).hexdigest(),
+        bytes=len(data),
+        fingerprint=fp,
+        tag=tag,
+        files=832,
     )
     contents = json.loads(gzip.decompress(data))
     assert (

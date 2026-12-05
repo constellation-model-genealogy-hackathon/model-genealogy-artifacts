@@ -360,15 +360,63 @@ def publish_portable(lane, step, receipt):
             original_map["files"],
         ) != (fp, json.loads(pointer)["tag"], 832):
             raise ValueError("Retained producer map identity changed")
-        with ThreadPoolExecutor(1) as worker:
-            weights = worker.submit(prepare, "prepare")
-            early_source = dest + "-map-" + digest + "/native-restore.json.gz"
-            map_info = receive_map(
-                lambda cmd, timeout: remote(lane, 0, cmd, timeout=timeout),
-                early_source,
-                local / "native-restore.json.gz",
-                original_map["sha256"],
+        early_source = dest + "-map-" + digest + "/native-restore.json.gz"
+
+        def keep_private_map():
+            sys.path.insert(0, str(R / "outputs/rl-deadline-dec05/private-native"))
+            from archive_objects import archive_file
+
+            key = (
+                f"rl-native-dec05/{name}/step-{step:03}/{original_map['tag']}/"
+                f"portable-controls/{original_map['sha256']}/native-restore.json.gz"
             )
+            linked = archive_file(
+                lambda cmd, **kw: proc(lane, 0, cmd, **kw),
+                PYTHON,
+                early_source,
+                key,
+                original_map,
+                commit_only=True,
+            )
+            data = store.bytes_at(key)
+            if (
+                len(data) != original_map["bytes"]
+                or sha(data) != original_map["sha256"]
+            ):
+                raise ValueError(
+                    "Private producer map readback differs from its source"
+                )
+            write_exact(local / "native-restore.json.gz", data)
+            save(
+                local / "private-producer-map.json",
+                dict(
+                    **linked,
+                    sha256=sha(data),
+                    endpoint=name,
+                    step=step,
+                    fingerprint=fp,
+                    source_pointer_sha256=digest,
+                    time=utc(),
+                ),
+            )
+
+        with ThreadPoolExecutor(2) as worker:
+            weights = worker.submit(prepare, "prepare")
+            safe_map = worker.submit(keep_private_map)
+            try:
+                map_info = receive_map(
+                    lambda cmd, timeout: remote(lane, 0, cmd, timeout=timeout),
+                    early_source,
+                    local / "native-restore.json.gz",
+                    original_map["sha256"],
+                )
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                safe_map.result()
+                map_info = dict(
+                    bytes=original_map["bytes"],
+                    sha256=original_map["sha256"],
+                    recovered_from_private_readback=True,
+                )
             save(
                 local / "producer-map-transfer.json",
                 dict(
@@ -382,6 +430,7 @@ def publish_portable(lane, step, receipt):
                 ),
             )
             weights.result()
+            safe_map.result()
     inventory_path = local / "inventory.json"
     inventory_source = dest + "/inventory.json"
     inventory_sha = (
