@@ -76,6 +76,7 @@ from .posttrain_updates import (
     token_logps,
 )
 from .posttrain_weights import (
+    GEMMA_TEXT,
     TensorWriter,
     checkpoint_tensors,
     construct_sharded_model,
@@ -560,7 +561,7 @@ def rollout_weight_context(engine, mesh, stage):
         )
         free = gathered_policy_free_bytes(
             required,
-            reclaim=engine.module.config.model_type == "gpt_oss",
+            reclaim=engine.module.config.model_type in {"gpt_oss", *GEMMA_TEXT},
             rank=mesh.rank,
         )
         if free < required:
@@ -759,12 +760,17 @@ class CollectiveRollouts:
         if self.mesh.rank == 0:
             return sft_metrics(tasks, loss.item(), tokens)
 
-    def evaluate_gpt_replicas(self, recipe, sources, phase):
-        """Greedy Harmony evaluation on resident replicas, with one real row per forward."""
+    def evaluate_resident_replicas(self, recipe, sources, phase):
+        """Run each held-out case on one resident greedy policy, preserving its ordinal."""
         mesh = self.mesh
         self.model.eval()
         stops = list(
-            dict.fromkeys([*self.adapter.stops, *eos_ids(self.model, self.tokenizer)])
+            dict.fromkeys(
+                [
+                    *(self.adapter.stops if self.adapter else []),
+                    *eos_ids(self.model, self.tokenizer),
+                ]
+            )
         )
         sampler = partial(
             sample, synced_gpus=False, stops=stops, prefill_chunk_size=128
@@ -870,16 +876,25 @@ class CollectiveRollouts:
             devices = [self.model.device] if self.model.device.type == "cuda" else []
             with torch.random.fork_rng(devices=devices), self.evaluation_weights():
                 if (
-                    self.model.config.model_type == "gpt_oss"
-                    and len(recipe.stages) == 1
-                    and recipe.stages[0].get("rollout_backend")
-                    == "replicated_envscaler"
+                    len(recipe.stages) == 1
+                    and (
+                        (
+                            self.model.config.model_type == "gpt_oss"
+                            and recipe.stages[0].get("rollout_backend")
+                            == "replicated_envscaler"
+                        )
+                        or (
+                            self.model.config.model_type in GEMMA_TEXT
+                            and recipe.stages[0].get("rollout_backend")
+                            == "tensor_parallel_envscaler"
+                        )
+                    )
                     and all(
                         recipe.datasets[k]["kind"] == "envscaler"
                         for k in recipe.evaluations
                     )
                 ):
-                    return self.evaluate_gpt_replicas(recipe, sources, phase)
+                    return self.evaluate_resident_replicas(recipe, sources, phase)
                 return self.serve(
                     partial(
                         evaluate_cases,
@@ -2095,9 +2110,10 @@ def run_locked(
         if mesh.root(read_config, recipe.model["checkpoint"]).model_type not in {
             "apertus1p5_text",
             "gpt_oss",
+            *GEMMA_TEXT,
         }:
             raise ValueError(
-                "Deferred parent evaluation requires an Apertus or GPT-OSS text policy"
+                "Deferred parent evaluation requires an Apertus, Gemma or GPT-OSS text policy"
             )
         contract["deferred_initial_evaluation"] = True
     if state is not None:
@@ -2361,6 +2377,19 @@ def run_locked(
             ):
                 evaluation_weights = partial(
                     rollout_weight_context, engine, mesh, stage
+                )
+            elif (
+                recipe.evaluations
+                and engine.module.config.model_type in GEMMA_TEXT
+                and stage.get("rollout_backend") == "tensor_parallel_envscaler"
+            ):
+                # Each greedy evaluator owns a complete policy and an independent
+                # case. Tensor-parallel decoding remains active for training.
+                evaluation_weights = partial(
+                    rollout_weight_context,
+                    engine,
+                    mesh,
+                    {"rollout_backend": "gathered_transformers"},
                 )
             sampler = CollectiveRollouts(
                 mesh, engine.module, tokenizer, template_date, evaluation_weights

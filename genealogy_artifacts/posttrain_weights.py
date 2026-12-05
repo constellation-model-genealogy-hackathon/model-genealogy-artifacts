@@ -290,7 +290,7 @@ def replicated_initializer_identity(path, mesh):
 @torch.no_grad()
 def load_frozen_evaluation_parent(path, device):
     config = read_config(path)
-    if config.model_type != "gpt_oss":
+    if config.model_type not in {"gpt_oss", *GEMMA_TEXT}:
         return load_apertus_evaluation_parent(path, device)
 
     # Read the selected BF16 export with the same name/shape/tie checks as ZeRO.
@@ -299,9 +299,23 @@ def load_frozen_evaluation_parent(path, device):
 
     with torch.device(device), no_init_weights():
         model = construct_sharded_model(config)
+    if config.model_type in GEMMA_TEXT:
+        model.tie_weights()
+        if (
+            model.get_input_embeddings().weight
+            is not model.get_output_embeddings().weight
+        ):
+            raise ValueError("Frozen Gemma parent requires tied embeddings")
     files = TensorFiles(path, config)
     for target, names in layout(model, files):
         target.copy_(read_parameter(files, names, target.shape, target.dtype))
+    if (
+        config.model_type in GEMMA_TEXT
+        and (Path(path) / "generation_config.json").is_file()
+    ):
+        model.generation_config = GenerationConfig.from_pretrained(
+            path, local_files_only=True
+        )
     return model.requires_grad_(False).eval()
 
 

@@ -302,9 +302,13 @@ def run(args):
         sys.argv.append("--node-local-output")
     if args.resume:
         sys.argv.append("--resume")
-    if args.defer_initial_evaluation and student not in {"apertus-8b", "gpt-oss-20b"}:
+    if args.defer_initial_evaluation and student not in {
+        "apertus-8b",
+        "gpt-oss-20b",
+        "gemma-31b",
+    }:
         raise ValueError(
-            "Deferred production evaluation supports Apertus and GPT-OSS 20B"
+            "Deferred production evaluation supports Apertus, GPT-OSS 20B and Gemma 31B"
         )
     if (
         student == "apertus-8b" or args.defer_initial_evaluation

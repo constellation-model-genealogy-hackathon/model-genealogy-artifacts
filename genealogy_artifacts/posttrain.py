@@ -567,14 +567,15 @@ def validate_deferred_evaluation(recipe, backend):
     if (
         backend != "zero3"
         or len(recipe.stages) != 1
-        or recipe.stages[0].get("rollout_backend") != "replicated_envscaler"
+        or recipe.stages[0].get("rollout_backend")
+        not in {"replicated_envscaler", "tensor_parallel_envscaler"}
         or not recipe.evaluations
         or any(
             recipe.datasets[name]["kind"] != "envscaler" for name in recipe.evaluations
         )
     ):
         raise ValueError(
-            "Deferred evaluation requires one replicated ZeRO-3 EnvScaler continuation"
+            "Deferred evaluation requires one native ZeRO-3 EnvScaler continuation"
         )
 
 
