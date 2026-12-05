@@ -669,7 +669,7 @@ def tick(lane):
                     ),
                 )
             result["phase"] = "trainer"
-            result["updates"] = states[0]["updates"]
+            result["updates"] = sorted(states[0]["updates"], key=lambda row: row["step"])
             result["committed_updates"] = states[0]["cursor"]
             result["durable_checkpoint_step"] = states[0]["cursor"]
             observed = [
@@ -690,7 +690,10 @@ def tick(lane):
                 )
                 result["through_adam_seconds_per_update"] = mean
                 result["projected_remaining_optimizer_seconds"] = (
-                    max(0, 16 - observed[-1]["step"]) * mean
+                    max(0, 16 - result["completed_optimizer_updates"]) * mean
+                )
+                result["projected_optimizer_seconds_from_durable_checkpoint"] = (
+                    max(0, 16 - result["durable_checkpoint_step"]) * mean
                 )
                 result["projection_excludes"] = [
                     "checkpoint writes",
