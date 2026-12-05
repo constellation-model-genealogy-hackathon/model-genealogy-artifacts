@@ -10,6 +10,7 @@ import shlex
 import time
 
 from controller import D, END, SPECS, folder, inventory, pair, read, remote, save, utc
+from runway import refresh as refresh_runway
 from report_events import PORTFOLIO, RICHMOND_CUSTODIAN, notify
 
 o = D / "overnight"
@@ -324,6 +325,10 @@ def main():
                         dict(utc=utc(), error=str(e)[-600:]),
                     )
             announce()
+            try:
+                refresh_runway()
+            except Exception as exc:
+                save(o / "runway-error.json", dict(utc=utc(), error=str(exc)[:400]))
             try:
                 verify_contraction()
             except Exception as e:
