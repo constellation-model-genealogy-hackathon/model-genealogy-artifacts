@@ -5,7 +5,7 @@ root=/srv/gemma31-rl
 cd "$root"
 exec 9>logs/stage.lock
 flock -n 9 || exit 75
-trap 'echo $? >logs/stage.exit' EXIT
+trap 'status=$?; printf "%s\n" "$status" >"$root/logs/stage.exit"; exit "$status"' EXIT
 (cd control/profile && sha256sum --quiet -c SHA256SUMS)
 python=/srv/distillation/trainer/.venv/bin/python
 "$python" control/select_trainer.py >logs/select-trainer.log 2>&1

@@ -567,7 +567,13 @@ def tick(lane):
                     log="stage.log",
                 )
                 save(loc / f"stage-{rank}.json", dict(utc=utc()))
-        if all(h["stage"] for h in states):
+        if all(
+            h["stage"]
+            and h["units"]["stage"].get("ActiveState") == "active"
+            and h["units"]["stage"].get("SubState") == "exited"
+            and h["units"]["stage"].get("ExecMainStatus") == "0"
+            for h in states
+        ):
             for rank, h in enumerate(states):
                 assert h["verified_parent"]["fingerprint"] == spec["fingerprint"]
                 assert len(h["workers"]["workers"]) == 5
