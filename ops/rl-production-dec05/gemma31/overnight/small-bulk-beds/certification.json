@@ -1,0 +1,16 @@
+{
+  "method": "bulk_reserve_beds",
+  "old_pins": [
+    "2cead3435e7567e6f8aedebde62002aef3d0165882f13efb142038943cdbc023",
+    "a9a5c9e35542eca48e9f201bec14010083dfac4b4fe5bf25096aa888e9d2ecf8"
+  ],
+  "candidate_pin": "be6aab6ead02b8a0d62627a7b41b7b3010c5b2502dd1143bd01fc25a00408f06",
+  "environment_sha256": "8e01cffbaad6f6e5d95f9bfe18f0f9158c113fd951d8cbf990dc1cf34ab09d3d",
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "original_errors": 200,
+  "matching_native_responses": 300,
+  "corrected_calls": 100,
+  "matched_terminal_rewards": 50,
+  "prior_qualification_sha256": "acfdd7c2ff3cd6bc384f49693a27c7a859adfaefaa2f979a918f7c884ba8ab47"
+}

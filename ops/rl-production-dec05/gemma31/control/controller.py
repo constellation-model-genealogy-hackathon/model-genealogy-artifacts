@@ -48,6 +48,16 @@ def folder(lane):
 
 
 def production_profile(lane):
+    bulk = folder(lane) / "bulk-worker-selected.json"
+    if bulk.exists():
+        if lane != "small":
+            raise ValueError("Bulk reservation recovery is bound to the 200M lane")
+        profile = D / "candidate-bulk-skip"
+        selected, expected = read(bulk), read(profile / "profile.json")
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if selected[field] != expected[field]:
+                raise ValueError(f"Bulk reservation worker binding differs at {field}")
+        return profile
     repair = folder(lane) / "worker-recovery-selected.json"
     if repair.exists():
         selected = read(repair)
