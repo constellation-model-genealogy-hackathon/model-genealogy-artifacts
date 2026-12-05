@@ -38,9 +38,14 @@ def observe(lane):
         first_draw_trainer_statistics=stats,
     )
     save(folder / "live-worker-counts.json", report)
-    for milestone in (64, 256):
-        path = folder / f"first-{milestone}-closed.json"
-        if counts["closes"] >= milestone and not path.exists():
+    for name, reached in (
+        ("first-native-action", counts["executed_nonterminal"] + counts["native_terminals"] > 0),
+        ("first-episode-closed", counts["closes"] > 0),
+        ("first-64-closed", counts["closes"] >= 64),
+        ("first-256-closed", counts["closes"] >= 256),
+    ):
+        path = folder / f"{name}.json"
+        if reached and not path.exists():
             save(path, report)
     if stats or progress.get("phase") == "trainer failed":
         save(folder / "first-draw-worker-report.json", report)
@@ -60,4 +65,4 @@ if __name__ == "__main__":
                     observe(lane)
                 except Exception as exc:
                     print(utc(), lane, type(exc).__name__, str(exc)[:400], flush=True)
-            time.sleep(60)
+            time.sleep(35)

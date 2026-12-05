@@ -32,10 +32,12 @@ def events(lane, now):
                 f"Receipt {root / 'started.json'}. Timing awaits synchronized Adam records."
             ),
         )
-    for name in ("first-64-closed", "first-draw-worker-report"):
+    seen_readbacks = set()
+    for name in ("first-native-action", "first-episode-closed", "first-64-closed", "first-draw-worker-report"):
         path = root / (name + ".json")
         activity = load(path)
-        if activity:
+        if activity and activity["utc"] not in seen_readbacks:
+            seen_readbacks.add(activity["utc"])
             counts = activity["training_counts"]
             stats = activity.get("first_draw_trainer_statistics")
             groups = (
@@ -49,7 +51,8 @@ def events(lane, now):
                 f"{counts.get('step_responses', 0)} returned worker steps, "
                 f"{counts.get('executed_nonterminal', 0)} executed nonterminal calls, "
                 f"{counts.get('native_terminals', 0)} terminal rewards. "
-                f"{groups}. Private scalar receipt {path}.",
+                f"{groups}. Trainer reports {activity['completed_optimizer_updates']} optimizer updates. "
+                f"Private scalar receipt {path}.",
             )
     for host in progress.get("hosts", []):
         for unit, value in host["units"].items():
