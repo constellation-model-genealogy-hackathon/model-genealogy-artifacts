@@ -48,6 +48,15 @@ def folder(lane):
 
 
 def production_profile(lane):
+    cumulative = folder(lane) / "cumulative-worker-selected.json"
+    if cumulative.exists():
+        profile = D / "candidate-cumulative-worker"
+        expected = read(profile / "profile.json")
+        selected = read(cumulative)
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if expected[field] != selected[field]:
+                raise ValueError(f"Selected cumulative worker differs at {field}")
+        return profile
     recovery = folder(lane) / "tp-recovery-selected.json"
     if recovery.exists():
         profile = D / "candidate-tp-recovery"

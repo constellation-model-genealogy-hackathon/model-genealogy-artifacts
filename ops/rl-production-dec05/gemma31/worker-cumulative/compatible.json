@@ -1,0 +1,92 @@
+{
+  "history": [
+    {
+      "change": "ingredients-validation",
+      "environment": "env_160_rl",
+      "source": "23b0e25daead52eb98c180ada68808591f133a34f0a7548a5ab13db711db62d3",
+      "candidate": "2c208afb0d47ac6582cdb3cf338cd7a4bce38866a346a3388c695aca5e362359",
+      "qualification_sha256": "4649daa0b5e56c520b3980108b47a3f0677e367bbbab4b0c80cf8ebf04343bb5",
+      "matched_native_rewards": 50
+    },
+    {
+      "change": "subscription-validation",
+      "environment": "env_148_rl",
+      "source": "2c208afb0d47ac6582cdb3cf338cd7a4bce38866a346a3388c695aca5e362359",
+      "candidate": "c39688240cb73c8da46f923e9b1e5c1250be8f04ba47ec78f1b7580086786761",
+      "qualification_sha256": "2aa3b4c4c6536484b9e500a9bc3df9a8cba492ee86c23db931531c811e8db45c",
+      "matched_native_rewards": 50
+    },
+    {
+      "change": "image-metadata-validation",
+      "environment": "env_173_rl",
+      "source": "c39688240cb73c8da46f923e9b1e5c1250be8f04ba47ec78f1b7580086786761",
+      "candidate": "bca6873d56de4fb307b7ac616cb62bc3ad4e32c03925dffacfcc5dca2b10c407",
+      "qualification_sha256": "385a1cc93b253b0cdf06a71a6c4bd4600888497bb4a3dc59f36bbd3be5a5136f",
+      "matched_native_rewards": 50
+    },
+    {
+      "change": "upload-metadata-validation",
+      "environment": "env_173_rl",
+      "source": "bca6873d56de4fb307b7ac616cb62bc3ad4e32c03925dffacfcc5dca2b10c407",
+      "candidate": "1aa09aa0640d6ac2b097899f9ca551fb0eac465f5be8ce5fa288411d3e060b00",
+      "qualification_sha256": "2e1ea7bb43e0083d1a56bc04ae81049a59f152aa2ef26121781c94442c3320c6",
+      "matched_native_rewards": 50
+    },
+    {
+      "change": "meal-timezone-validation",
+      "environment": "env_191_rl",
+      "source": "1aa09aa0640d6ac2b097899f9ca551fb0eac465f5be8ce5fa288411d3e060b00",
+      "candidate": "e95d9beacad0a15fb99d39f0ac80c5d9d5374547246749760769878018f91acf",
+      "qualification_sha256": "54bb878421fb0f2d6476af97e1aad1e51939e3c2f9c87c6470ee58799452183d",
+      "matched_native_rewards": 50
+    }
+  ],
+  "native_cpu_pins_verified": [
+    "23b0e25daead52eb98c180ada68808591f133a34f0a7548a5ab13db711db62d3",
+    "e95d9beacad0a15fb99d39f0ac80c5d9d5374547246749760769878018f91acf",
+    "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773"
+  ],
+  "meal_fault_reproduced": true,
+  "meal_repair_executed": true,
+  "matched_training_terminal_reward": 0.1429,
+  "heldout_native_terminal_and_close": true,
+  "partitions": {
+    "rl": {
+      "cases": 1700,
+      "manifest": "f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2",
+      "worker": "e95d9beacad0a15fb99d39f0ac80c5d9d5374547246749760769878018f91acf"
+    },
+    "evaluation": {
+      "cases": 299,
+      "manifest": "cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365",
+      "worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773"
+    }
+  },
+  "exact_task_bytes_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "trained_recipes": {
+    "gemma-31b-large-100m-each": {
+      "yaml_sha256": "1790449fb3b75810afec61da479666d3ce8b73d0d80fefbd38eb8117aba48a8d",
+      "prior_yaml_sha256": "1ff00d4a62220bb9094d026cca2efd0228bbb82dc90162267fdd4f7df2a2d098",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "b018e5cf284580a0d7927a7e9bd55d37ae442d3d7ba891c62d7d68a2cfa665a5"
+    },
+    "gemma-31b-large-250m-each": {
+      "yaml_sha256": "47805f50c47cb57fcb57cdb9862ab99db9193e7a7ef6d725233d6622d9bbc90d",
+      "prior_yaml_sha256": "5f1bcb13edbbcb4282636b9a71826e1794dcfd45558119818669962bac18a986",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "844a29ae0f9120dead05b8a7d4b58ef4c5f1f5d126a781a4b75a5ef50d9f53f9"
+    },
+    "gemma-31b-large-50m-each": {
+      "yaml_sha256": "23a24d2c0033312865db1353f2c49436294f1e0ecc16217a5107d19c226fedc1",
+      "prior_yaml_sha256": "3a4a62907c2949a4911b8bcf0ae565d86aaab39387a785a6ee861a7098292757",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "86b6813b40f2b8a9f8d95e7526bc6ca56227130bb82ba737beccd5a9cfd45a6a"
+    }
+  },
+  "stage_draw_sha256": {
+    "gemma-31b-large-100m-each": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
+    "gemma-31b-large-250m-each": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
+    "gemma-31b-large-50m-each": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a"
+  },
+  "archive_sha256": "bb100da5d83d8389d11f8c35bea8d12a4ef7325999df8ac5ff1726298bce0902"
+}

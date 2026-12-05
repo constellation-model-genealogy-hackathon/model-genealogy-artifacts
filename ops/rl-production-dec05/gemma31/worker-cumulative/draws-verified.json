@@ -1,0 +1,35 @@
+{
+  "gemma-31b-large-100m-each": {
+    "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
+    "steps": 16,
+    "task_resets": 512,
+    "prompt_rows_using_affected_tools": {
+      "env_160_rl": 15,
+      "env_173_rl": 21,
+      "env_148_rl": 16,
+      "env_191_rl": 16
+    }
+  },
+  "gemma-31b-large-250m-each": {
+    "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
+    "steps": 16,
+    "task_resets": 512,
+    "prompt_rows_using_affected_tools": {
+      "env_160_rl": 15,
+      "env_173_rl": 21,
+      "env_148_rl": 16,
+      "env_191_rl": 16
+    }
+  },
+  "gemma-31b-large-50m-each": {
+    "draw_sha256": "465ebca60baafbf8544855783a6c8d6fa42b05b95d96e156406baffc5cc7e81a",
+    "steps": 16,
+    "task_resets": 512,
+    "prompt_rows_using_affected_tools": {
+      "env_160_rl": 15,
+      "env_173_rl": 21,
+      "env_148_rl": 16,
+      "env_191_rl": 16
+    }
+  }
+}
