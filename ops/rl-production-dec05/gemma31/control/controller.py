@@ -429,6 +429,8 @@ def tick(lane):
         scheduled_start=SLOTS[lane][1] if lane != "gpt" else None,
         scheduled_end=reused_pair.guest_cutoff() if lane == "gpt" else END,
         committed_updates=0,
+        completed_optimizer_updates=0,
+        durable_checkpoint_step=0,
     )
     now = time.time()
     contraction = datetime(2026, 12, 5, 11, tzinfo=timezone.utc).timestamp()
@@ -594,12 +596,16 @@ def tick(lane):
             result["phase"] = "trainer"
             result["updates"] = states[0]["updates"]
             result["committed_updates"] = states[0]["cursor"]
+            result["durable_checkpoint_step"] = states[0]["cursor"]
             observed = [
                 row
                 for row in result["updates"]
                 if row.get("policy_updates")
                 and row.get("step_seconds_before_checkpoint")
             ]
+            result["completed_optimizer_updates"] = sum(
+                row["policy_updates"] for row in observed
+            )
             if observed:
                 if lane == "1b":
                     write_first_updates(loc, result)
