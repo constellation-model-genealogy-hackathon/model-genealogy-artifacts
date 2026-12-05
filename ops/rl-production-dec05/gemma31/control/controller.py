@@ -232,12 +232,61 @@ def unit(lane, rank, name, argv, *, log):
     )
 
 
+def install_profile(lane, rank):
+    artifact = (PROFILE / "profile.tgz").read_bytes()
+    digest = read(PROFILE / "profile.json")["archive_sha256"]
+    assert sha(artifact) == digest
+    put(lane, rank, BASE + "/control/profile.tgz", artifact)
+    remote(
+        lane,
+        rank,
+        "cd "
+        + BASE
+        + "/control && echo '"
+        + digest
+        + "  profile.tgz' | sha256sum --quiet -c - && umask 077 && mkdir -p profile && tar xzf profile.tgz -C profile && cd profile && sha256sum --quiet -c SHA256SUMS",
+    )
+
+
 def bootstrap(lane, rank):
     local = folder(lane)
     marker = local / f"bootstrap-{rank}.json"
     if marker.exists():
-        if read(marker)["profile"] != read(PROFILE / "profile.json")["archive_sha256"]:
-            raise ValueError("Guest bootstrap belongs to a different worker selection")
+        old = read(marker)
+        target = read(PROFILE / "profile.json")
+        if old["profile"] != target["archive_sha256"]:
+            if (
+                old["profile"] != target["prior_archive_sha256"]
+                or (local / "started.json").exists()
+                or (local / f"stage-{rank}.json").exists()
+            ):
+                raise ValueError(
+                    "The selected trainer can only change on a fresh, unstaged run"
+                )
+            remote(
+                lane,
+                rank,
+                "test ! -f "
+                + BASE
+                + "/logs/stage.ready && ! systemctl is-active --quiet gemma31-rl-trainer",
+            )
+            install_profile(lane, rank)
+            for name in ("node-stage.sh", "check_staged_template.py"):
+                put(
+                    lane,
+                    rank,
+                    BASE + "/control/" + name,
+                    (D / "control" / name).read_bytes(),
+                )
+            save(
+                marker,
+                dict(
+                    utc=utc(),
+                    instance=SPECS[lane][rank],
+                    profile=target["archive_sha256"],
+                    prior_profile=old["profile"],
+                ),
+            )
         return
     if lane == "gpt":
         # Validate idle GPUs and free native worker ports after the donor signs the handoff.
@@ -272,6 +321,7 @@ def bootstrap(lane, rank):
         "node-stage.sh",
         "node-parent.sh",
         "select_trainer.py",
+        "check_staged_template.py",
         "train.sh",
         "node_state.py",
         "retain.py",
@@ -302,19 +352,8 @@ def bootstrap(lane, rank):
         "umask 077 && tar xzf - -C " + BASE + "/control",
         input=temp.getvalue(),
     )
-    artifact = (PROFILE / "profile.tgz").read_bytes()
+    install_profile(lane, rank)
     digest = read(PROFILE / "profile.json")["archive_sha256"]
-    assert sha(artifact) == digest
-    put(lane, rank, BASE + "/control/profile.tgz", artifact)
-    remote(
-        lane,
-        rank,
-        "cd "
-        + BASE
-        + "/control && echo '"
-        + digest
-        + "  profile.tgz' | sha256sum --quiet -c - && umask 077 && mkdir -p profile && tar xzf profile.tgz -C profile && cd profile && sha256sum --quiet -c SHA256SUMS",
-    )
     unit(
         lane,
         rank,
@@ -502,6 +541,16 @@ def tick(lane):
                 log="parent.log",
             )
             save(loc / "pull-1.json", dict(utc=utc()))
+        template_audit = D / "handoff/parent-template/31b-1b.json"
+        if template_audit.exists():
+            audit = read(template_audit)
+            if audit["runtime_commit"] == result["selected_profile"]["commit"] and any(
+                row["status"] == "error" for row in audit["observation_splice"]
+            ):
+                result["phase"] = "staging; trainer awaits verified observation splice"
+                result["blocking_observation_audit"] = str(template_audit)
+                save(loc / "progress.json", result)
+                return
         for rank in (0, 1):
             if (
                 states[rank]["received"]
@@ -520,6 +569,14 @@ def tick(lane):
             for rank, h in enumerate(states):
                 assert h["verified_parent"]["fingerprint"] == spec["fingerprint"]
                 assert len(h["workers"]["workers"]) == 5
+                template = h["verified_template"]
+                if (template["parent"], template["release"]) != (
+                    spec["fingerprint"],
+                    result["selected_profile"]["release"],
+                ):
+                    raise ValueError(
+                        "Trained-parent template attestation disagrees with selected runtime"
+                    )
             if not (loc / "started.json").exists():
                 pair(lambda rank: launch(lane, rank))
                 save(

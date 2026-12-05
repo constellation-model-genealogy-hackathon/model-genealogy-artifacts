@@ -50,7 +50,11 @@ def report():
                             continue
                         delivered[key] = time.time()
                         save(sent, delivered)
-            if all(f"2/{r}" in delivered for r in (PORTFOLIO, RL_OWNER)):
+            if len(data["updates"]) == 2 and all(
+                f"{row['step']}/{r}" in delivered
+                for row in data["updates"]
+                for r in (PORTFOLIO, RL_OWNER)
+            ):
                 return
         time.sleep(15)
 

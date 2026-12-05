@@ -45,8 +45,22 @@ def release():
             evaluations[phase]["sha256"]
         ):
             raise ValueError(f"Missing complete GPT {phase} evaluation")
-    if row.get("idle_instances") != [h[0] for h in HOSTS]:
-        raise ValueError("Both GPT guests must be released idle")
+    idle = row["idle"]
+    if (
+        [r["instance"] for r in idle] != [h[0] for h in HOSTS]
+        or [r["ip"] for r in idle] != [h[2] for h in HOSTS]
+        or any(
+            r["gpu_processes"] != 0
+            or len(r["gpu_uuids"]) != 8
+            or r["unit"]
+            != {"ActiveState": "inactive", "Result": "success", "ExecMainStatus": "0"}
+            for r in idle
+        )
+        or len({uid for r in idle for uid in r["gpu_uuids"]}) != 16
+    ):
+        raise ValueError(
+            "Both GPT guests must be released idle after successful trainer exit"
+        )
     return {
         "source": str(path),
         "sha256": hashlib.sha256(payload).hexdigest(),

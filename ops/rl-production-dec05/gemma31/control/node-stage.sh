@@ -9,6 +9,7 @@ trap 'echo $? >logs/stage.exit' EXIT
 (cd control/profile && sha256sum --quiet -c SHA256SUMS)
 python=/srv/distillation/trainer/.venv/bin/python
 "$python" control/select_trainer.py >logs/select-trainer.log 2>&1
+"$python" control/check_staged_template.py >logs/template.log 2>&1
 export DOCKER_HOST=unix:///run/gemma31-rl-docker.sock
 if ! systemctl is-active --quiet gemma31-rl-docker; then
     systemctl reset-failed gemma31-rl-docker 2>/dev/null || true

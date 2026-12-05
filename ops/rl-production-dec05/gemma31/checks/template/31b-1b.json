@@ -1,0 +1,48 @@
+{
+  "verified_at": "2026-12-05T05:51:55.826640+00:00",
+  "trained_parent": "b173b3dd935ebfff19d7816cae86fa8a78ad71930e111f1ef1d21cd795ef78da",
+  "source_archive": "../sft-mfu-dec04/gemma-opt/sf-goldfield/custody/gemma-31b-large-250m-each/native-restore.json.gz",
+  "archive_sha256": "944784cc50057a63fe8047ee696fd9de586d37baeb4277a2f18645529731c677",
+  "runtime_commit": "933642f6de8f30cdd8ad31df1260b058f3cdec46",
+  "sidecars_sha256": {
+    "tokenizer.json": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+    "tokenizer_config.json": "ae79d5349f543e549ca2721755b030dbba92614e25585f4c7e9aaa3734dfa6ae",
+    "config.json": "6ef27ec5240fda46b44ded1cb95e8e2338b58a7df6dcd1285fd6f5ecfc0e038e",
+    "chat_template.jinja": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+    "generation_config.json": "639150ef1b6aece2138bb8c5cd767c60bed6ca6ec34847a8ca28a79d11c55009"
+  },
+  "generation_eos": 1,
+  "tokenizer_eos": 1,
+  "stops": [
+    1
+  ],
+  "template_turn_close": 106,
+  "rendered_tail_ids": [
+    106,
+    107,
+    105,
+    4368,
+    107,
+    236761,
+    106,
+    107
+  ],
+  "template_contains_generation_stop": false,
+  "observation_splice": [
+    {
+      "previous": 1,
+      "status": "error",
+      "error": "The chat template does not close assistant turns with a stop token"
+    },
+    {
+      "previous": 106,
+      "status": "error",
+      "error": "The chat template does not close assistant turns with a stop token"
+    },
+    {
+      "previous": 236781,
+      "status": "error",
+      "error": "The chat template does not close assistant turns with a stop token"
+    }
+  ]
+}

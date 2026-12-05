@@ -136,6 +136,7 @@ def report(rank):
         received=(logs / "parent.received").exists(),
         stage=(logs / "stage.ready").exists(),
         verified_parent=obj(logs / "parent.verified.json"),
+        verified_template=obj(logs / "template.verified.json"),
         workers=obj(logs / "workers.verified.json"),
         updates=list(updates.values()),
         events=events,

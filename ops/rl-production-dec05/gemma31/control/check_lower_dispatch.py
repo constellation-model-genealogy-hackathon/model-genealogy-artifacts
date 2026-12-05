@@ -82,7 +82,20 @@ def checks(root):
     stub = dict(
         scope="gemma31-rl",
         instances=ids,
-        idle_instances=ids,
+        idle=[
+            dict(
+                instance=h[0],
+                ip=h[2],
+                gpu_processes=0,
+                gpu_uuids=[f"GPU-{i}-{j}" for j in range(8)],
+                unit={
+                    "ActiveState": "inactive",
+                    "Result": "success",
+                    "ExecMainStatus": "0",
+                },
+            )
+            for i, h in enumerate(reused_pair.HOSTS)
+        ],
         checkpoints={
             str(s): {"native": "7" * 64, "portable": "8" * 64} for s in (8, 16)
         },
@@ -91,7 +104,7 @@ def checks(root):
         },
     )
     for change in (
-        {"idle_instances": ids[:1]},
+        {"idle": stub["idle"][:1]},
         {"instances": list(reversed(ids))},
         {
             "evaluations": {

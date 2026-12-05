@@ -8,10 +8,12 @@ from fleet import save
 
 def write_first_updates(directory, progress):
     first = []
-    for index in (1, 2):
-        row = next((r for r in progress["updates"] if r["step"] == index), None)
-        if not row or row.get("policy_updates") != 1:
-            break
+    completed = sorted(
+        (r for r in progress["updates"] if r.get("policy_updates") == 1),
+        key=lambda row: row["step"],
+    )
+    for row in completed[:2]:
+        index = row["step"]
         rollout, score, adam, total = [
             row[k]
             for k in (
