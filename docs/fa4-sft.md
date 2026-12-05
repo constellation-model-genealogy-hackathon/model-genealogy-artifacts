@@ -164,39 +164,30 @@ an independent reload. It generated 19,921 tokens in 313.8 seconds. The
 approved EnvScaler interface asks for a JSON action. Some sampled Gemma
 responses used Gemma's special tool-call envelope and triggered the existing
 invalid-action response. These are optimizer and integration checks. The full
-64-update continuation and held-out task performance require separate runs.
+16-update continuation and held-out task performance require separate runs.
 
 ##### EnvScaler GRPO time and cost estimates
 
-Each smoke measured one full policy update with 2 prompts × 8 samples
-(16 episodes). One approved continuation uses 64 updates of 32 prompts ×
-8 samples, or **16,384 episodes per final SFT endpoint**. These projections
-assume the average rollout and policy-scoring work per episode stays at the
-measured level for that model. [EnvScaler recipe](../configs/distillation/rl/envscaler.yaml) · [Measured RL timings](gemma-4-qualification.json)
+Each approved continuation uses **16 updates of 32 prompts × 8 samples**, or
+4,096 training episodes per final SFT endpoint. It writes native recovery
+state and a portable policy at update 8 and the final policy at update 16.
+The original and learned policies each receive the full 299-case evaluation.
+The campaign has eight Gemma 12B continuations and three Gemma 31B
+continuations. [Production recipe](../configs/distillation/rl/envscaler.yaml)
 
-| Student | Measured rollout incl. tools | Measured policy forward/backward | Measured AdamW step | Peak allocated GiB/GPU | Est. time per 64-update run | Est. node cost per run |
-|---|---:|---:|---:|---:|---:|---:|
-| 12B | 203.3 s | 63.7 s | 3.9 s | 37.7 | 76.1 h | $1,582 |
-| 31B | 313.8 s | 71.3 s | 10.7 s | 97.3 | 110.0 h | $2,286 |
+| Student and measured hardware | Full update | Compute through 8 | Compute through 16 | Estimated 16-update compute cost |
+|---|---:|---:|---:|---:|
+| Gemma 12B, four H200 NVL GPUs on one host | 238.46 s | 31m 48s | 1h 04m | $20.41 at $19.26/h |
+| Gemma 31B, eight H200 SXM GPUs on eight hosts | 1,523.02 s | 3h 23m | 6h 46m | $294.20 at $43.46/h |
 
-Including its native checkpoint write, the measured smoke update took 5.48 min
-for 12B and 9.19 min for 31B, equivalent to $1.90 and $3.18 of node time.
-
-For each projected update, multiply the measured rollout and policy
-forward/backward times by 16 (256 episodes / 16). Add the rest of the measured
-step time once, including AdamW. Multiply by 64 and add two native checkpoint
-writes at their measured durations (52.3 s for 12B and 143.8 s for 31B).
-Setup, initial checkpointing, portable exports, the 299-task evaluation and
-transfer are additional. At these assumptions, one continuation for each of
-the eight 12B branch endpoints and three 31B endpoints totals **939.2
-node-hours and $19,510**.
-
-The smoke allowed 128 new tokens per turn and capped episodes at 12 turns
-for 12B and 16 for 31B. Production allows 1,024 tokens per turn and 24 turns.
-Episode length, reward variance and batching can change both rollout and
-scoring time. If those two times per episode double, the same calculation
-gives **152.1 h / $3,159** per 12B continuation and **219.6 h / $4,561**
-per 31B continuation. The full-recipe runtime remains unmeasured.
+Each row extrapolates one complete 256-episode update on a released
+initializer. The 12B trial exhausted device memory during the second rollout.
+Compute cost covers the measured fleet rate. A trained parent, a different
+fabric, durable writes and both evaluations can change delivery time and cost.
+With a combined allowance of 30 minutes for startup, both evaluations and
+artifact handling, the planning totals are **1h 34m** and **7h 16m**. With a
+two-hour allowance they are **3h 04m** and **8h 46m**. Full released-model
+299-case evaluation times on the destination H100 clusters remain unmeasured.
 
 The local suite passed 307 tests with 38 skips. H200 checks covered both Gemma
 geometries and 22 existing packed-kernel tests. Reduced Apertus, Llama and

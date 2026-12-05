@@ -31,7 +31,7 @@ stages:
   kind: rl
   mix:
     rl: 1.0
-  steps: 64
+  steps: 16
   batch_size: 32
   samples_per_prompt: 8
   micro_batch_size: 2
@@ -43,9 +43,9 @@ stages:
   lr: 1.0e-05
   temperature: 0.8
   logprob_backend: selected
-  checkpoint_every: 32
+  checkpoint_every: 8
   export_at:
-  - 32
+  - 8
   update_epochs: 1
 evaluations:
   evaluation:
