@@ -46,65 +46,100 @@ def fetch(lane, name):
 
 
 def receive_private_controls(lane, proof):
-    # The Slurm stdout relay is line-oriented and slow for multi-megabyte maps.
-    # The original transfer node writes to the same private, content-bound prefix
-    # that must survive its return. The organizer independently checks both files.
+    sys.path.insert(0, str(D.parent / "rl-deadline-dec05/private-native"))
+    from archive_objects import archive_file
+
+    if not store.api.bucket_info(store.bucket).private:
+        raise ValueError("Private reconstruction bucket is no longer private")
     prefix = "gemma-rl-dec05/" + proof["fingerprint"] + "/"
-    expected = {
+    digests = {
         "inventory.json": proof["inventory_sha256"],
         "native-restore.json.gz": proof["mapping_sha256"],
     }
-    if not store.api.bucket_info(store.bucket).private:
-        raise ValueError("Private reconstruction bucket is no longer private")
-    script = """
-from pathlib import Path
-import hashlib, json, sys
-from huggingface_hub import HfApi
-root=Path(sys.argv[1])/'work'
-target=sys.argv[2]
-checks=json.loads(sys.argv[3])
-api=HfApi()
-bucket='henryac/runstore-a782c1d4'
-assert api.whoami()['name']=='henryac' and api.bucket_info(bucket).private
-assert set(checks)=={'inventory.json','native-restore.json.gz'}
-added=[]
-found={v.path:v for v in api.get_bucket_paths_info(bucket,[target+k for k in checks])}
-for name,sha in checks.items():
-    p=root/name
-    assert hashlib.sha256(p.read_bytes()).hexdigest()==sha
-    key=target+name
-    if key not in found: added.append((str(p),key))
-    elif found[key].size!=p.stat().st_size: raise ValueError('Existing private custody object differs')
-if added: api.batch_bucket_files(bucket,add=added)
-"""
-    cmd = (
-        '"'
-        + PYTHON
-        + '" '
-        + shlex.join(["-c", script, lane, prefix, json.dumps(expected)])
-    )
-    result = node(cmd, check=False, timeout=240)
-    data = {}
-    if result.returncode:
-        # This path also works with an account granting DTN reads but no bucket writes.
-        for name in expected:
-            data[name] = node(
-                "cat " + shlex.quote(lane + "/work/" + name), check=True, timeout=900
-            ).stdout
-        store.checked_upload(
-            [
-                (raw, prefix + name)
-                for name, raw in data.items()
-                if sha(raw) == expected[name]
-            ]
+    existing = {
+        r.path
+        for r in store.api.get_bucket_paths_info(
+            store.bucket, [prefix + name for name in digests]
         )
-    for name, expected_sha in expected.items():
-        raw = store.bytes_at(prefix + name)
+    }
+    job = read(HERE / "allocation.json")["job"]
+    remote_root = Path("/tmp") / ("gemma31-rl-native16-" + job)
+    endpoint = read(D / lane / "published-8.json")["endpoint"]
+    stage_prefix = (
+        f"rl-native-dec05/{endpoint}/step-016/{proof['tag']}/portable-controls/"
+    )
+    python = "/home/henryac/orcd/pool/nano-gpt-pr1435-b8/.venv/bin/python"
+
+    # The transfer node ships the upload_files API of hf_xet. The private-bucket
+    # owner still signs, links, and independently reads back the returned object.
+    upload_code = """
+import hashlib, json, sys
+from pathlib import Path
+import hf_xet
+try:
+    r = json.load(sys.stdin)
+    p = Path(r['path'])
+    root = Path.cwd()
+    if (r['operation'] != 'upload' or p.is_symlink() or not p.is_file()
+            or p.resolve() != root / sys.argv[1] / 'work' / p.name
+            or p.name not in {'native-restore.json.gz', 'inventory.json'}
+            or p.stat().st_size != r['bytes']):
+        raise ValueError("Unexpected source")
+    with p.open('rb') as f:
+        if hashlib.file_digest(f, 'sha256').hexdigest() != r['sha256']:
+            raise ValueError("Local source digest differs")
+    g = r['grant']
+    items = hf_xet.upload_files([str(p)], g['endpoint'], (g['token'], g['expires']),
+                                None, None, 'bucket', None, [r['sha256']])
+    if len(items) != 1 or items[0].file_size != r['bytes']:
+        raise ValueError("Private source size differs after upload")
+    print(json.dumps(dict(xet_hash=items[0].hash, bytes=items[0].file_size)))
+except Exception as e:
+    print("Private control upload failed: " + type(e).__name__, file=sys.stderr)
+    sys.exit(1)
+"""
+
+    def run_guest(cmd, **kwargs):
+        kwargs.pop("capture_output", None)
+        cmd = shlex.join([python, "-c", upload_code, lane])
+        return node('export HF_XET_CACHE="$PWD/.xet-private"; ' + cmd, **kwargs)
+
+    data = {}
+    transfer = {}
+    for name, expected_sha in digests.items():
+        key = prefix + name
+        if key not in existing:
+            src = remote_root / lane / "work" / name
+            size = int(
+                node(
+                    shlex.join(["stat", "-c", "%s", str(src)]), check=True, timeout=45
+                ).stdout
+            )
+            staged = stage_prefix + expected_sha + "/" + name
+            linked = archive_file(
+                run_guest,
+                python,
+                str(src),
+                staged,
+                {"bytes": size, "sha256": expected_sha},
+                commit_only=True,
+            )
+            raw = store.bytes_at(staged)
+            transfer[name] = {"source": staged, "xet_hash": linked["xet_hash"]}
+            if len(raw) != size or sha(raw) != expected_sha:
+                raise ValueError("Private transfer failed producer digest: " + name)
+            store.checked_upload([(raw, key)])
+        raw = store.bytes_at(key)
         if sha(raw) != expected_sha:
             raise ValueError(
-                "Private stored recovery control differs from producer " + name
+                "Private stored recovery control differs from producer: " + name
             )
         data[name] = raw
+        transfer.setdefault(name, {})["verified"] = {
+            "bytes": len(raw),
+            "sha256": expected_sha,
+        }
+    save(HERE / lane / "private-control-transfer.json", transfer)
     return data["inventory.json"], data["native-restore.json.gz"]
 
 

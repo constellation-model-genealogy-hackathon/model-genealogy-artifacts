@@ -10,7 +10,9 @@ from engaging import D, HERE, SSH, read, save
 
 def main():
     job = read(HERE / "allocation.json")["job"]
-    host = read(HERE / "bootstrap-sent.json")["host"].split(".")[0]
+    host = (
+        read(HERE / "bootstrap-sent.json")["host"].split(".")[0].removeprefix("orcd-")
+    )
     if not job.isdecimal() or host not in {"dtn001", "dtn002"}:
         raise ValueError("Unexpected transfer allocation")
     pubs = {}
