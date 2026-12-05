@@ -28,5 +28,8 @@ jq -e --arg r "$recipe" --arg f "$fingerprint" '.stage==1 and .contract.recipe==
 timeout "$remaining" nice -n 10 rsync -a --partial --bwlimit=32000 "$source/large-mixed/" "$cache/large-mixed/"
 [[ $(find "$cache/large-mixed" -maxdepth 1 -name '*.safetensors' -type f | wc -l) = 832 ]]
 flock -u 8
+hash_start=$(date -u +%FT%T.%NZ)
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 /srv/distillation/trainer/.venv/bin/python \
- "$verify/verify_parent.py" "$endpoint" --source-out "$cache" --staged "$cache/large-mixed" --execution-recipe "$recipe"
+ "$verify/verify_parent.py" "$endpoint" --source-out "$cache" --staged "$cache/large-mixed" --execution-recipe "$recipe" >"$verify/receiver-proof.json"
+jq --arg started "$hash_start" --arg finished "$(date -u +%FT%T.%NZ)" \
+ '. + {hash_started_utc:$started, hash_finished_utc:$finished}' "$verify/receiver-proof.json"

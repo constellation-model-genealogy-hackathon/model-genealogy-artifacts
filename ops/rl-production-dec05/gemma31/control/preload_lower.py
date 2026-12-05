@@ -15,13 +15,13 @@ def main():
     lane = "gpt"
     loc = folder(lane)
     done = loc / "offline-parent-verified-0.json"
-    if done.exists():
+    if done.exists() or time.time() >= guest_cutoff():
         return
     with (loc / "offline-parent-copy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while not (spec := selection(lane)):
             if time.time() >= guest_cutoff():
-                raise TimeoutError("Parent was not released within this assignment")
+                return
             time.sleep(12)
         endpoint = spec["endpoint"]
         if endpoint != "gemma-31b-large-100m-each":
@@ -56,7 +56,7 @@ def main():
             except (ConnectionError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 save(loc / "offline-parent-error-0.json", dict(utc=utc(), error=str(exc)))
                 time.sleep(20)
-        raise TimeoutError("Receiver preparation exceeded the assigned lease")
+        save(loc / "offline-parent-expired-0.json", dict(utc=utc(), endpoint=endpoint))
 
 
 if __name__ == "__main__":

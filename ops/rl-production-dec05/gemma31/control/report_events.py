@@ -11,6 +11,8 @@ import time
 from fleet import D, END, save
 from report_first_updates import PORTFOLIO, RL_OWNER, notify
 
+RICHMOND_CUSTODIAN = "01a23e97-a57e-7da0-b518-a7d5b7555ff5"
+
 
 def load(file):
     return json.loads(file.read_bytes()) if file.exists() else {}
@@ -21,6 +23,21 @@ def events(lane, now):
     progress = load(root / "progress.json")
     if not progress or now >= progress["scheduled_end"]:
         return
+    if lane == "gpt":
+        for name in ("offline-parent-start-0", "offline-parent-verified-0"):
+            path = root / (name + ".json")
+            row = load(path)
+            if not row:
+                continue
+            proof = row.get("proof")
+            detail = (
+                f"Full receiver hash {proof['hash_started_utc']} to {proof['hash_finished_utc']}"
+                if proof else f"Copy started {row['utc']}, capped at {row['rate_limit_kib_s']} KiB/s"
+            )
+            yield name, (
+                f"Gemma 31B {row['endpoint']} on Richmond receiver .4. {detail}. "
+                f"Selected fingerprint {row['fingerprint']}. Receipt {path}."
+            )
     started = load(root / "started.json")
     if started:
         yield (
@@ -115,7 +132,12 @@ def run():
         for lane in ("1b", "small", "gpt"):
             try:
                 for event, message in events(lane, time.time()):
-                    for rid in (PORTFOLIO, RL_OWNER):
+                    recipients = (PORTFOLIO, RL_OWNER)
+                    if (lane == "gpt" and event.startswith("offline-parent-")) or (
+                        lane in ("small", "gpt") and event.startswith("launched")
+                    ):
+                        recipients += (RICHMOND_CUSTODIAN,)
+                    for rid in recipients:
                         key = f"{lane}/{event}/{rid}"
                         if key not in sent:
                             asyncio.run(notify(rid, message))
