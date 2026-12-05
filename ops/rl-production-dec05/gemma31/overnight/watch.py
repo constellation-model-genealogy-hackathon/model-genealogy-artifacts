@@ -11,7 +11,7 @@ import time
 
 from controller import D, END, SPECS, folder, inventory, pair, read, remote, save, utc
 from runway import refresh as refresh_runway
-from report_events import PORTFOLIO, RICHMOND_CUSTODIAN, notify
+from report_events import PORTFOLIO, RICHMOND_CUSTODIAN, RL_OWNER, notify
 
 o = D / "overnight"
 dispatcher = "01a241da-6342-7853-8839-603c2fdbae7e"
@@ -187,7 +187,7 @@ def poll(lane):
                 f"{lane}-{step}-private-controls-{controls}",
                 f"{prefix} pinned 24 shards on each host. Both owner markers and the original "
                 f"resume pointer passed private storage readback. Pointer {controls}. {proof / 'private-controls.json'}",
-                (PORTFOLIO,),
+                (PORTFOLIO, RL_OWNER) if lane == "1b" and step == "8" else (PORTFOLIO,),
             )
         if (
             asset["private_files_linked"] == [24, 24]
@@ -199,6 +199,16 @@ def poll(lane):
                 f"{prefix} has all 48 private payloads linked. Full SHA readback is in progress. "
                 f"{proof / 'private-linked.json'}",
                 (PORTFOLIO,),
+            )
+        pending_file = loc / f"archive-{step}-pending.json"
+        if pending_file.exists() and not verified:
+            pending = read(pending_file)
+            send(
+                f"{lane}-{step}-private-archive-attention-{pending['exception']}",
+                f"{prefix} private archive needs attention. Latest attempt {pending['time']}, "
+                f"error {pending['exception']}, linked {asset['private_files_linked']}, "
+                f"read back {asset['private_files_read_back']}. {pending_file}",
+                (PORTFOLIO, RL_OWNER),
             )
         if verified:
             send(
