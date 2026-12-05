@@ -48,6 +48,26 @@ subprocess.run(["sha256sum","--quiet","-c","SHA256SUMS"],cwd=candidate,check=Tru
 files=list((out/"zero-shards"/spec["source_tag"]).rglob("*"))
 shards = {p.name:p.stat().st_size for p in files if p.is_file()}
 assert shards == spec["host_shard_sizes"][rank]
+if rank == 0 and "original_portable" in spec:
+    # The ordinary trainer checks the producer recipe at the resumed midpoint.
+    # Keep the genuine prior export and let the restored policy write a new one.
+    relative = "intermediate-checkpoints/envscaler/step-000008"
+    assert spec["step"] == 8 and set(spec["original_portable"]) == {relative}
+    working = out / relative
+    previous = working.with_name(f".prior-{spec['prior_recipe']}-step-000008")
+    source = previous if previous.is_dir() else working
+    retained = root / "retained" / stage / "8" / relative
+    metadata = json.loads((source / "export-provenance.json").read_bytes())
+    assert metadata == {"fingerprint": spec["original_portable"][relative],
+                        "recipe": spec["prior_recipe"], "tag": spec["source_tag"]}
+    original_files = {f.relative_to(source) for f in source.rglob("*") if f.is_file()}
+    retained_files = {f.relative_to(retained) for f in retained.rglob("*") if f.is_file()}
+    assert original_files == retained_files and len(original_files) >= 832
+    assert all((retained / f).samefile(source / f) for f in original_files)
+    assert shutil.disk_usage(working.parent).free > sum(
+        (source / f).stat().st_size for f in original_files)
+    if source == working:
+        working.rename(previous)
 owner_src = next_dir / f"next-owner-{rank}.json"
 transition(out/".zero3-run.json", owner_src, spec["owner_before"][rank])
 if rank == 0:

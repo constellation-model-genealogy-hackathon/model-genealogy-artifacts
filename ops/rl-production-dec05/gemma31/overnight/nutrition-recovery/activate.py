@@ -1,4 +1,4 @@
-"""Recover the independently failed 1B trainer from its genuine saved step on the paid pair."""
+"""Restore the selected failed trainer on its assigned pair after verifying all ranks exited training."""
 
 from pathlib import Path
 import json
@@ -22,9 +22,13 @@ directory, profile_name, marker_name = {
     ),
     "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart", "worker-recovery-selected.json"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip", "bulk-worker-selected.json"),
+    "gpt-ingredients": ("gpt-ingredient-recovery", "candidate-null-ingredients", "ingredient-worker-selected.json"),
     "gpt": ("gpt-native-failure", "candidate-cart", "worker-recovery-selected.json"),
 }[lane]
-if lane == "1b-cart":
+expected_step = 8 if lane == "gpt-ingredients" else 1
+if lane == "gpt-ingredients":
+    lane = "gpt"
+elif lane == "1b-cart":
     lane = "1b"
 elif lane == "small-bulk":
     lane = "small"
@@ -32,8 +36,9 @@ q = D / "overnight" / directory
 loc = D / lane
 meta = read(D / profile_name / "profile.json")
 plan = read(q / "staged.json")
-assert plan["step"] == 1 and plan["training_worker"] == meta["training_worker"]
 failure = read(q / "failure-boundary.json")
+assert plan["step"] == failure["restorable_step"] == expected_step
+assert plan["training_worker"] == meta["training_worker"]
 assert failure["all_16_exited_training"]
 assert (
     plan["source_tag"] == failure["tag"]

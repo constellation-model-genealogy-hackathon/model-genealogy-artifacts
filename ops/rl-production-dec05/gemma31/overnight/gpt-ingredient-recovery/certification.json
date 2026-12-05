@@ -1,0 +1,18 @@
+{
+  "method": "update_disallowed_ingredients_for_user",
+  "old_pins": [
+    "4cfd4306a1a3652fc8f87b828cd8575b61f532cf887b6ab8d19eb9fcfb943125",
+    "f9e2e51cf957145076d913411922de51e710ade2770003cb07530f851876d1a9"
+  ],
+  "candidate_pin": "f4252ac0fda62f5315fd9ac364a7d35ed41b8b7b8474467bc912ecf2a5a4c3c2",
+  "heldout_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "original_errors": 400,
+  "corrected_calls": 200,
+  "matching_native_responses": 350,
+  "matched_terminal_rewards": 50,
+  "tasks_sha256": "7a9ba9dd0f2926914b4616b63f2d5bf8a88768bcc88e7cb42d895525ad0075c7",
+  "environment_sha256": "77470934e438f1673468df2d846c463def71868df16c96ea003860f9d5daf91b",
+  "physical_line": 659,
+  "original_leaf_sha256": "15807b5df2360c3499db4a1d944f1b36bf6e312c0375d45c0b96d245e6267dd2",
+  "prior_qualification_sha256": "4e1fc04e5f88e4f1238d179c9c0338a281d0a4d929bd0536e40d0b1d89b3cc98"
+}

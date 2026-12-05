@@ -1,4 +1,4 @@
-"""Bind the certified nutrition summary worker to the same production trainer and recipe."""
+"""Bind a qualified EnvScaler worker to the existing production trainer and recipe."""
 
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -16,10 +16,12 @@ import yaml
 q = Path(__file__).resolve().parent
 D = q.parents[1]
 lane = sys.argv[1] if len(sys.argv) == 2 else "1b"
-if lane not in {"1b", "small", "gpt", "small-bulk", "1b-cart"}:
+if lane not in {"1b", "small", "gpt", "small-bulk", "1b-cart", "gpt-ingredients"}:
     raise ValueError("Unknown release lane")
 if lane == "1b-cart":
     q = D / "overnight/1b-cart-recovery"
+elif lane == "gpt-ingredients":
+    q = D / "overnight/gpt-ingredient-recovery"
 elif lane == "small-bulk":
     q = D / "overnight/small-bulk-beds"
 elif lane != "1b":
@@ -183,6 +185,8 @@ def package(prior_name, target_name):
 
 if lane == "1b-cart":
     package("candidate-nutrition", "candidate-nutrition-cart")
+elif lane == "gpt-ingredients":
+    package("candidate-cart", "candidate-null-ingredients")
 elif lane == "small-bulk":
     package("candidate-medical-skip", "candidate-bulk-skip")
 elif lane == "small":

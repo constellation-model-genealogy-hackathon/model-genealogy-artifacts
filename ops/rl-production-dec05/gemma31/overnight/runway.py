@@ -39,12 +39,12 @@ def lane_estimate(lane, previous, now):
     if previous.get("observation_key") == key and "timing_anchor_utc" in previous:
         return previous
     anchor = now
-    for path in (D / "overnight").glob("*/reearned-2.json"):
+    for path in (D / "overnight").glob("*/reearned-*.json"):
         event = read(path)
-        if through == 2 and event.get("attempt") == attempt:
+        if through == event.get("optimizer", {}).get("step") and event.get("attempt") == attempt:
             anchor = datetime.fromisoformat(event["utc"])
             break
-    if current and through == durable == 1:
+    if current and through == durable and durable in (1, 8):
         for path in (D / "overnight").glob("*/running.json"):
             event = read(path)
             if event.get("dispatch") == attempt:

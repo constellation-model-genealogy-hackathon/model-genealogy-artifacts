@@ -48,6 +48,16 @@ def folder(lane):
 
 
 def production_profile(lane):
+    ingredient = folder(lane) / "ingredient-worker-selected.json"
+    if ingredient.exists():
+        if lane != "gpt":
+            raise ValueError("Ingredient recovery belongs to the 400M parent")
+        profile = D / "candidate-null-ingredients"
+        selected, expected = read(ingredient), read(profile / "profile.json")
+        for field in ("release", "archive_sha256", "training_worker", "evaluation_worker"):
+            if selected[field] != expected[field]:
+                raise ValueError(f"Ingredient worker binding differs at {field}")
+        return profile
     bulk = folder(lane) / "bulk-worker-selected.json"
     if bulk.exists():
         if lane != "small":

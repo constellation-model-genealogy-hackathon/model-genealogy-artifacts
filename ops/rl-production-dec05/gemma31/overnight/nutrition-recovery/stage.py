@@ -1,4 +1,4 @@
-"""Stage and bind the real one-update native recovery without touching live training state."""
+"""Stage a qualified worker and bind it to the failed trainer’s authentic checkpoint."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -14,9 +14,13 @@ directory, profile_name = {
     "small": ("small-native-failure", "candidate-medical-skip"),
     "1b-cart": ("1b-cart-recovery", "candidate-nutrition-cart"),
     "small-bulk": ("small-bulk-beds", "candidate-bulk-skip"),
+    "gpt-ingredients": ("gpt-ingredient-recovery", "candidate-null-ingredients"),
     "gpt": ("gpt-native-failure", "candidate-cart"),
 }[lane]
-if lane == "1b-cart":
+expected_step = 8 if lane == "gpt-ingredients" else 1
+if lane == "gpt-ingredients":
+    lane = "gpt"
+elif lane == "1b-cart":
     lane = "1b"
 elif lane == "small-bulk":
     lane = "small"
@@ -83,7 +87,7 @@ state = deepcopy(src)
 contract = state["contract"]
 assert (
     src["stage"] == 0
-    and src["step"] == 1
+    and src["step"] == read(q / "failure-boundary.json")["restorable_step"] == expected_step
     and src["tag"] == read(q / "failure-boundary.json")["tag"]
 )
 assert contract["recipe"] == state["report"]["recipe_sha256"] == oldnew[0][0]
@@ -106,7 +110,17 @@ contract["recipe"] = state["report"]["recipe_sha256"] = oldnew[0][1]
 assert {k: v for k, v in state.items() if k not in ("contract", "report")} == {
     k: v for k, v in src.items() if k not in ("contract", "report")
 }
-assert state["report"]["stages"] == src["report"]["stages"]
+assert {k: v for k, v in state["report"].items() if k != "recipe_sha256"} == {
+    k: v for k, v in src["report"].items() if k != "recipe_sha256"
+}
+history = state["report"]["stages"]["envscaler"]["steps"]
+assert [row["step"] for row in history] == list(range(1, expected_step + 1))
+if expected_step == 8:
+    midpoint = read(D / lane / "portable-8.json")
+    assert midpoint["tag"] == src["tag"] and midpoint["all_bytes_rehashed"]
+    assert midpoint["portable"] == src["report"]["intermediate_exports"]
+    assert read(D / lane / "published-8.json")["fingerprint"] in midpoint["portable"].values()
+
 assert {
     k: v for k, v in contract.items() if k not in ("recipe", "environment_workers")
 } == {
@@ -124,7 +138,7 @@ for i in range(2):
 assert owners[0]["run_id"] == owners[1]["run_id"]
 plan = dict(
     source_tag=state["tag"],
-    step=1,
+    step=expected_step,
     prior_release=current["release"],
     candidate_release=target["release"],
     run_id=owners[0]["run_id"],
@@ -143,8 +157,10 @@ plan = dict(
     numerical_release_unchanged=True,
     train_and_eval_manifests_unchanged=True,
     recovery_shards=48,
-    old_history_step1_unchanged=True,
+    preserved_history_steps=expected_step,
 )
+if expected_step == 8:
+    plan["original_portable"] = midpoint["portable"]
 save(q / "transition.json", plan)
 switch = (
     (D / "qualification-tp-recovery/host_switch.py")
