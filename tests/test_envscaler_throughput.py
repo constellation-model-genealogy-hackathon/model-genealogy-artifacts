@@ -2404,6 +2404,10 @@ def test_continuously_scheduled_native_episodes_own_sessions_and_keep_group_orde
         assert [t.task.key for t in trajectories] == ["11", "11", "15", "15"]
         assert all(t.reward == 0.5 for t in trajectories)
         assert controller.replica_metrics[0]["prefill_tokens_computed"] == 8
+        phase = controller.replica_metrics[0]
+        assert 0 < phase["decode_wall_seconds"] <= phase["local_rollout_seconds"]
+        assert phase["environment_phase_seconds"] == 0
+        assert phase["overlapping_decode_environment_seconds"] == 0
     if not fails:
         calls.clear()
         full_draws = []
@@ -2503,3 +2507,36 @@ def test_chunked_gemma_policy_nll_preserves_per_action_gradients(temperature, dt
     (actual_grad,) = torch.autograd.grad(tiled, values, weights)
     torch.testing.assert_close(tiled, reference, rtol=0, atol=0)
     torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
+def test_paged_overlapping_request_wall():
+    from genealogy_artifacts.posttrain_vllm_rollout import active_seconds
+
+    native_http = [(2, 8), (3, 5), (10, 12)]
+    decode_http = [(1, 4), (4, 7), (10, 14)]
+    assert active_seconds(native_http) == 8
+    assert active_seconds(decode_http) == 10
+    assert active_seconds(native_http + decode_http) == 11
+    assert active_seconds([]) == 0
+
+
+def test_paged_native_response_and_failure_preserve_request_wall(monkeypatch):
+    from threading import BoundedSemaphore
+    from types import SimpleNamespace
+
+    from genealogy_artifacts import posttrain_vllm_rollout as paged
+
+    clock = iter([1.0, 3.0, 5.0, 8.0])
+    monkeypatch.setattr(paged, "perf_counter", lambda: next(clock))
+    sentinel = object()
+    client = SimpleNamespace(post=lambda *args, **kwargs: sentinel)
+    native = paged.NativeConnection(client, BoundedSemaphore(1))
+    assert native.post("native-worker", json={}) is sentinel
+
+    def failing_post(*args, **kwargs):
+        raise RuntimeError("native worker failed")
+
+    client.post = failing_post
+    with pytest.raises(RuntimeError, match="native worker failed"):
+        native.post("native-worker", json={})
+    assert native.intervals == [(1.0, 3.0), (5.0, 8.0)]

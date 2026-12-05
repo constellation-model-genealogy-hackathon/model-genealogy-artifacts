@@ -175,9 +175,11 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
     """Measure the sender and receiver inside each timed trainer update."""
     original_push, original_run = rollout.push_live_weights, rollout.concurrent_episodes
     rows = native_rows = None
+    timings = {}
 
     def push(mesh, model, client, url, version, **options):
         nonlocal rows, native_rows
+        started = perf_counter()
         if check_synthetic:
             rows = mesh.all(lambda: reference(model))
         if prefix_file is not None:
@@ -202,10 +204,14 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
 
             prefixes = mesh.root(load_prefixes)
             native_rows = mesh.all(lambda: batched_reference(model, prefixes))
+        transfer_start = perf_counter()
+        timings["trainer_reference_seconds"] = transfer_start - started
         original_push(mesh, model, client, url, version, **options)
+        timings["live_weight_transfer_seconds"] = perf_counter() - transfer_start
 
     def run(controller, batch, spec, seed, url, **kwargs):
         result = {}
+        started = perf_counter()
         with requests.Session() as client:
             client.trust_env = False
             if native_rows is not None:
@@ -219,6 +225,10 @@ def checked_weight_updates(prefix_file=None, *, check_synthetic=True):
             if check_synthetic:
                 result.update(compare(client, url, rows))
         result["weight_version"] = str(seed)
+        result["qualification_phase_seconds"] = {
+            **timings,
+            "served_reference_seconds": perf_counter() - started,
+        }
         print(json.dumps({"event": "colocated_policy_reference", **result}), flush=True)
         items = original_run(controller, batch, spec, seed, url, **kwargs)
         controller.replica_metrics[0]["policy_reference"] = result

@@ -25,6 +25,29 @@ def test_independent_sampling_and_tv_are_different_statistics():
     assert row["independent_cross_backend_disagreement"] == pytest.approx(0.5)
 
 
+def test_served_policy_receipt_separates_reference_from_weight_transfer(monkeypatch):
+    from scripts import qualify_gemma_served_policy as audit
+
+    mesh = SimpleNamespace(all=lambda fn: fn())
+    controller = SimpleNamespace(replica_metrics=[{}])
+    clock = iter([10.0, 12.5, 19.0, 21.0, 22.5])
+    monkeypatch.setattr(audit, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(audit, "reference", lambda model: ["reference"])
+    monkeypatch.setattr(audit, "compare", lambda *args: {"checked_prefixes": 1})
+    monkeypatch.setattr(paged, "push_live_weights", lambda *args: None)
+    monkeypatch.setattr(paged, "concurrent_episodes", lambda *args: ["episode"])
+    with audit.checked_weight_updates():
+        paged.push_live_weights(mesh, None, None, "", 9)
+        assert paged.concurrent_episodes(controller, [], {}, 9, "") == ["episode"]
+    receipt = controller.replica_metrics[0]["policy_reference"]
+    assert receipt["weight_version"] == "9"
+    assert receipt["qualification_phase_seconds"] == {
+        "trainer_reference_seconds": 2.5,
+        "live_weight_transfer_seconds": 6.5,
+        "served_reference_seconds": 1.5,
+    }
+
+
 def test_demand_driven_replicas_claim_whole_prompt_groups_and_require_exact_coverage():
     store = dist.HashStore()
     first, second = [], []

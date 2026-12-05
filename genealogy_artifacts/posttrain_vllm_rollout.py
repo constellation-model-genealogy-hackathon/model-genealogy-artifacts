@@ -205,10 +205,24 @@ class NativeConnection:
     def __init__(self, session, slots):
         self.session = session
         self.slots = slots
+        self.intervals = []
 
     def post(self, *args, **kwargs):
-        with self.slots:
-            return self.session.post(*args, **kwargs)
+        start = perf_counter()
+        try:
+            with self.slots:
+                return self.session.post(*args, **kwargs)
+        finally:
+            self.intervals.append((start, perf_counter()))
+
+
+def active_seconds(intervals):
+    """Wall time covered by concurrent requests, counted once."""
+    seconds, end = 0.0, 0.0
+    for start, stop in sorted(intervals):
+        seconds += max(0.0, stop - max(start, end))
+        end = max(end, stop)
+    return seconds
 
 
 def claim_prompt_groups(store, key, prompts, group, assigned):
@@ -263,6 +277,7 @@ def concurrent_episodes(
                     task, tokenizer, native, stack, seed + index // group
                 )
                 fresh, known = 0, True
+                decode_intervals = []
                 for turn in range(1, task.agent["max_turns"] + 1):
                     if check_cancelled is not None:
                         check_cancelled()
@@ -280,6 +295,7 @@ def concurrent_episodes(
                     draw_seed = (
                         seed + index * (task.agent["max_turns"] + 1) + turn
                     ) % (2**63 - 1)
+                    decode_started = perf_counter()
                     tokens, capped, computed = complete(
                         client,
                         url,
@@ -289,6 +305,7 @@ def concurrent_episodes(
                         spec["temperature"],
                         draw_seed,
                     )
+                    decode_intervals.append((decode_started, perf_counter()))
                     known &= computed is not None
                     fresh += computed or 0
                     if stop_or_advance(
@@ -304,7 +321,12 @@ def concurrent_episodes(
                     ):
                         if not 0 <= trajectory.reward <= 1:
                             raise ValueError("Invalid native reward")
-                        return trajectory, fresh if known else None
+                        return (
+                            trajectory,
+                            fresh if known else None,
+                            native.intervals,
+                            decode_intervals,
+                        )
                 raise RuntimeError(
                     "Native trajectory failed to terminate at its turn cap"
                 )
@@ -355,10 +377,20 @@ def concurrent_episodes(
         concurrent_sessions=min(len(rows), sessions),
         rollout_engine="vllm",
     )
-    if all(fresh is not None for _, fresh in results):
-        metrics["prefill_tokens_computed"] = sum(fresh for _, fresh in results)
+    workers = [span for _, _, intervals, _ in results for span in intervals]
+    decoding = [span for _, _, _, intervals in results for span in intervals]
+    metrics["environment_phase_seconds"] = active_seconds(workers)
+    metrics["decode_wall_seconds"] = active_seconds(decoding)
+    metrics["overlapping_decode_environment_seconds"] = max(
+        0.0,
+        metrics["environment_phase_seconds"]
+        + metrics["decode_wall_seconds"]
+        - active_seconds(workers + decoding),
+    )
+    if all(fresh is not None for _, fresh, _, _ in results):
+        metrics["prefill_tokens_computed"] = sum(fresh for _, fresh, _, _ in results)
     controller.replica_metrics = [metrics]
-    return [trajectory for trajectory, _ in results]
+    return [trajectory for trajectory, _, _, _ in results]
 
 
 def ordered_episodes(results, total):
