@@ -52,6 +52,7 @@ stages:
   - 8
   update_epochs: 1
   rollout_backend: tensor_parallel_envscaler
+  sync_first_checkpoint: true
   rollout_action_format: gemma_native_tool_turn_json
   rollout_decode: cuda_graph_pipelined
   rollout_tensor_parallel_size: 2

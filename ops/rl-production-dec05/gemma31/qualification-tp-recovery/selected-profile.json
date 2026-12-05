@@ -1,0 +1,44 @@
+{
+  "archive_sha256": "9fc1573b467e872bae49689f25871fe40656d1451ebe3ab41cdfee247a9f94d1",
+  "release": "6f3290f26e91c54d71f63e0c58718b86b7202d3c17244941c35cac5ebaa5de45",
+  "commit": "fbe2f5b6e4cded2c698d519ddc660d231ce1d872",
+  "recipes": {
+    "gemma-31b-large-100m-each": "1ff00d4a62220bb9094d026cca2efd0228bbb82dc90162267fdd4f7df2a2d098",
+    "gemma-31b-large-250m-each": "5f1bcb13edbbcb4282636b9a71826e1794dcfd45558119818669962bac18a986",
+    "gemma-31b-large-50m-each": "3a4a62907c2949a4911b8bcf0ae565d86aaab39387a785a6ee861a7098292757"
+  },
+  "bytes": 5339288,
+  "training_worker": "23b0e25daead52eb98c180ada68808591f133a34f0a7548a5ab13db711db62d3",
+  "evaluation_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773",
+  "approval_sha256": "8a4e01b6fe09f847ff59375078ce530510c59d3738614a9b00c490054dac297d",
+  "prior_archive_sha256": "eeb40a908668fa338285b344adaed901297cf45e98720c8bd1a7c8bc3a8576b7",
+  "validated": {
+    "gemma-31b-large-100m-each": {
+      "yaml_sha256": "1ff00d4a62220bb9094d026cca2efd0228bbb82dc90162267fdd4f7df2a2d098",
+      "prior_yaml_sha256": "ce117ea6d70f1252fdaade615457157b3ccf62780a4bfab01289de58b1c3cf73",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "916e6c6089d6fb09b56fdb9a61ba91f02a965718b32008432f1d92aa20bb060c"
+    },
+    "gemma-31b-large-250m-each": {
+      "yaml_sha256": "5f1bcb13edbbcb4282636b9a71826e1794dcfd45558119818669962bac18a986",
+      "prior_yaml_sha256": "242ee2a3c9842f161d06c28a3fbfe012407b41a25dce796d1e83f23b0a3a9afa",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "94c14fce67e7586104b6dc2258c7e4180041a8c7c47881ad5b14b0224a5ffedf"
+    },
+    "gemma-31b-large-50m-each": {
+      "yaml_sha256": "3a4a62907c2949a4911b8bcf0ae565d86aaab39387a785a6ee861a7098292757",
+      "prior_yaml_sha256": "41e95b887c842699c50a13a23520b768f675aaf0bb9d68031009b8394df6012e",
+      "ordinary_cli_exit": 0,
+      "normalized_recipe": "edd58359f367e2a40a16db4d95a2a285a9691e6da14f1e8f7cdd61dacbdf5a59"
+    }
+  },
+  "prior_release": "efb4bd5e5cb95ce7a37da3cdb4bd63d4ff82c7b7600b04d3a914f1e8bc2977e0",
+  "trained_parent_splice_audit_sha256": "d728def7ab5b15001956a0cea0c3a5fdc9e56672131873ae7c3c65b4f9a09742",
+  "changed_runtime_paths": [
+    "genealogy_artifacts/posttrain_recipe.py",
+    "genealogy_artifacts/posttrain_zero3.py"
+  ],
+  "worker_qualification_sha256": "7ed4cab306c13e6898c462e1df17a9ede79c3cd7fd30c19edb488d5c99a95e11",
+  "rollout_action_format": "gemma_native_tool_turn_json",
+  "sync_first_checkpoint": true
+}

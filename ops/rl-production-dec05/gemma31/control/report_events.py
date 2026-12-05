@@ -57,7 +57,8 @@ def events(lane, now):
     for host in progress.get("hosts", []):
         for unit, value in host["units"].items():
             if value.get("ActiveState") == "failed":
-                key = f"failed-{host['rank']}-{unit}-{value.get('ExecMainStatus')}"
+                launch = started["utc"] if started else "prelaunch"
+                key = f"failed-{launch}-{host['rank']}-{unit}-{value.get('ExecMainStatus')}"
                 yield (
                     key,
                     (

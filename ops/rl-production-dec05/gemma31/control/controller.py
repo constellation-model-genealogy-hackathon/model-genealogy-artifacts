@@ -48,6 +48,12 @@ def folder(lane):
 
 
 def production_profile(lane):
+    recovery = folder(lane) / "tp-recovery-selected.json"
+    if recovery.exists():
+        profile = D / "candidate-tp-recovery"
+        if read(recovery)["release"] != read(profile / "profile.json")["release"]:
+            raise ValueError("Selected TP recovery runtime identity mismatch")
+        return profile
     marker = folder(lane) / "native-tool-turn-selected.json"
     if not marker.exists():
         return PROFILE
