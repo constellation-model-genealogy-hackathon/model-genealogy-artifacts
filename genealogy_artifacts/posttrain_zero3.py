@@ -401,6 +401,43 @@ def _inactive_zero_hook(*args):
     return None
 
 
+def gathered_policy_free_bytes(required, *, reclaim, rank):
+    """Count bytes returned by the CUDA driver on this rank's current device."""
+    device = torch.cuda.current_device()
+    free, _ = torch.cuda.mem_get_info(device)
+    if free >= required or not reclaim:
+        return free
+    # A completed scoring pass or CUDA graph can leave allocator segments idle.
+    # Outstanding stream uses and live tensors do not count as available memory.
+    before = {
+        "driver_free": free,
+        "allocated": torch.cuda.memory_allocated(device),
+        "reserved": torch.cuda.memory_reserved(device),
+    }
+    gc.collect()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info(device)
+    print(
+        json.dumps(
+            {
+                "event": "gathered_policy_memory_retry",
+                "rank": rank,
+                "device": device,
+                "required": required,
+                "before": before,
+                "after": {
+                    "driver_free": free,
+                    "allocated": torch.cuda.memory_allocated(device),
+                    "reserved": torch.cuda.memory_reserved(device),
+                },
+            }
+        ),
+        flush=True,
+    )
+    return free
+
+
 def rollout_weight_context(engine, mesh, stage):
     """Gather the live ZeRO weights once while HF generates an RL batch."""
     if stage.get("rollout_backend") == "tensor_parallel_envscaler":
@@ -521,7 +558,11 @@ def rollout_weight_context(engine, mesh, stage):
         required = sum(
             p.ds_numel * p.element_size() for p in engine.module.parameters()
         )
-        free, _ = torch.cuda.mem_get_info()
+        free = gathered_policy_free_bytes(
+            required,
+            reclaim=engine.module.config.model_type == "gpt_oss",
+            rank=mesh.rank,
+        )
         if free < required:
             raise ValueError(
                 f"Gathered rollout needs {required} additional weight bytes per GPU, "
