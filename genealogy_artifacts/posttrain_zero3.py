@@ -25,7 +25,6 @@ import torch
 import torch.distributed as dist
 
 from .lora import base_identity
-from .packing import best_fit_packs
 from .posttrain import (
     aggregate,
     evaluate_cases,
@@ -805,25 +804,7 @@ def rl_plan(batch, trajectories, spec, world):
         # Pack globally before rank assignment so spare capacity on one rank
         # can absorb a shorter transcript originally generated on another.
         pairs = [scoring_row(pair) for pair in weighted if pair[1]]
-        packs = []
-        for agentic, width_limit in (
-            (False, spec["micro_batch_size"]),
-            (True, spec.get("agent_micro_batch_size", 1)),
-        ):
-            rows = [pair for pair in pairs if bool(pair[0].task.agent) == agentic]
-            lengths = [len(item.tokens) for item, _ in rows]
-            if any(n > spec["context"] for n in lengths):
-                raise ValueError("GRPO transcript exceeds configured context")
-            packs.extend(
-                [rows[i] for i in indices]
-                for indices in best_fit_packs(
-                    lengths,
-                    spec.get("score_pack_tokens", spec["context"]),
-                    window=max(1, len(rows)),
-                    max_examples=width_limit,
-                )
-            )
-        local = [packs]
+        local = [rl_minibatches(pairs, spec)]
     else:
         local = [
             rl_minibatches([scoring_row(pair) for pair in shard], spec)

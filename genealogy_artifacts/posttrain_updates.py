@@ -16,7 +16,7 @@ from .attention import (
     register_packed_attention,
 )
 from .fused_loss import patch_fused_loss
-from .packing import collate
+from .packing import best_fit_packs, collate
 from .posttrain_data import Example
 from .posttrain_rollouts import Trajectory, padded, rollout
 from .posttrain_weights import GEMMA_TEXT
@@ -473,9 +473,60 @@ def rollout_statistics(batch, generated, width):
     return all_tokens, dict(distribution)
 
 
+def action_limited_packs(lengths, actions, token_target, action_target, max_examples):
+    """Best-fit whole transcripts within both the context and vocabulary-head budgets."""
+    bins = []
+    free = []
+    # Keep the same ordering and tie break as best_fit_packs when the action
+    # target is inactive. A single large episode always remains intact.
+    for i in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
+        length, count = lengths[i], actions[i]
+        slot = min(
+            (
+                j
+                for j, (tokens, labels) in enumerate(free)
+                if len(bins[j]) < max_examples and tokens >= length and labels >= count
+            ),
+            key=lambda j: (free[j][0], j),
+            default=None,
+        )
+        if slot is None:
+            slot = len(bins)
+            bins.append([])
+            free.append((token_target, action_target))
+        bins[slot].append(i)
+        tokens, labels = free[slot]
+        free[slot] = (tokens - length, labels - count)
+    return bins
+
+
 def rl_minibatches(effective, spec):
     text = [pair for pair in effective if not pair[0].task.agent]
     agentic = [pair for pair in effective if pair[0].task.agent]
+    if spec.get("score_best_fit"):
+        packed = []
+        for rows, width in (
+            (text, spec["micro_batch_size"]),
+            (agentic, spec.get("agent_micro_batch_size", 1)),
+        ):
+            lengths = [len(t.tokens) for t, _ in rows]
+            if any(n > spec["context"] for n in lengths):
+                raise ValueError("GRPO transcript exceeds configured context")
+            token_target = spec.get("score_pack_tokens", spec["context"])
+            if "score_pack_actions" in spec:
+                plan = action_limited_packs(
+                    lengths,
+                    [sum(t.mask) for t, _ in rows],
+                    token_target,
+                    spec["score_pack_actions"],
+                    width,
+                )
+            else:
+                plan = best_fit_packs(
+                    lengths, token_target, window=max(len(rows), 1), max_examples=width
+                )
+            packed.extend([rows[i] for i in pack] for pack in plan)
+        return packed
     if spec.get("logprob_backend") == "packed":
         return [
             pack

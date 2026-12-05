@@ -145,6 +145,7 @@ def validate_stage(step, datasets):
                 "rollout_session_batch_size",
                 "rollout_response_quantum",
                 "score_pack_tokens",
+                "score_pack_actions",
                 "score_best_fit",
                 "score_weight_cache_bytes",
                 "compile_policy_loss",
@@ -522,6 +523,12 @@ def validate_stage(step, datasets):
             raise ValueError(
                 "score_best_fit requires a boolean and packed GRPO scoring"
             )
+        if "score_pack_actions" in step:
+            integer(step["score_pack_actions"], "score_pack_actions")
+            if not step.get("score_best_fit"):
+                raise ValueError(
+                    "score_pack_actions requires best-fit packed GRPO scoring"
+                )
         if "score_pack_tokens" in step:
             integer(step["score_pack_tokens"], "score_pack_tokens", step["context"])
             if step["logprob_backend"] != "packed":

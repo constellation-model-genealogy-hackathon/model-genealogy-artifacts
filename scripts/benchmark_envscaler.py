@@ -140,6 +140,8 @@ def fixture(args):
         stage["score_best_fit"] = True
     if args.score_pack_tokens is not None:
         stage["score_pack_tokens"] = args.score_pack_tokens
+    if getattr(args, "score_pack_actions", None) is not None:
+        stage["score_pack_actions"] = args.score_pack_actions
     if args.response_quantum is not None:
         stage["rollout_response_quantum"] = args.response_quantum
     if args.lookup_tokens is not None:
@@ -646,6 +648,7 @@ def verify(args):
         "rollout_group_shard_size",
         "rollout_session_batch_size",
         "score_pack_tokens",
+        "score_pack_actions",
         "score_best_fit",
         "score_weight_cache_bytes",
         "rollout_prompt_lookup_tokens",
@@ -1126,6 +1129,11 @@ def main():
     )
     f.add_argument(
         "--score-pack-tokens", type=int, help="Total transcript tokens per scoring pack"
+    )
+    f.add_argument(
+        "--score-pack-actions",
+        type=int,
+        help="Generated action positions per best-fit pack",
     )
     f.add_argument(
         "--session-batch",

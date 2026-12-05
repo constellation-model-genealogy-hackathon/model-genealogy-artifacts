@@ -67,6 +67,78 @@ FAMILIES = [
 TOKENIZER = SimpleNamespace(pad_token_id=0, eos_token_id=2)
 
 
+@pytest.mark.parametrize("family", [Gemma4UnifiedTextConfig, Gemma4TextConfig])
+def test_action_bounded_scoring_preserves_gemma_adam(family):
+    from copy import deepcopy
+
+    from genealogy_artifacts.posttrain_updates import rl_minibatches
+
+    stage = dict(
+        logprob_backend="packed",
+        temperature=0.8,
+        clip_ratio=0.2,
+        context=16,
+        score_pack_tokens=32,
+        score_best_fit=True,
+        micro_batch_size=4,
+        agent_micro_batch_size=4,
+    )
+    tasks = [Task(str(i), [], agent={"kind": "envscaler"}) for i in range(2)]
+    reference = student(family)
+    models = [reference, deepcopy(reference)]
+    optimizers = [torch.optim.AdamW(m.parameters(), lr=1e-5) for m in models]
+    for step in range(3):
+        rows = []
+        for i in range(16):
+            n = 4 + (3 * i + step) % 9
+            mask = [False] + [j % 3 != 0 for j in range(1, n)]
+            row = Trajectory(
+                tasks[i // 8],
+                [(j + i + step) % 55 + 1 for j in range(n)],
+                mask,
+                reward=0 if i < 8 else (i % 8) / 7,
+            )
+            rows.append(row)
+        denom = sum(sum(t.mask) for t in rows)
+        weighted = [
+            (t, a)
+            for t, a in zip(
+                rows, group_advantages([r.reward for r in rows], 8), strict=True
+            )
+            if a
+        ]
+        outputs = []
+        for model, opt, spec in zip(
+            models, optimizers, (stage, dict(stage, score_pack_actions=8)), strict=True
+        ):
+            packs = rl_minibatches(weighted, spec)
+            traces = {}
+            loss = 0.0
+            opt.zero_grad()
+            for pack in packs:
+                obj, old = rl_objective(model, TOKENIZER, spec, pack, None)
+                for (r, _), values in zip(
+                    pack, old.split([sum(r.mask) for r, _ in pack]), strict=True
+                ):
+                    traces[r.tokens[0]] = values
+                (obj / denom).backward()
+                loss += float(obj.detach()) / denom
+            grads = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+            norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 0.06, error_if_nonfinite=True
+            )
+            opt.step()
+            outputs.append((traces, loss, grads, norm, len(packs)))
+        a, b = outputs
+        assert b[-1] > a[-1]
+        torch.testing.assert_close(a[:-1], b[:-1], rtol=1e-4, atol=3e-6)
+        for p, q in zip(models[0].parameters(), models[1].parameters(), strict=True):
+            torch.testing.assert_close(p, q, rtol=1e-4, atol=3e-6)
+            torch.testing.assert_close(
+                optimizers[0].state[p], optimizers[1].state[q], rtol=1e-4, atol=3e-6
+            )
+
+
 def student(family, device="cpu"):
     args = dict(
         vocab_size=64,
