@@ -68,6 +68,20 @@ TOKENIZER = SimpleNamespace(pad_token_id=0, eos_token_id=2)
 
 
 @pytest.mark.parametrize("family", [Gemma4UnifiedTextConfig, Gemma4TextConfig])
+def test_empty_cpu_scoring_rank_traverses_trainable_parameters(family):
+    from genealogy_artifacts.posttrain_updates import sft_nll
+
+    model = student(family)
+    result = sft_nll(model, TOKENIZER, [], dummy_token=1)
+    assert result.shape == (0,)
+    result.sum().backward()
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            assert parameter.grad is not None
+            assert torch.count_nonzero(parameter.grad) == 0
+
+
+@pytest.mark.parametrize("family", [Gemma4UnifiedTextConfig, Gemma4TextConfig])
 def test_action_bounded_scoring_preserves_gemma_adam(family):
     from copy import deepcopy
 

@@ -296,6 +296,13 @@ def sft_nll(
     nll=_token_nll,
 ):
     if model.device.type != "cuda":
+        if not rows:
+            # Idle ZeRO ranks still participate in the same forward and backward.
+            tokens = torch.full(
+                (1, 2), dummy_token, dtype=torch.long, device=model.device
+            )
+            run = model if forward is None else forward
+            return run(input_ids=tokens, use_cache=False).logits.reshape(-1)[:0].float()
         return -token_logps(
             model,
             [row.tokens for row in rows],
@@ -474,7 +481,7 @@ def rollout_statistics(batch, generated, width):
 
 
 def action_limited_packs(lengths, actions, token_target, action_target, max_examples):
-    """Best-fit whole transcripts within both the context and vocabulary-head budgets."""
+    """Pack whole transcripts within the context and vocabulary-head budgets."""
     bins = []
     free = []
     # Keep the same ordering and tie break as best_fit_packs when the action
