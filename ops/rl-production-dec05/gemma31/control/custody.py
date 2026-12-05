@@ -9,6 +9,7 @@ from controller import (
     END,
     R,
     production_profile,
+    reused_pair,
     folder,
     pair,
     put,
@@ -349,7 +350,8 @@ def main():
         return
     with (loc / "custody.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        while time.time() < END:
+        cutoff = reused_pair.guest_cutoff() if a.lane == "gpt" else END
+        while time.time() < cutoff:
             try:
                 progress = (
                     read(loc / "progress.json")

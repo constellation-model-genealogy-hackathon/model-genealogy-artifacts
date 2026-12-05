@@ -1,18 +1,17 @@
 """Authenticate the GPT owner's existing-host transfer before any Gemma host operation."""
 
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 
-from fleet import D
+from fleet import D, END
 
 
 HOSTS = (
     ("inst_gckF_rGuhS4v6aZHx0LbN", "gemma-12b-dec04-04-r1", "10.78.40.4"),
     ("inst_kPV14zJm6NTKSZzO_dqcK", "gemma-12b-dec04-11-r2", "10.78.40.6"),
 )
-CONTRACTION = int(datetime(2026, 12, 5, 11, tzinfo=timezone.utc).timestamp())
+EXTENSION_ORDER = "ordr_wS_ZtSn0lPiozr1X-NsHw"
 HANDOFF = D.parents[1] / "outputs/sft-mfu-dec04/deadline/richmond/gpt20-rl/31b-handoff"
 
 
@@ -71,5 +70,5 @@ def release():
 
 
 def guest_cutoff():
-    # Extending the inherited guests requires a new explicit portfolio handoff.
-    return CONTRACTION
+    # The filled 03:00–06:00 Richmond order is assigned to these same two guests.
+    return END

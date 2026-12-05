@@ -439,7 +439,7 @@ def tick(lane):
     result = dict(
         as_of=utc(),
         selected_profile=read(production_profile(lane) / "profile.json"),
-        order=SLOTS[lane][0] if lane != "gpt" else None,
+        order=SLOTS[lane][0] if lane != "gpt" else reused_pair.EXTENSION_ORDER,
         instances=rows,
         parent=spec,
         phase="awaiting allocation",
@@ -472,6 +472,9 @@ def tick(lane):
             )
     start = SLOTS[lane][1] if lane != "gpt" else 0
     if lane == "gpt":
+        if contraction - 900 <= now < contraction + 900:
+            path = loc / ("retention-before-0300.json" if now < contraction else "retention-after-0300.json")
+            save(path, dict(as_of=utc(), order=reused_pair.EXTENSION_ORDER, cutoff=reused_pair.guest_cutoff(), instances=rows))
         handoff = reused_pair.release()
         if not handoff or now >= result["scheduled_end"]:
             result["phase"] = (
