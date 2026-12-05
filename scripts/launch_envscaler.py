@@ -197,6 +197,22 @@ def bind(args):
             stage_spec["rollout_session_batch_size"] = min(
                 stage_spec["rollout_session_batch_size"], 4
             )
+    if (
+        args.h100
+        and student == "gpt-oss-20b"
+        and stage_spec["rollout_backend"] == "replicated_envscaler"
+    ):
+        stage_spec["agent_rollout_batch_size"] = min(
+            stage_spec["agent_rollout_batch_size"], 4
+        )
+        stage_spec["rollout_session_batch_size"] = stage_spec[
+            "agent_rollout_batch_size"
+        ]
+        stage_spec["rollout_prefill_chunk_tokens"] = 128
+        if "score_weight_cache_bytes" in stage_spec:
+            stage_spec["score_weight_cache_bytes"] = min(
+                stage_spec["score_weight_cache_bytes"], 1 << 30
+            )
     if args.h100 and "score_weight_cache_bytes" in stage_spec:
         stage_spec["score_weight_cache_bytes"] = min(
             stage_spec["score_weight_cache_bytes"], 8 << 30
@@ -286,7 +302,13 @@ def run(args):
         sys.argv.append("--node-local-output")
     if args.resume:
         sys.argv.append("--resume")
-    if student == "apertus-8b" and recipe.evaluations:
+    if args.defer_initial_evaluation and student not in {"apertus-8b", "gpt-oss-20b"}:
+        raise ValueError(
+            "Deferred production evaluation supports Apertus and GPT-OSS 20B"
+        )
+    if (
+        student == "apertus-8b" or args.defer_initial_evaluation
+    ) and recipe.evaluations:
         sys.argv.append("--defer-initial-evaluation")
     posttrain.main()
 
@@ -330,6 +352,11 @@ def main():
     mode.add_argument("--validate", action="store_true")
     launch.add_argument("--node-local-output", action="store_true")
     launch.add_argument("--resume", action="store_true")
+    launch.add_argument(
+        "--defer-initial-evaluation",
+        action="store_true",
+        help="Evaluate the authenticated frozen SFT parent after GRPO",
+    )
     for command in (binder, launch):
         command.add_argument(
             "--student",

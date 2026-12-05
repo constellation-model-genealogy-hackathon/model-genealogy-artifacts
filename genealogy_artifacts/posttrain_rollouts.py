@@ -85,6 +85,7 @@ def sample(
     stops=None,
     share_prefill=False,
     custom_generate=None,
+    prefill_chunk_size=None,
 ):
     ids, attention = padded(prompts, tokenizer.pad_token_id, model.device, left=True)
     stops = stops if stops is not None else eos_ids(model, tokenizer)
@@ -97,6 +98,10 @@ def sample(
         "cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"
     ):
         kwargs = {}
+        if prefill_chunk_size is not None and ids.size(1) > prefill_chunk_size:
+            if share_prefill or custom_generate is not None:
+                raise ValueError("Chunked HF prefill requires a fresh HF cache")
+            kwargs["prefill_chunk_size"] = prefill_chunk_size
         if share_prefill and min(map(len, prompts)) > 1:
             unique = {}
             indices = [unique.setdefault(tuple(row), len(unique)) for row in prompts]

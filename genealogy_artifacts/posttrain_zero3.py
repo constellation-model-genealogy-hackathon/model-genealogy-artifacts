@@ -79,7 +79,7 @@ from .posttrain_weights import (
     TensorWriter,
     checkpoint_tensors,
     construct_sharded_model,
-    load_apertus_evaluation_parent,
+    load_frozen_evaluation_parent,
     load_sharded,
     read_config,
     replicated_initializer_identity,
@@ -725,7 +725,9 @@ class CollectiveRollouts:
         stops = list(
             dict.fromkeys([*self.adapter.stops, *eos_ids(self.model, self.tokenizer)])
         )
-        sampler = partial(sample, synced_gpus=False, stops=stops)
+        sampler = partial(
+            sample, synced_gpus=False, stops=stops, prefill_chunk_size=128
+        )
         metrics = {}
         for name, spec in recipe.evaluations.items():
 
@@ -881,7 +883,7 @@ def evaluate_immutable_parent(
     mesh.on_hosts(verify_host)
     devices = [device] if device.type == "cuda" else []
     with torch.random.fork_rng(devices=devices):
-        model = mesh.all(load_apertus_evaluation_parent, parent, device)
+        model = mesh.all(load_frozen_evaluation_parent, parent, device)
         sampler = CollectiveRollouts(mesh, model, tokenizer, template_date)
         return sampler.evaluate(recipe, sources, "initial")
 
@@ -2049,12 +2051,12 @@ def run_locked(
     if release := os.environ.get("GENEALOGY_RL_RELEASE"):
         contract["rl_release"] = release
     if defer_initial_evaluation:
-        if (
-            mesh.root(read_config, recipe.model["checkpoint"]).model_type
-            != "apertus1p5_text"
-        ):
+        if mesh.root(read_config, recipe.model["checkpoint"]).model_type not in {
+            "apertus1p5_text",
+            "gpt_oss",
+        }:
             raise ValueError(
-                "Deferred parent evaluation requires an Apertus text policy"
+                "Deferred parent evaluation requires an Apertus or GPT-OSS text policy"
             )
         contract["deferred_initial_evaluation"] = True
     if state is not None:

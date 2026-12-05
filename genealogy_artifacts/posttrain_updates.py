@@ -582,7 +582,7 @@ def rl_objective(model, tokenizer, spec, minibatch, old, *, forward=None):
                 "Compiled loss requires a CUDA BF16 Gemma, GPT-OSS or Llama policy"
             )
         nll = _compiled_token_nll
-    if model.config.model_type in GEMMA_TEXT:
+    if model.config.model_type in {*GEMMA_TEXT, "gpt_oss"}:
         nll = partial(gemma_policy_nll, nll=nll)
     if spec["logprob_backend"] == "packed":
         rows = [

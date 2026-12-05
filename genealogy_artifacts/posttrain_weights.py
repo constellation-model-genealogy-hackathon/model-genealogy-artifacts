@@ -288,6 +288,24 @@ def replicated_initializer_identity(path, mesh):
 
 
 @torch.no_grad()
+def load_frozen_evaluation_parent(path, device):
+    config = read_config(path)
+    if config.model_type != "gpt_oss":
+        return load_apertus_evaluation_parent(path, device)
+
+    # Read the selected BF16 export with the same name/shape/tie checks as ZeRO.
+    # Construct directly on the destination to avoid a second full host copy.
+    from transformers.initialization import no_init_weights
+
+    with torch.device(device), no_init_weights():
+        model = construct_sharded_model(config)
+    files = TensorFiles(path, config)
+    for target, names in layout(model, files):
+        target.copy_(read_parameter(files, names, target.shape, target.dtype))
+    return model.requires_grad_(False).eval()
+
+
+@torch.no_grad()
 def load_apertus_evaluation_parent(path, device):
     """Restore the pinned parent in a separate BF16 SDPA evaluator."""
     if read_config(path).model_type != "apertus1p5_text":
