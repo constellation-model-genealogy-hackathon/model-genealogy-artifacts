@@ -317,7 +317,7 @@ def start_async(lane, step, operation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("lane", choices=("small", "1b"))
+    parser.add_argument("lane", choices=("small", "1b", "gpt"))
     parser.add_argument("action", choices=("watch", "archive", "publish"))
     parser.add_argument("--step", type=int, choices=(8, 16))
     a = parser.parse_args()

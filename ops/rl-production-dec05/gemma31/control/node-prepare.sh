@@ -6,6 +6,10 @@ root=/srv/gemma31-rl
 cd "$root"
 address=${1:?assigned private address}
 slot=${2:?logical host rank}
+peer=${3:?peer address}
+lane=${4:?assigned lane}
+[[ "$lane" == 1b || "$lane" == small || "$lane" == gpt ]]
+limit=3700; if [[ "$lane" == 1b ]]; then limit=7600; fi
 [[ "$slot" == 0 || "$slot" == 1 ]]
 mkdir -p logs bootstrap cache ingress control
 exec 9>logs/prepare.lock
@@ -39,7 +43,11 @@ date -u +%FT%TZ >logs/network.ready
 rsh="ssh -i $root/control/source-read -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$root/control/source.known"
 pull() {
     local name=$1 sha=$2
-    rsync -a --partial --timeout=180 --bwlimit=7600 -e "$rsh" "root@10.78.40.40:bootstrap/$name" "$root/bootstrap/$name"
+    if [[ "$lane" == gpt ]]; then
+        rsync -a --partial --bwlimit="$limit" "/mnt/gemma12/custody/goldfield-31b-rl-release/bootstrap/$name" "$root/bootstrap/$name"
+    else
+        rsync -a --partial --timeout=180 --bwlimit="$limit" -e "$rsh" "root@10.78.40.40:bootstrap/$name" "$root/bootstrap/$name"
+    fi
     echo "$sha  $root/bootstrap/$name" | sha256sum --quiet -c -
 }
 pull runtime.tar.zst c937c62a13c04fb2a87c822a4abce6bc57f2036a7dbb5f9db50916126090a40e
@@ -54,7 +62,6 @@ CUDA_VISIBLE_DEVICES= python -c 'from deepspeed.ops.op_builder import CPUAdamBui
 # A read-only view on head zero exposes solely the copied SFT inputs to head one.
 if [[ "$slot" == 0 ]]; then
     sender=$(command -v rrsync)
-    peer=${address%.*}.$((${address##*.}+1))
     auth="restrict,from=\"$peer\",command=\"$sender -ro $root/ingress\" $(cat control/peer.pub)"
     grep -Fqx "$auth" /root/.ssh/authorized_keys || echo "$auth" >> /root/.ssh/authorized_keys
 fi

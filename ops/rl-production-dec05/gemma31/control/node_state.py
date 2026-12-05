@@ -32,6 +32,7 @@ def selected(row):
         "peak_allocated_gib",
         "peak_reserved_gib",
         "counts",
+        "sources",
     )
     out = {k: row[k] for k in keys if k in row}
     seconds = out.get("step_seconds_before_checkpoint", 0)
@@ -40,7 +41,9 @@ def selected(row):
         and row.get("generated_tokens_per_second") is not None
         and row.get("generation_seconds")
     ):
-        actions = round(row["generated_tokens_per_second"] * row["generation_seconds"])
+        actions = row.get("sources", {}).get("rl", {}).get("generated_tokens")
+        if actions is None:
+            actions = round(row["generated_tokens_per_second"] * row["generation_seconds"])
         out["end_to_end_action_tokens_per_second"] = actions / seconds
         out["generated_actions"] = actions
     return out

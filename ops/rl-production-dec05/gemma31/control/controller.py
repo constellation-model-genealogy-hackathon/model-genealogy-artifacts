@@ -1,4 +1,4 @@
-"""Run the two filled Richmond reservations at their observed safe boundaries."""
+"""Run the two filled Richmond pairs and the separately released GPT pair."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,9 @@ import tarfile
 import time
 
 from fleet import D, END, IB, POOL, SLOTS, save, sf
+from lower_parents import selection_for
+import reused_pair
+from update_timing import write_first_updates
 
 R = D.parents[1]
 BASE = "/srv/gemma31-rl"
@@ -24,6 +27,7 @@ PROFILE = D / "selected-worker-cb48c80f"
 SPECS = {
     "1b": ["inst_W1AlDz70MprK5LdoiJKFB", "inst_HVexujAOf4hC8wRimSeLm"],
     "small": ["inst_LVQhUBQa1jakPaohoGIHR", "inst_Qtz6GfwYHVEvFkNMORblc"],
+    "gpt": [host[0] for host in reused_pair.HOSTS],
 }
 
 
@@ -44,6 +48,8 @@ def folder(lane):
 
 
 def addr(lane, rank):
+    if lane == "gpt":
+        return reused_pair.HOSTS[rank][2]
     return f"10.78.40.{SLOTS[lane][2] + rank}"
 
 
@@ -54,7 +60,7 @@ def pair(fn):
 
 def selection(lane):
     dest = folder(lane) / "selection.json"
-    if dest.exists():
+    if lane == "1b" and dest.exists():
         return read(dest)
     if lane == "1b":
         source = R / "outputs/gemma31-1b-rl-dec05/job/source/verified.json"
@@ -65,42 +71,24 @@ def selection(lane):
             and mirror["pointer_sha256"] == receipt["pointer_sha256"]
         )
     else:
-        area = R / "outputs/sft-mfu-dec04"
-        winner = area / "gemma-opt/sf-goldfield/custody/first-lower-rl-parent.json"
-        alias = area / "deadline/gemma-firm-sf/goldfield-custody/rl-reader-smaller.json"
-        if not winner.exists() or not alias.exists():
+        receipt = selection_for(lane, read(PROFILE / "profile/bindings.json"))
+        if not receipt:
             return None
-        row = read(winner)
-        claim = read(alias)
-        name = row["name"]
-        binding = next(
-            x
-            for x in read(PROFILE / "profile/bindings.json")["parents"]
-            if x["id"] == name
-        )
-        assert (
-            name in {"gemma-31b-large-50m-each", "gemma-31b-large-100m-each"}
-            and claim["relative"] == name
-        )
-        assert (
-            row["fingerprint"] == claim["fingerprint"]
-            and row["private_pointer_sha256"] == claim["pointer_sha256"]
-        )
-        assert (
-            row["steps"] == binding["terminal_updates"]
-            and claim["weight_files"] == 832
-            and claim["weight_bytes"] == 61394787376
-        )
-        receipt = dict(
-            endpoint=name,
-            fingerprint=row["fingerprint"],
-            pointer_sha256=claim["pointer_sha256"],
-            sft_execution_recipe=binding["execution_recipe"],
-            optimizer_updates=row["steps"],
-            supervised_tokens=row["supervised"],
-            source_election=str(winner),
-            source_access=str(alias),
-        )
+        if dest.exists():
+            prior = read(dest)
+            if any(
+                prior.get(k) != receipt[k]
+                for k in (
+                    "endpoint",
+                    "fingerprint",
+                    "pointer_sha256",
+                    "sft_execution_recipe",
+                )
+            ):
+                raise ValueError(
+                    "Saved lane selection disagrees with the terminal election"
+                )
+            return prior
     save(dest, receipt)
     return receipt
 
@@ -109,13 +97,18 @@ def inventory(lane):
     result = []
     for rank, id_ in enumerate(SPECS[lane]):
         row = sf("instances", "get", id_)
+        name = (
+            reused_pair.HOSTS[rank][1]
+            if lane == "gpt"
+            else f"gemma31-rl-dec05-{lane}-{rank}"
+        )
         if (
             row["id"],
             row["name"],
             row["pool"]["id"],
             row["private_ip"],
             row["infiniband_partition"],
-        ) != (id_, f"gemma31-rl-dec05-{lane}-{rank}", POOL, addr(lane, rank), IB):
+        ) != (id_, name, POOL, addr(lane, rank), IB):
             raise ValueError(f"Unexpected allocation for logical rank {rank}")
         result.append(
             {
@@ -133,6 +126,10 @@ def inventory(lane):
 
 
 def protect(lane, rows):
+    if lane == "gpt":
+        raise ValueError(
+            "Retention of the inherited pair belongs to the portfolio owner"
+        )
     if any(row["status"] != "running" for row in rows):
         return
     for row in rows:
@@ -242,6 +239,16 @@ def bootstrap(lane, rank):
         if read(marker)["profile"] != read(PROFILE / "profile.json")["archive_sha256"]:
             raise ValueError("Guest bootstrap belongs to a different worker selection")
         return
+    if lane == "gpt":
+        # Validate idle GPUs and free native worker ports after the donor signs the handoff.
+        remote(
+            lane,
+            rank,
+            "set -eu; pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader); "
+            'test -z "$pids"; listeners=$(ss -H -lnt | awk '
+            + shlex.quote("$4 ~ /:(18869|18870|18871|18872|18873|29513)$/ {print $4}")
+            + '); test -z "$listeners"',
+        )
     check = shlex.quote(" " + addr(lane, rank) + "/")
     remote(
         lane,
@@ -312,7 +319,14 @@ def bootstrap(lane, rank):
         lane,
         rank,
         "prepare",
-        ["/bin/bash", BASE + "/control/node-prepare.sh", addr(lane, rank), str(rank)],
+        [
+            "/bin/bash",
+            BASE + "/control/node-prepare.sh",
+            addr(lane, rank),
+            str(rank),
+            addr(lane, 1),
+            lane,
+        ],
         log="prepare.log",
     )
     save(marker, dict(utc=utc(), instance=SPECS[lane][rank], profile=digest))
@@ -369,12 +383,12 @@ def tick(lane):
     result = dict(
         as_of=utc(),
         selected_profile=read(PROFILE / "profile.json"),
-        order=SLOTS[lane][0],
+        order=SLOTS[lane][0] if lane != "gpt" else None,
         instances=rows,
         parent=spec,
         phase="awaiting allocation",
-        scheduled_start=SLOTS[lane][1],
-        scheduled_end=END,
+        scheduled_start=SLOTS[lane][1] if lane != "gpt" else None,
+        scheduled_end=reused_pair.guest_cutoff() if lane == "gpt" else END,
         committed_updates=0,
     )
     now = time.time()
@@ -398,8 +412,20 @@ def tick(lane):
                     "instances": four,
                 },
             )
-    if now < SLOTS[lane][1] or any(row["status"] != "running" for row in rows):
-        if now >= SLOTS[lane][1]:
+    start = SLOTS[lane][1] if lane != "gpt" else 0
+    if lane == "gpt":
+        handoff = reused_pair.release()
+        if not handoff or now >= result["scheduled_end"]:
+            result["phase"] = (
+                "awaiting verified GPT20 handoff"
+                if not handoff
+                else "outside assigned availability"
+            )
+            save(loc / "progress.json", result)
+            return
+        result["handoff"] = handoff
+    if now < start or any(row["status"] != "running" for row in rows):
+        if now >= start:
             result["phase"] = (
                 "partial allocation"
                 if any(row["status"] == "running" for row in rows)
@@ -410,8 +436,9 @@ def tick(lane):
             ]
         save(loc / "progress.json", result)
         return
-    if not (loc / "critical.json").exists() or any(
-        row["priority_level"] != "critical" for row in rows
+    if lane != "gpt" and (
+        not (loc / "critical.json").exists()
+        or any(row["priority_level"] != "critical" for row in rows)
     ):
         protect(lane, rows)
     pair(lambda rank: bootstrap(lane, rank))
@@ -438,7 +465,13 @@ def tick(lane):
                 lane,
                 0,
                 "parent",
-                ["/bin/bash", BASE + "/control/node-parent.sh", "0"],
+                [
+                    "/bin/bash",
+                    BASE + "/control/node-parent.sh",
+                    "0",
+                    addr(lane, 0),
+                    lane,
+                ],
                 log="parent.log",
             )
             save(loc / "pull-0.json", dict(utc=utc()))
@@ -511,6 +544,8 @@ def tick(lane):
                 and row.get("step_seconds_before_checkpoint")
             ]
             if observed:
+                if lane == "1b":
+                    write_first_updates(loc, result)
                 warm = observed[-3:]
                 mean = sum(row["step_seconds_before_checkpoint"] for row in warm) / len(
                     warm
@@ -560,8 +595,13 @@ def main():
                     raise
             if a.once:
                 return
-            until = SLOTS[a.lane][1] - time.time()
-            time.sleep(45 if until > 90 else 12)
+            if a.lane == "gpt":
+                time.sleep(
+                    12 if (reused_pair.HANDOFF / "released.json").is_file() else 45
+                )
+            else:
+                until = SLOTS[a.lane][1] - time.time()
+                time.sleep(45 if until > 90 else 12)
 
 
 if __name__ == "__main__":

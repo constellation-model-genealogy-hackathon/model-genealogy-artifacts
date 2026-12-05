@@ -1,0 +1,1 @@
+{"distinct_election": true, "missing_or_incomplete_donor_handoff_rejected": true, "mutated_election_rejected": true, "partial_reader_waits": true, "two_phase_rows_verified": true}
