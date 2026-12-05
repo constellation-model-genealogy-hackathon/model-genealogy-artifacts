@@ -1,0 +1,15 @@
+{
+  "utc": "2026-12-05T05:55:15.295834+00:00",
+  "user_instruction": "Use the template fix on Richmond Gemma.",
+  "delivered_by": "01a241d7-576a-7ed0-9be0-b01f165e7bdf",
+  "profile": "891dcb0b370ea3d9bf70f17baa28e604ca54595a44792191a5a63b12336bd9d3",
+  "release": "a0da260bfbd894a48c478220c6b876b20e46e801dfd6b036bd84b4076cc3a1ef",
+  "parent_audit_sha256": "d728def7ab5b15001956a0cea0c3a5fdc9e56672131873ae7c3c65b4f9a09742",
+  "scope": [
+    "1b",
+    "small",
+    "gpt"
+  ],
+  "training_worker": "cb48c80fab64008965378f168108eadf5b8a0f0e916eb4ece0da3936a84c181c",
+  "evaluation_worker": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773"
+}

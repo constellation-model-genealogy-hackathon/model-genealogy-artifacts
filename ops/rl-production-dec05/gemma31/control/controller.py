@@ -23,7 +23,7 @@ from update_timing import write_first_updates
 
 R = D.parents[1]
 BASE = "/srv/gemma31-rl"
-PROFILE = D / "selected-worker-cb48c80f"
+PROFILE = D / "candidate-turn-close-106"
 SPECS = {
     "1b": ["inst_W1AlDz70MprK5LdoiJKFB", "inst_HVexujAOf4hC8wRimSeLm"],
     "small": ["inst_LVQhUBQa1jakPaohoGIHR", "inst_Qtz6GfwYHVEvFkNMORblc"],
