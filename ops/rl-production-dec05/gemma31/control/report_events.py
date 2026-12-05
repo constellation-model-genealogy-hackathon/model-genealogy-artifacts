@@ -24,7 +24,7 @@ def events(lane, now):
     started = load(root / "started.json")
     if started:
         yield (
-            "launched",
+            "launched-" + started["profile"]["release"][:8] if started["profile"].get("rollout_action_format") else "launched",
             (
                 f"Gemma 31B {lane} trainer dispatched on both identified hosts. "
                 f"Parent {started['parent']} ({started['endpoint']}); release {started['profile']['release']}. "
@@ -45,7 +45,7 @@ def events(lane, now):
                 if stats else "draw 1 mixed-reward groups unreported"
             )
             yield (
-                name,
+                name + "-" + started["profile"]["release"][:8] if started and started["profile"].get("rollout_action_format") else name,
                 f"Gemma 31B {lane} at {activity['utc']}. Since launch: "
                 f"{counts.get('closes', 0)} native sessions closed, "
                 f"{counts.get('step_responses', 0)} returned worker steps, "

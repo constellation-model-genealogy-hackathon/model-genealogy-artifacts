@@ -47,6 +47,16 @@ def folder(lane):
     return D / lane
 
 
+def production_profile(lane):
+    marker = folder(lane) / "native-tool-turn-selected.json"
+    if not marker.exists():
+        return PROFILE
+    profile = D / "candidate-native-tool-turn-incident"
+    if read(marker)["release"] != read(profile / "profile.json")["release"]:
+        raise ValueError("Selected native tool-turn profile identity mismatch")
+    return profile
+
+
 def addr(lane, rank):
     if lane == "gpt":
         return reused_pair.HOSTS[rank][2]
@@ -71,7 +81,7 @@ def selection(lane):
             and mirror["pointer_sha256"] == receipt["pointer_sha256"]
         )
     else:
-        receipt = selection_for(lane, read(PROFILE / "profile/bindings.json"))
+        receipt = selection_for(lane, read(production_profile(lane) / "profile/bindings.json"))
         if not receipt:
             return None
         if dest.exists():
@@ -233,8 +243,9 @@ def unit(lane, rank, name, argv, *, log):
 
 
 def install_profile(lane, rank):
-    artifact = (PROFILE / "profile.tgz").read_bytes()
-    digest = read(PROFILE / "profile.json")["archive_sha256"]
+    profile = production_profile(lane)
+    artifact = (profile / "profile.tgz").read_bytes()
+    digest = read(profile / "profile.json")["archive_sha256"]
     assert sha(artifact) == digest
     put(lane, rank, BASE + "/control/profile.tgz", artifact)
     remote(
@@ -253,7 +264,7 @@ def bootstrap(lane, rank):
     marker = local / f"bootstrap-{rank}.json"
     if marker.exists():
         old = read(marker)
-        target = read(PROFILE / "profile.json")
+        target = read(production_profile(lane) / "profile.json")
         if old["profile"] != target["archive_sha256"]:
             if (
                 old["profile"] != target["prior_archive_sha256"]
@@ -353,7 +364,7 @@ def bootstrap(lane, rank):
         input=temp.getvalue(),
     )
     install_profile(lane, rank)
-    digest = read(PROFILE / "profile.json")["archive_sha256"]
+    digest = read(production_profile(lane) / "profile.json")["archive_sha256"]
     unit(
         lane,
         rank,
@@ -421,7 +432,7 @@ def tick(lane):
     rows = inventory(lane)
     result = dict(
         as_of=utc(),
-        selected_profile=read(PROFILE / "profile.json"),
+        selected_profile=read(production_profile(lane) / "profile.json"),
         order=SLOTS[lane][0] if lane != "gpt" else None,
         instances=rows,
         parent=spec,
@@ -586,7 +597,17 @@ def tick(lane):
                         "Trained-parent template attestation disagrees with selected runtime"
                     )
             if not (loc / "started.json").exists():
-                pair(lambda rank: launch(lane, rank))
+                transition = loc / "native-tool-turn-resume.json"
+                mode = "resume" if transition.exists() else "start"
+                if mode == "resume":
+                    expected = read(transition)
+                    if (
+                        expected["candidate_release"] != result["selected_profile"]["release"]
+                        or states[0]["pointer"]["tag"] != expected["source_tag"]
+                        or states[0]["cursor"] != expected["step"]
+                    ):
+                        raise ValueError("Native protocol resume differs from the selected checkpoint")
+                pair(lambda rank: launch(lane, rank, mode=mode))
                 save(
                     loc / "started.json",
                     dict(
@@ -594,8 +615,8 @@ def tick(lane):
                         instances=SPECS[lane],
                         endpoint=spec["endpoint"],
                         parent=spec["fingerprint"],
-                        profile=read(PROFILE / "profile.json"),
-                        mode="start",
+                        profile=read(production_profile(lane) / "profile.json"),
+                        mode=mode,
                         world=16,
                     ),
                 )

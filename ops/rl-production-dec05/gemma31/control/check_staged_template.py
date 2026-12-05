@@ -7,6 +7,7 @@ import sys
 from types import SimpleNamespace
 
 from transformers import AutoTokenizer, GenerationConfig
+import yaml
 
 D = Path("/srv/gemma31-rl")
 selection = json.loads((D / "control/selection.json").read_bytes())
@@ -51,4 +52,12 @@ verification = dict(
         (parent / "chat_template.jinja").read_bytes()
     ).hexdigest(),
 )
+spec = yaml.safe_load((job / "recipes" / (selection["endpoint"] + ".yaml")).read_bytes())["stages"][0]
+if spec.get("rollout_action_format") == "gemma_native_tool_turn_json":
+    from genealogy_artifacts.posttrain_weights import read_config
+    policy = SimpleNamespace(config=read_config(parent), generation_config=config)
+    tool_stops = eos_ids(policy, tokenizer, spec["rollout_action_format"])
+    if stops != [1] or tool_stops != [1, 49]:
+        raise ValueError("Selected Gemma native tool turn has unexpected stopping tokens")
+    verification["native_tool_turn_stops"] = tool_stops
 (D / "logs/template.verified.json").write_text(json.dumps(verification) + "\n")
