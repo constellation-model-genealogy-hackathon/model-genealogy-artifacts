@@ -612,6 +612,10 @@ def tick(lane):
             and h["units"]["stage"].get("ExecMainStatus") == "0"
             for h in states
         ):
+            if not (loc / "started.json").exists() and (loc / "hold-first-launch.json").exists():
+                result["phase"] = "staged; awaiting selected first-launch profile"
+                save(loc / "progress.json", result)
+                return
             for rank, h in enumerate(states):
                 assert h["verified_parent"]["fingerprint"] == spec["fingerprint"]
                 assert len(h["workers"]["workers"]) == 5
@@ -624,10 +628,6 @@ def tick(lane):
                         "Trained-parent template attestation disagrees with selected runtime"
                     )
             if not (loc / "started.json").exists():
-                if (loc / "hold-first-launch.json").exists():
-                    result["phase"] = "staged; awaiting selected first-launch profile"
-                    save(loc / "progress.json", result)
-                    return
                 transition = loc / "native-tool-turn-resume.json"
                 mode = "resume" if transition.exists() else "start"
                 if mode == "resume":
