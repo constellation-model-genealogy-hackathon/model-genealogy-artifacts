@@ -117,7 +117,10 @@ def checked_stage(recipe, student):
     if len(recipe.stages) != 1 or recipe.stages[0]["kind"] != "rl":
         raise ValueError("Expected a single EnvScaler continuation stage")
     stage = recipe.stages[0]
-    if any(stage.get(k) != v for k, v in schedule().items()):
+    required = schedule()
+    if student == "gpt-oss-20b" and stage.get("checkpoint_every") == 1:
+        required["checkpoint_every"] = 1
+    if any(stage.get(k) != v for k, v in required.items()):
         raise ValueError(
             "Fresh production runs require 16 updates and exports at 8 and 16"
         )
@@ -167,6 +170,10 @@ def bind(args):
     raw = yaml.load(args.recipe.read_text(), Loader=UniqueYaml)
     stage_spec = raw["stages"][0]
     stage_spec.update(schedule())
+    if args.native_every_step:
+        if student != "gpt-oss-20b":
+            raise ValueError("Per-update native production saves apply to GPT-OSS 20B")
+        stage_spec["checkpoint_every"] = 1
     backend = stage_spec.get("rollout_backend", "transformers")
     profile = yaml.safe_load((ROOT / PROFILE).read_text())[student]
     if backend not in NATIVE | {"vllm_envscaler"}:
@@ -298,6 +305,11 @@ def main():
     binder.add_argument("output", type=Path)
     binder.add_argument(
         "--h100", action="store_true", help="Use the 80 GiB execution limits"
+    )
+    binder.add_argument(
+        "--native-every-step",
+        action="store_true",
+        help="Save GPT-OSS 20B's native optimizer state after every update",
     )
     binder.add_argument(
         "--apertus-closed-thought",

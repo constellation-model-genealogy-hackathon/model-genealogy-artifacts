@@ -2330,6 +2330,46 @@ def run_locked(
                     if mesh.rank == 0
                     else None
                 )
+
+            def pause_at_checkpoint(step):
+                if (
+                    stage["kind"] != "rl"
+                    or interval != 1
+                    or not mesh.root((path / "PAUSE_AFTER_CHECKPOINT").is_file)
+                ):
+                    return None
+                if writes is not None:
+                    writes.finish()
+
+                def receipt():
+                    pointer = path / "resume-zero3.json"
+                    durable = read_json(pointer)
+                    if (durable["stage"], durable["step"], durable["tag"]) != (
+                        i,
+                        step,
+                        state["tag"],
+                    ):
+                        raise ValueError("Pause requires the committed optimizer step")
+                    if step in milestones:
+                        key = str(
+                            (milestone_dir / f"step-{step:06d}").relative_to(path)
+                        )
+                        if key not in durable["report"].get("intermediate_exports", {}):
+                            raise ValueError(
+                                "Pause requires the committed portable milestone"
+                            )
+                    result = {
+                        "event": "paused_after_checkpoint",
+                        "stage": name,
+                        "step": step,
+                        "tag": durable["tag"],
+                        "pointer_sha256": checksum(pointer),
+                    }
+                    print(json.dumps(result), flush=True)
+                    return result
+
+                return mesh.root(receipt)
+
             for step in range(start, stage["steps"]):
                 if step in milestones:
                     destination = milestone_dir / f"step-{step:06d}"
@@ -2369,6 +2409,9 @@ def run_locked(
                             report.setdefault("intermediate_exports", {})[
                                 str(destination.relative_to(path))
                             ] = fingerprint
+                pause = pause_at_checkpoint(step)
+                if pause is not None:
+                    return pause
                 torch.cuda.reset_peak_memory_stats()
                 step_start = perf_counter()
                 batch = next(batches) if mesh.rank == 0 else None
@@ -2507,6 +2550,9 @@ def run_locked(
                 mesh.root(lambda: print(json.dumps(record), flush=True))
 
             if not pending_export:
+                pause = pause_at_checkpoint(stage["steps"])
+                if pause is not None:
+                    return pause
                 stage_report["totals"] = aggregate(stage_report["steps"])
                 if stage["kind"] == "sft":
                     seconds = sum(
