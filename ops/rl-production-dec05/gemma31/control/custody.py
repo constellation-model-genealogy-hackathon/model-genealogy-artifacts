@@ -312,23 +312,76 @@ def publish_portable(lane, step, receipt):
     fp = receipt["portable"][rel]
     dest = f"{BASE}/payloads/{name}/{step}"
     local = folder(lane) / "custody" / str(step)
-    remote(
-        lane,
-        0,
-        shlex.join(
-            [
-                "env",
-                "CUDA_VISIBLE_DEVICES=",
-                "PYTHONPATH=" + BASE + "/job/runtime",
-                PYTHON,
-                BASE + "/control/node_payload.py",
-                "prepare",
-                name,
-                str(step),
-            ]
-        ),
-        timeout=3000,
-    )
+    prepare_tool = BASE + "/control/node_payload.py"
+    prepare_options = []
+    pointer = None
+    if receipt.get("committed_producer_sha256"):
+        digest = receipt["committed_producer_sha256"]
+        pointer = (local / ("portable-control-" + digest + ".json")).read_bytes()
+        if (
+            sha(pointer) != digest
+            or read(local / "private-portable-control.json")["sha256"] != digest
+        ):
+            raise ValueError("Private portable producer pointer changed")
+        program = (D / "custody/node_payload.py").read_bytes()
+        prepare_tool = BASE + "/control/node_payload-" + sha(program) + ".py"
+        put(lane, 0, prepare_tool, program)
+        prepare_options = [digest]
+
+    def prepare(mode):
+        args = [
+            "env",
+            "CUDA_VISIBLE_DEVICES=",
+            "PYTHONPATH=" + BASE + "/job/runtime",
+            PYTHON,
+            prepare_tool,
+            mode,
+            name,
+            str(step),
+            *prepare_options,
+        ]
+        return remote(lane, 0, shlex.join(args), input=pointer, timeout=3000)
+
+    if pointer is None:
+        prepare("prepare")
+    else:
+        prefix = b"GEMMA31_MIDPOINT_MAP "
+        lines = [
+            line[len(prefix) :]
+            for line in prepare("midpoint-map").splitlines()
+            if line.startswith(prefix)
+        ]
+        if len(lines) != 1:
+            raise ValueError("Missing original producer map receipt")
+        original_map = json.loads(lines[0])
+        if (
+            original_map["fingerprint"],
+            original_map["tag"],
+            original_map["files"],
+        ) != (fp, json.loads(pointer)["tag"], 832):
+            raise ValueError("Retained producer map identity changed")
+        with ThreadPoolExecutor(1) as worker:
+            weights = worker.submit(prepare, "prepare")
+            early_source = dest + "-map-" + digest + "/native-restore.json.gz"
+            map_info = receive_map(
+                lambda cmd, timeout: remote(lane, 0, cmd, timeout=timeout),
+                early_source,
+                local / "native-restore.json.gz",
+                original_map["sha256"],
+            )
+            save(
+                local / "producer-map-transfer.json",
+                dict(
+                    **map_info,
+                    time=utc(),
+                    source_pointer_sha256=digest,
+                    fingerprint=fp,
+                    endpoint=name,
+                    step=step,
+                    original_tensor_files=832,
+                ),
+            )
+            weights.result()
     inventory_path = local / "inventory.json"
     inventory_source = dest + "/inventory.json"
     inventory_sha = (
@@ -463,6 +516,40 @@ def keep_portable_control(local, name, step, source, state):
     if (previous.get("key"), previous.get("sha256")) != (key, digest):
         store.checked_upload([(source, key)])
         save(receipt, dict(time=utc(), key=key, sha256=digest))
+    if (
+        name == "gemma-31b-large-50m-each"
+        and step == 8
+        and not (folder("small") / "published-8.json").exists()
+    ):
+        start_async("small", 8, "publish")
+
+
+def portable_publication_source(lane, step):
+    receipt = folder(lane) / f"portable-{step}.json"
+    if receipt.is_file():
+        return read(receipt)
+    if (lane, step) != ("small", 8):
+        raise ValueError("Awaiting verified portable checkpoint")
+    local = folder(lane) / "custody/8"
+    digest = read(local / "private-portable-control.json")["sha256"]
+    raw = (local / ("portable-control-" + digest + ".json")).read_bytes()
+    state = json.loads(raw)
+    baseline = read(local / "native-pointer.json")
+    if (
+        sha(raw) != digest
+        or any(
+            state[k] != baseline[k]
+            for k in ("tag", "contract", "checkpoint_files", "checkpoint_files_by_host")
+        )
+        or state["report"]["stages"]["envscaler"]["steps"]
+        != baseline["report"]["stages"]["envscaler"]["steps"]
+    ):
+        raise ValueError("Producer pointer differs from the pinned native midpoint")
+    return dict(
+        endpoint=read(folder(lane) / "selection.json")["endpoint"],
+        portable={MID_EXPORT: state["report"]["intermediate_exports"][MID_EXPORT]},
+        committed_producer_sha256=digest,
+    )
 
 
 def capture(lane, step, source):
@@ -669,7 +756,7 @@ def main():
                     )
                 else:
                     publish_portable(
-                        a.lane, a.step, read(loc / f"portable-{a.step}.json")
+                        a.lane, a.step, portable_publication_source(a.lane, a.step)
                     )
                 return
             except Exception as exc:
