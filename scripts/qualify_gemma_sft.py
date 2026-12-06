@@ -156,7 +156,7 @@ def kernels(args):
     """Record CUDA forward and backward kernel names for each layer type."""
     from copy import deepcopy
 
-    from genealogy_artifacts.attention import compiled_fa4, packed_block_mask
+    from genealogy_artifacts.attention import packed_block_mask, packed_heads
     from genealogy_artifacts.posttrain_updates import packed_attention_runtime
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -187,12 +187,9 @@ def kernels(args):
             tensor(choice["kv_heads"]),
             tensor(choice["kv_heads"]),
         )
-        fn = compiled_fa4(choice["backend"])
 
         def forward():
-            return fn(
-                q, k, v, mask, 1.0, choice["query_heads"] != choice["kv_heads"], False
-            )
+            return packed_heads(q, k, v, mask, 1.0, choice["backend"], None)
 
         grad = torch.randn_like(q)
         torch.autograd.grad(forward(), (q, k, v), grad)

@@ -1,0 +1,1061 @@
+{
+  "handoff": "outputs/distillation-dataset-prep-3IFMaU/launch-prep.MKGFrSl1/bulk-collection-v1/handoff-checkpoints/1796348623211642301/verified-handoff.json",
+  "sha256": "488989d56911992a8cec84ba4f46c3bbfc42d1a3ed29adff0bf44e5e9b61be87",
+  "unit": "collection supervised tokens before student rendering/exclusions",
+  "targets": [
+    {
+      "pool": "beam/math",
+      "target": 100000000,
+      "runs": [
+        "gpt-oss-20b-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250718228,
+      "capacity": 250718228,
+      "gap": 0,
+      "datasets": {
+        "math": {
+          "unique": 250718228,
+          "proportional_target": 100000000,
+          "capacity": 250718228,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "beam/math",
+      "target": 250000000,
+      "runs": [
+        "gemma-12b-beam-inkling"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250718228,
+      "capacity": 250718228,
+      "gap": 0,
+      "datasets": {
+        "math": {
+          "unique": 250718228,
+          "proportional_target": 250000000,
+          "capacity": 250718228,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "beam/reasoning",
+      "target": 100000000,
+      "runs": [
+        "llama-3.1-70b-instruct-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250885270,
+      "capacity": 250885270,
+      "gap": 0,
+      "datasets": {
+        "reasoning": {
+          "unique": 250885270,
+          "proportional_target": 100000000,
+          "capacity": 250885270,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "beam/reasoning",
+      "target": 250000000,
+      "runs": [
+        "gemma-12b-beam-inkling"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250885270,
+      "capacity": 250885270,
+      "gap": 0,
+      "datasets": {
+        "reasoning": {
+          "unique": 250885270,
+          "proportional_target": 250000000,
+          "capacity": 250885270,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "ergo/if",
+      "target": 96227146,
+      "runs": [
+        "gpt-oss-20b-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 101600181,
+      "capacity": 101600181,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 101600181,
+          "proportional_target": 96227146,
+          "capacity": 101600181,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "ergo/if",
+      "target": 100000000,
+      "runs": [
+        "gemma-12b-beam-inkling-ergo-if",
+        "gemma-12b-large-muse-ergo-if"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 101600181,
+      "capacity": 101600181,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 101600181,
+          "proportional_target": 100000000,
+          "capacity": 101600181,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "ergo/reasoning",
+      "target": 100000000,
+      "runs": [
+        "gemma-12b-beam-inkling-ergo-reasoning",
+        "gemma-12b-large-muse-ergo-reasoning"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 103461558,
+      "capacity": 103461558,
+      "gap": 0,
+      "datasets": {
+        "reasoning": {
+          "unique": 103461558,
+          "proportional_target": 100000000,
+          "capacity": 103461558,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "inkling/agentic",
+      "target": 100000000,
+      "runs": [
+        "gpt-oss-120b-curriculum"
+      ],
+      "pass_limit": 2,
+      "unique_collection_tokens": 63973772,
+      "capacity": 127947544,
+      "gap": 0,
+      "datasets": {
+        "alfworld": {
+          "unique": 1414479,
+          "proportional_target": 2211030,
+          "capacity": 2828958,
+          "gap": 0
+        },
+        "appworld": {
+          "unique": 84569,
+          "proportional_target": 132193,
+          "capacity": 169138,
+          "gap": 0
+        },
+        "areal-rl": {
+          "unique": 1834208,
+          "proportional_target": 2867125,
+          "capacity": 3668416,
+          "gap": 0
+        },
+        "areal-sft": {
+          "unique": 309732,
+          "proportional_target": 484155,
+          "capacity": 619464,
+          "gap": 0
+        },
+        "dolci": {
+          "unique": 8947145,
+          "proportional_target": 13985646,
+          "capacity": 17894290,
+          "gap": 0
+        },
+        "envscaler": {
+          "unique": 289725,
+          "proportional_target": 452881,
+          "capacity": 579450,
+          "gap": 0
+        },
+        "envscaler-sft": {
+          "unique": 28132,
+          "proportional_target": 43974,
+          "capacity": 56264,
+          "gap": 0
+        },
+        "knowledge-agent": {
+          "unique": 19166765,
+          "proportional_target": 29960348,
+          "capacity": 38333530,
+          "gap": 0
+        },
+        "leandojo": {
+          "unique": 25458652,
+          "proportional_target": 39795452,
+          "capacity": 50917304,
+          "gap": 0
+        },
+        "r2e-gym": {
+          "unique": 290198,
+          "proportional_target": 453620,
+          "capacity": 580396,
+          "gap": 0
+        },
+        "scienceworld": {
+          "unique": 2005206,
+          "proportional_target": 3134419,
+          "capacity": 4010412,
+          "gap": 0
+        },
+        "swe-gym": {
+          "unique": 127596,
+          "proportional_target": 199451,
+          "capacity": 255192,
+          "gap": 0
+        },
+        "swe-smith": {
+          "unique": 1218474,
+          "proportional_target": 1904646,
+          "capacity": 2436948,
+          "gap": 0
+        },
+        "tau2": {
+          "unique": 211771,
+          "proportional_target": 331028,
+          "capacity": 423542,
+          "gap": 0
+        },
+        "toolsandbox": {
+          "unique": 3042,
+          "proportional_target": 4755,
+          "capacity": 6084,
+          "gap": 0
+        },
+        "webshop": {
+          "unique": 688532,
+          "proportional_target": 1076272,
+          "capacity": 1377064,
+          "gap": 0
+        },
+        "xlam": {
+          "unique": 1895546,
+          "proportional_target": 2963005,
+          "capacity": 3791092,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "inkling/agentic",
+      "target": 250000000,
+      "runs": [
+        "gemma-12b-beam-inkling"
+      ],
+      "pass_limit": 2,
+      "unique_collection_tokens": 63973772,
+      "capacity": 127947544,
+      "gap": 122052456,
+      "datasets": {
+        "alfworld": {
+          "unique": 1414479,
+          "proportional_target": 5527574,
+          "capacity": 2828958,
+          "gap": 2698616
+        },
+        "appworld": {
+          "unique": 84569,
+          "proportional_target": 330483,
+          "capacity": 169138,
+          "gap": 161345
+        },
+        "areal-rl": {
+          "unique": 1834208,
+          "proportional_target": 7167812,
+          "capacity": 3668416,
+          "gap": 3499396
+        },
+        "areal-sft": {
+          "unique": 309732,
+          "proportional_target": 1210387,
+          "capacity": 619464,
+          "gap": 590923
+        },
+        "dolci": {
+          "unique": 8947145,
+          "proportional_target": 34964114,
+          "capacity": 17894290,
+          "gap": 17069824
+        },
+        "envscaler": {
+          "unique": 289725,
+          "proportional_target": 1132202,
+          "capacity": 579450,
+          "gap": 552752
+        },
+        "envscaler-sft": {
+          "unique": 28132,
+          "proportional_target": 109936,
+          "capacity": 56264,
+          "gap": 53672
+        },
+        "knowledge-agent": {
+          "unique": 19166765,
+          "proportional_target": 74900871,
+          "capacity": 38333530,
+          "gap": 36567341
+        },
+        "leandojo": {
+          "unique": 25458652,
+          "proportional_target": 99488631,
+          "capacity": 50917304,
+          "gap": 48571327
+        },
+        "r2e-gym": {
+          "unique": 290198,
+          "proportional_target": 1134051,
+          "capacity": 580396,
+          "gap": 553655
+        },
+        "scienceworld": {
+          "unique": 2005206,
+          "proportional_target": 7836047,
+          "capacity": 4010412,
+          "gap": 3825635
+        },
+        "swe-gym": {
+          "unique": 127596,
+          "proportional_target": 498626,
+          "capacity": 255192,
+          "gap": 243434
+        },
+        "swe-smith": {
+          "unique": 1218474,
+          "proportional_target": 4761615,
+          "capacity": 2436948,
+          "gap": 2324667
+        },
+        "tau2": {
+          "unique": 211771,
+          "proportional_target": 827570,
+          "capacity": 423542,
+          "gap": 404028
+        },
+        "toolsandbox": {
+          "unique": 3042,
+          "proportional_target": 11888,
+          "capacity": 6084,
+          "gap": 5804
+        },
+        "webshop": {
+          "unique": 688532,
+          "proportional_target": 2690681,
+          "capacity": 1377064,
+          "gap": 1313617
+        },
+        "xlam": {
+          "unique": 1895546,
+          "proportional_target": 7407512,
+          "capacity": 3791092,
+          "gap": 3616420
+        }
+      }
+    },
+    {
+      "pool": "inkling/if",
+      "target": 100000000,
+      "runs": [
+        "llama-3.1-70b-instruct-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 232466773,
+      "capacity": 232466773,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 232466773,
+          "proportional_target": 100000000,
+          "capacity": 232466773,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "inkling/if",
+      "target": 250000000,
+      "runs": [
+        "gemma-12b-beam-inkling"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 232466773,
+      "capacity": 232466773,
+      "gap": 17533227,
+      "datasets": {
+        "if": {
+          "unique": 232466773,
+          "proportional_target": 250000000,
+          "capacity": 232466773,
+          "gap": 17533227
+        }
+      }
+    },
+    {
+      "pool": "large/agentic",
+      "target": 50000000,
+      "runs": [
+        "apertus-8b-large-50m-each",
+        "gemma-31b-large-50m-each"
+      ],
+      "pass_limit": 2,
+      "unique_collection_tokens": 54536749,
+      "capacity": 109073498,
+      "gap": 0,
+      "datasets": {
+        "alfworld": {
+          "unique": 260683,
+          "proportional_target": 238997,
+          "capacity": 521366,
+          "gap": 0
+        },
+        "appworld": {
+          "unique": 48421,
+          "proportional_target": 44393,
+          "capacity": 96842,
+          "gap": 0
+        },
+        "areal-rl": {
+          "unique": 4320669,
+          "proportional_target": 3961245,
+          "capacity": 8641338,
+          "gap": 0
+        },
+        "areal-sft": {
+          "unique": 774500,
+          "proportional_target": 710072,
+          "capacity": 1549000,
+          "gap": 0
+        },
+        "dolci": {
+          "unique": 12440315,
+          "proportional_target": 11405442,
+          "capacity": 24880630,
+          "gap": 0
+        },
+        "envscaler": {
+          "unique": 842774,
+          "proportional_target": 772666,
+          "capacity": 1685548,
+          "gap": 0
+        },
+        "envscaler-sft": {
+          "unique": 83861,
+          "proportional_target": 76885,
+          "capacity": 167722,
+          "gap": 0
+        },
+        "knowledge-agent": {
+          "unique": 10115695,
+          "proportional_target": 9274201,
+          "capacity": 20231390,
+          "gap": 0
+        },
+        "leandojo": {
+          "unique": 19613823,
+          "proportional_target": 17982208,
+          "capacity": 39227646,
+          "gap": 0
+        },
+        "r2e-gym": {
+          "unique": 338766,
+          "proportional_target": 310585,
+          "capacity": 677532,
+          "gap": 0
+        },
+        "scienceworld": {
+          "unique": 532933,
+          "proportional_target": 488600,
+          "capacity": 1065866,
+          "gap": 0
+        },
+        "swe-gym": {
+          "unique": 121477,
+          "proportional_target": 111372,
+          "capacity": 242954,
+          "gap": 0
+        },
+        "swe-smith": {
+          "unique": 765229,
+          "proportional_target": 701572,
+          "capacity": 1530458,
+          "gap": 0
+        },
+        "tau2": {
+          "unique": 415104,
+          "proportional_target": 380573,
+          "capacity": 830208,
+          "gap": 0
+        },
+        "toolsandbox": {
+          "unique": 5886,
+          "proportional_target": 5396,
+          "capacity": 11772,
+          "gap": 0
+        },
+        "webshop": {
+          "unique": 962437,
+          "proportional_target": 882375,
+          "capacity": 1924874,
+          "gap": 0
+        },
+        "xlam": {
+          "unique": 2894176,
+          "proportional_target": 2653418,
+          "capacity": 5788352,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/agentic",
+      "target": 100000000,
+      "runs": [
+        "apertus-8b-large-100m-each",
+        "gemma-31b-large-100m-each",
+        "gpt-oss-20b-curriculum"
+      ],
+      "pass_limit": 2,
+      "unique_collection_tokens": 54536749,
+      "capacity": 109073498,
+      "gap": 0,
+      "datasets": {
+        "alfworld": {
+          "unique": 260683,
+          "proportional_target": 477995,
+          "capacity": 521366,
+          "gap": 0
+        },
+        "appworld": {
+          "unique": 48421,
+          "proportional_target": 88786,
+          "capacity": 96842,
+          "gap": 0
+        },
+        "areal-rl": {
+          "unique": 4320669,
+          "proportional_target": 7922491,
+          "capacity": 8641338,
+          "gap": 0
+        },
+        "areal-sft": {
+          "unique": 774500,
+          "proportional_target": 1420143,
+          "capacity": 1549000,
+          "gap": 0
+        },
+        "dolci": {
+          "unique": 12440315,
+          "proportional_target": 22810885,
+          "capacity": 24880630,
+          "gap": 0
+        },
+        "envscaler": {
+          "unique": 842774,
+          "proportional_target": 1545332,
+          "capacity": 1685548,
+          "gap": 0
+        },
+        "envscaler-sft": {
+          "unique": 83861,
+          "proportional_target": 153770,
+          "capacity": 167722,
+          "gap": 0
+        },
+        "knowledge-agent": {
+          "unique": 10115695,
+          "proportional_target": 18548401,
+          "capacity": 20231390,
+          "gap": 0
+        },
+        "leandojo": {
+          "unique": 19613823,
+          "proportional_target": 35964416,
+          "capacity": 39227646,
+          "gap": 0
+        },
+        "r2e-gym": {
+          "unique": 338766,
+          "proportional_target": 621170,
+          "capacity": 677532,
+          "gap": 0
+        },
+        "scienceworld": {
+          "unique": 532933,
+          "proportional_target": 977200,
+          "capacity": 1065866,
+          "gap": 0
+        },
+        "swe-gym": {
+          "unique": 121477,
+          "proportional_target": 222743,
+          "capacity": 242954,
+          "gap": 0
+        },
+        "swe-smith": {
+          "unique": 765229,
+          "proportional_target": 1403144,
+          "capacity": 1530458,
+          "gap": 0
+        },
+        "tau2": {
+          "unique": 415104,
+          "proportional_target": 761145,
+          "capacity": 830208,
+          "gap": 0
+        },
+        "toolsandbox": {
+          "unique": 5886,
+          "proportional_target": 10793,
+          "capacity": 11772,
+          "gap": 0
+        },
+        "webshop": {
+          "unique": 962437,
+          "proportional_target": 1764750,
+          "capacity": 1924874,
+          "gap": 0
+        },
+        "xlam": {
+          "unique": 2894176,
+          "proportional_target": 5306836,
+          "capacity": 5788352,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/agentic",
+      "target": 250000000,
+      "runs": [
+        "apertus-8b-large-250m-each",
+        "gemma-12b-large-muse",
+        "gemma-31b-large-250m-each"
+      ],
+      "pass_limit": 2,
+      "unique_collection_tokens": 54536749,
+      "capacity": 109073498,
+      "gap": 140926502,
+      "datasets": {
+        "alfworld": {
+          "unique": 260683,
+          "proportional_target": 1194988,
+          "capacity": 521366,
+          "gap": 673622
+        },
+        "appworld": {
+          "unique": 48421,
+          "proportional_target": 221965,
+          "capacity": 96842,
+          "gap": 125123
+        },
+        "areal-rl": {
+          "unique": 4320669,
+          "proportional_target": 19806227,
+          "capacity": 8641338,
+          "gap": 11164889
+        },
+        "areal-sft": {
+          "unique": 774500,
+          "proportional_target": 3550358,
+          "capacity": 1549000,
+          "gap": 2001358
+        },
+        "dolci": {
+          "unique": 12440315,
+          "proportional_target": 57027212,
+          "capacity": 24880630,
+          "gap": 32146582
+        },
+        "envscaler": {
+          "unique": 842774,
+          "proportional_target": 3863331,
+          "capacity": 1685548,
+          "gap": 2177783
+        },
+        "envscaler-sft": {
+          "unique": 83861,
+          "proportional_target": 384424,
+          "capacity": 167722,
+          "gap": 216702
+        },
+        "knowledge-agent": {
+          "unique": 10115695,
+          "proportional_target": 46371003,
+          "capacity": 20231390,
+          "gap": 26139613
+        },
+        "leandojo": {
+          "unique": 19613823,
+          "proportional_target": 89911039,
+          "capacity": 39227646,
+          "gap": 50683393
+        },
+        "r2e-gym": {
+          "unique": 338766,
+          "proportional_target": 1552925,
+          "capacity": 677532,
+          "gap": 875393
+        },
+        "scienceworld": {
+          "unique": 532933,
+          "proportional_target": 2443000,
+          "capacity": 1065866,
+          "gap": 1377134
+        },
+        "swe-gym": {
+          "unique": 121477,
+          "proportional_target": 556858,
+          "capacity": 242954,
+          "gap": 313904
+        },
+        "swe-smith": {
+          "unique": 765229,
+          "proportional_target": 3507859,
+          "capacity": 1530458,
+          "gap": 1977401
+        },
+        "tau2": {
+          "unique": 415104,
+          "proportional_target": 1902864,
+          "capacity": 830208,
+          "gap": 1072656
+        },
+        "toolsandbox": {
+          "unique": 5886,
+          "proportional_target": 26982,
+          "capacity": 11772,
+          "gap": 15210
+        },
+        "webshop": {
+          "unique": 962437,
+          "proportional_target": 4411874,
+          "capacity": 1924874,
+          "gap": 2487000
+        },
+        "xlam": {
+          "unique": 2894176,
+          "proportional_target": 13267091,
+          "capacity": 5788352,
+          "gap": 7478739
+        }
+      }
+    },
+    {
+      "pool": "large/if",
+      "target": 50000000,
+      "runs": [
+        "apertus-8b-large-50m-each",
+        "gemma-31b-large-50m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 255529079,
+      "capacity": 255529079,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 255529079,
+          "proportional_target": 50000000,
+          "capacity": 255529079,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/if",
+      "target": 100000000,
+      "runs": [
+        "apertus-8b-large-100m-each",
+        "gemma-31b-large-100m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 255529079,
+      "capacity": 255529079,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 255529079,
+          "proportional_target": 100000000,
+          "capacity": 255529079,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/if",
+      "target": 250000000,
+      "runs": [
+        "apertus-8b-large-250m-each",
+        "gemma-12b-large-muse",
+        "gemma-31b-large-250m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 255529079,
+      "capacity": 255529079,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 255529079,
+          "proportional_target": 250000000,
+          "capacity": 255529079,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/math",
+      "target": 50000000,
+      "runs": [
+        "apertus-8b-large-50m-each",
+        "gemma-31b-large-50m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 263159134,
+      "capacity": 263159134,
+      "gap": 0,
+      "datasets": {
+        "math": {
+          "unique": 263159134,
+          "proportional_target": 50000000,
+          "capacity": 263159134,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/math",
+      "target": 100000000,
+      "runs": [
+        "apertus-8b-large-100m-each",
+        "gemma-31b-large-100m-each",
+        "llama-3.1-70b-instruct-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 263159134,
+      "capacity": 263159134,
+      "gap": 0,
+      "datasets": {
+        "math": {
+          "unique": 263159134,
+          "proportional_target": 100000000,
+          "capacity": 263159134,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/math",
+      "target": 250000000,
+      "runs": [
+        "apertus-8b-large-250m-each",
+        "gemma-12b-large-muse",
+        "gemma-31b-large-250m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 263159134,
+      "capacity": 263159134,
+      "gap": 0,
+      "datasets": {
+        "math": {
+          "unique": 263159134,
+          "proportional_target": 250000000,
+          "capacity": 263159134,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/reasoning",
+      "target": 50000000,
+      "runs": [
+        "apertus-8b-large-50m-each",
+        "gemma-31b-large-50m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250581119,
+      "capacity": 250581119,
+      "gap": 0,
+      "datasets": {
+        "proofwriter": {
+          "unique": 250581119,
+          "proportional_target": 50000000,
+          "capacity": 250581119,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/reasoning",
+      "target": 100000000,
+      "runs": [
+        "apertus-8b-large-100m-each",
+        "gemma-31b-large-100m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250581119,
+      "capacity": 250581119,
+      "gap": 0,
+      "datasets": {
+        "proofwriter": {
+          "unique": 250581119,
+          "proportional_target": 100000000,
+          "capacity": 250581119,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "large/reasoning",
+      "target": 250000000,
+      "runs": [
+        "apertus-8b-large-250m-each",
+        "gemma-31b-large-250m-each"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250581119,
+      "capacity": 250581119,
+      "gap": 0,
+      "datasets": {
+        "proofwriter": {
+          "unique": 250581119,
+          "proportional_target": 250000000,
+          "capacity": 250581119,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "maverick/if",
+      "target": 100000000,
+      "runs": [
+        "gemma-12b-beam-inkling-maverick-if",
+        "gemma-12b-large-muse-maverick-if",
+        "gpt-oss-120b-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 111940862,
+      "capacity": 111940862,
+      "gap": 0,
+      "datasets": {
+        "if": {
+          "unique": 111940862,
+          "proportional_target": 100000000,
+          "capacity": 111940862,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "maverick/reasoning",
+      "target": 100000000,
+      "runs": [
+        "gemma-12b-beam-inkling-maverick-reasoning",
+        "gemma-12b-large-muse-maverick-reasoning"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 84071044,
+      "capacity": 84071044,
+      "gap": 15928956,
+      "datasets": {
+        "proofwriter": {
+          "unique": 84071044,
+          "proportional_target": 100000000,
+          "capacity": 84071044,
+          "gap": 15928956
+        }
+      }
+    },
+    {
+      "pool": "muse/reasoning",
+      "target": 100000000,
+      "runs": [
+        "gpt-oss-120b-curriculum"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250149571,
+      "capacity": 250149571,
+      "gap": 0,
+      "datasets": {
+        "proofwriter": {
+          "unique": 250149571,
+          "proportional_target": 100000000,
+          "capacity": 250149571,
+          "gap": 0
+        }
+      }
+    },
+    {
+      "pool": "muse/reasoning",
+      "target": 250000000,
+      "runs": [
+        "gemma-12b-large-muse"
+      ],
+      "pass_limit": 1,
+      "unique_collection_tokens": 250149571,
+      "capacity": 250149571,
+      "gap": 0,
+      "datasets": {
+        "proofwriter": {
+          "unique": 250149571,
+          "proportional_target": 250000000,
+          "capacity": 250149571,
+          "gap": 0
+        }
+      }
+    }
+  ],
+  "reusable_if_pool_capacity": {
+    "ergo/if": {
+      "largest_lineage_target": 100000000,
+      "unique_collection_tokens": 101600181,
+      "gap": 0,
+      "largest_lineage_target_by_student": {
+        "google/gemma-4-12B-it": 100000000,
+        "openai/gpt-oss-20b": 96227146
+      }
+    },
+    "inkling/if": {
+      "largest_lineage_target": 250000000,
+      "unique_collection_tokens": 232466773,
+      "gap": 17533227,
+      "largest_lineage_target_by_student": {
+        "google/gemma-4-12B-it": 250000000,
+        "meta-llama/Llama-3.1-70B-Instruct": 100000000
+      }
+    },
+    "large/if": {
+      "largest_lineage_target": 250000000,
+      "unique_collection_tokens": 255529079,
+      "gap": 0,
+      "largest_lineage_target_by_student": {
+        "swiss-ai/Apertus-v1.5-8B": 250000000,
+        "google/gemma-4-12B-it": 250000000,
+        "google/gemma-4-31B-it": 250000000
+      }
+    },
+    "maverick/if": {
+      "largest_lineage_target": 100000000,
+      "unique_collection_tokens": 111940862,
+      "gap": 0,
+      "largest_lineage_target_by_student": {
+        "google/gemma-4-12B-it": 100000000,
+        "openai/gpt-oss-120b": 100000000
+      }
+    }
+  }
+}

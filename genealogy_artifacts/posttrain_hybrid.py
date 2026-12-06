@@ -54,7 +54,8 @@ def verify_layout(engine, predicted):
         master = optimizer.fp32_partitioned_groups_flat[i]
         if (
             master.dtype != torch.float32
-            or master.grad.dtype != torch.float32
+            or (master.grad is not None and master.grad.dtype != torch.float32)
+            or (optimizer.offload_optimizer and master.grad is None)
             or any(p.ds_tensor.dtype != torch.bfloat16 for p in params)
         ):
             raise ValueError("ZeRO-3 optimizer dtypes differ from preflight")

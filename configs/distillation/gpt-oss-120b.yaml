@@ -1,0 +1,12 @@
+model_id: openai/gpt-oss-120b
+revision: b5c939de8f754692c1647ca79fbf85e8c1e70f8a
+preparation: official_mxfp4_to_bf16
+template: harmony
+preserve_attention_sinks: true
+runs:
+  gpt-oss-120b-curriculum:
+    stages:
+      - name: inkling-agentic
+        tokens: {inkling/agentic: 100000000}
+      - {name: muse-reasoning, tokens: {muse/reasoning: 100000000}}
+      - {name: maverick-if, tokens: {maverick/if: 100000000}}

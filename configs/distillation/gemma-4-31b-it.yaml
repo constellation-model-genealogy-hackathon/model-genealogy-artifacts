@@ -2,6 +2,8 @@ model_id: google/gemma-4-31B-it
 revision: 842da3794eaa0b77d5f08bae87a17459d91ff475
 preparation: released_it_text_backbone
 template: released_instruct
+model:
+  activation_checkpointing: false
 runs:
   gemma-31b-large-50m-each:
     stages:

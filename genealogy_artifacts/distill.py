@@ -34,6 +34,12 @@ def common_training(command, *, synthetic=False):
     )
     command.add_argument("--chunk-size", type=positive, default=256)
     command.add_argument(
+        "--static-model-replay",
+        action="store_true",
+        default=None,
+        help="Use a fixed-shape whole-model Apertus training graph with root FSDP2",
+    )
+    command.add_argument(
         "--compiled-rmsnorm",
         action="store_true",
         help="Fuse the Apertus RMSNorm operations with TorchInductor",

@@ -1091,13 +1091,24 @@ def setup_accelerator(
             zero3_init_flag=zero_settings["stage"] == 3,
         )
     elif args.backend == "fsdp2":
+        static = getattr(args, "static_model_replay", False)
+        precision = None
+        if static:
+            from torch.distributed.fsdp import MixedPrecisionPolicy
+
+            precision = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+            )
         plugins["fsdp_plugin"] = FullyShardedDataParallelPlugin(
             fsdp_version=2,
-            reshard_after_forward=True,
-            auto_wrap_policy="transformer_based_wrap",
-            transformer_cls_names_to_wrap=["Apertus1p5TextDecoderLayer"],
+            reshard_after_forward=not static,
+            auto_wrap_policy="no_wrap" if static else "transformer_based_wrap",
+            transformer_cls_names_to_wrap=None
+            if static
+            else ["Apertus1p5TextDecoderLayer"],
+            mixed_precision_policy=precision,
             state_dict_type="SHARDED_STATE_DICT",
-            cpu_ram_efficient_loading=True,
+            cpu_ram_efficient_loading=not static,
         )
     accelerator = Accelerator(
         cpu=args.backend == "cpu",
@@ -1320,6 +1331,7 @@ def optimizer_step(
                 args.attention,
                 preselect_labels=args.loss == "fused",
                 pin_memory=getattr(args, "pin_pack_memory", False),
+                pad_to=getattr(args, "static_pack_size", None),
             )
         with accelerator.accumulate(model):
             first_forward = phase("distill.first_forward") if i == 0 else nullcontext()
@@ -1977,6 +1989,11 @@ def run_training(args, config, digest):
         )
     if args.resume and not save_state:
         raise ValueError("Full synthetic resume requires --save-qualification-state")
+    saved_static = (saved_contract or {}).get("static_model_replay", False)
+    if getattr(args, "static_model_replay", None) is None:
+        args.static_model_replay = saved_static
+    if saved_contract is not None and args.static_model_replay != saved_static:
+        raise ValueError("Cannot change --static-model-replay on resume")
     compiled_norms = getattr(args, "compiled_rmsnorm", False)
     if saved_contract is not None and (
         compiled_norms != saved_contract.get("compiled_rmsnorm", False)
@@ -2273,6 +2290,21 @@ def run_training(args, config, digest):
     )
     subgroup = local_zero3_subgroup(args, saved_contract)
     zero3_cache = local_zero3_cache(args, saved_contract)
+    if args.static_model_replay:
+        if (
+            args.backend != "fsdp2"
+            or args.attention != FLEX_FA4
+            or args.loss != "fused"
+            or gradient_checkpointing
+            or compiled_norms
+            or args.xielu != "reference"
+            or lora
+        ):
+            raise ValueError(
+                "Static replay requires full-weight FSDP2, packed FA4, fused loss, "
+                "reference xIELU, and the native uncheckpointed decoder"
+            )
+        args.static_pack_size = settings["context"] * args.micro_batch_packs
     accelerator = setup_accelerator(
         args, local_bucket=bucket, local_subgroup=subgroup, zero3_cache=zero3_cache
     )
@@ -2304,6 +2336,14 @@ def run_training(args, config, digest):
             if "RTX 4090" not in torch.cuda.get_device_name(accelerator.device):
                 raise ValueError("Supply --peak-tflops for this GPU")
             peak_tflops = RTX_4090_BF16_TFLOPS
+        elif args.backend in {"fsdp2", "zero3"}:
+            from .posttrain_mfu import dense_bf16_peak
+
+            device = torch.cuda.get_device_name(accelerator.device)
+            peak = dense_bf16_peak([{"name": device}])
+            if peak is None:
+                raise ValueError(f"Supply --peak-tflops for {device}")
+            peak_tflops = peak / 1e12
         else:
             peak_tflops = 989.0
     if not math.isfinite(peak_tflops) or peak_tflops <= 0:
@@ -2374,6 +2414,10 @@ def run_training(args, config, digest):
     configure_loss(
         model, args.loss, args.chunk_size, fused_chunk_multiplier=fused_chunk_multiplier
     )
+    if args.static_model_replay:
+        from .static_apertus import install_static_apertus
+
+        install_static_apertus(model, args.static_pack_size, fused_chunk_multiplier)
     if gradient_checkpointing:
         enable_activation_checkpointing(
             model, interval or 1, scope or "layer", offload_inputs=offload_inputs
@@ -2516,6 +2560,8 @@ def run_training(args, config, digest):
         contract["fused_loss_chunk_multiplier"] = fused_chunk_multiplier
     if compiled_norms:
         contract["compiled_rmsnorm"] = True
+    if args.static_model_replay:
+        contract["static_model_replay"] = True
     if args.pin_pack_memory:
         contract["pin_pack_memory"] = True
     if low_memory_norm:
@@ -2542,6 +2588,21 @@ def run_training(args, config, digest):
             model.parameters(), lr=args.learning_rate, weight_decay=0.01
         )
     else:
+        if args.static_model_replay:
+            from torch.distributed.fsdp import fully_shard
+
+            # Accelerate normally shards the embedding and head separately.
+            # Keep every communication hook outside the captured numerical model.
+            for parameter in model.parameters():
+                parameter.data = parameter.data.float()
+            fully_shard(
+                model.to(accelerator.device),
+                mesh=torch.distributed.device_mesh.init_device_mesh(
+                    "cuda", (accelerator.num_processes,)
+                ),
+                mp_policy=accelerator.state.fsdp_plugin.mixed_precision_policy,
+                reshard_after_forward=False,
+            )
         optimizer = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad),
             lr=args.learning_rate,

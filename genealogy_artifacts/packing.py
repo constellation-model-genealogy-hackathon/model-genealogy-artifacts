@@ -8,7 +8,7 @@ from functools import cached_property
 import numpy as np
 import torch
 
-from .attention import FLEX_FA4, fa4_runtime, packed_block_mask
+from .attention import FLEX_FA4, NativePackedMask, fa4_runtime, packed_block_mask
 from .frozen import frozen_batches
 from .recipe import identity
 from .tokenization import IGNORE
@@ -112,7 +112,7 @@ def next_fit_packs(lengths, context):
     return packs
 
 
-def best_fit_packs(lengths, context, window=128):
+def best_fit_packs(lengths, context, window=128, *, max_examples=None):
     packs = []
     for start in range(0, len(lengths), window):
         end = min(len(lengths), start + window)
@@ -129,7 +129,8 @@ def best_fit_packs(lengths, context, window=128):
             else:
                 space, slot = remaining.pop(position)
             bins[slot].append(index)
-            insort(remaining, (space - length, slot))
+            if max_examples is None or len(bins[slot]) < max_examples:
+                insort(remaining, (space - length, slot))
         packs.extend(bins)
     return packs
 
@@ -302,14 +303,50 @@ def collate(
     pin_memory=False,
     sliding_window=None,
     sliding_block_size=None,
+    sequence_size=1,
+    sequence_rank=0,
+    pad_to=None,
+    native_varlen=False,
 ):
     """Flatten whole examples and preserve their attention boundaries."""
+    if native_varlen and (attention != FLEX_FA4 or sequence_size != 1):
+        raise ValueError(
+            "Native variable-length metadata requires an unsharded FA4 pack"
+        )
     rows = list(rows or ())
     empty_pack = not rows
     if empty_pack:
         rows = [{"input_ids": [dummy_token], "labels": [IGNORE]}]
     lengths = [len(row["input_ids"]) for row in rows]
+    if native_varlen and min(lengths) <= 0:
+        raise ValueError("Native variable-length packs require nonempty examples")
+    if pad_to is not None:
+        if attention != FLEX_FA4 or not preselect_labels or sequence_size != 1:
+            raise ValueError("Fixed packs require preselected, data-parallel FA4 SFT")
+        missing = pad_to - sum(lengths)
+        if missing < 0:
+            raise ValueError("Input rows exceed the static pack size")
+        if missing:
+            rows.append(
+                {"input_ids": [dummy_token] * missing, "labels": [IGNORE] * missing}
+            )
+            lengths.append(missing)
+        # Even an idle rank replays a real block mask with zero supervised labels.
+        empty_pack = False
+    if sequence_size > 1:
+        if not preselect_labels or empty_pack or not 0 <= sequence_rank < sequence_size:
+            raise ValueError(
+                "Sequence sharding requires a real pack and preselected labels"
+            )
+        padding = -sum(lengths) % sequence_size
+        if padding:
+            rows.append(
+                {"input_ids": [dummy_token] * padding, "labels": [IGNORE] * padding}
+            )
+            lengths.append(padding)
     total, maximum = sum(lengths), max(lengths)
+    local_width = total // sequence_size
+    local_start = sequence_rank * local_width
     token_planes = 2 if preselect_labels else 3
     token_end = token_planes * total
     loss_capacity = 2 * total if preselect_labels else 0
@@ -337,20 +374,29 @@ def collate(
     hidden_span = None
     if preselect_labels:
         selected = np.flatnonzero(labels != IGNORE)
+        if sequence_size > 1:
+            # A target belongs to the rank holding its predictor, including the
+            # first target just across a sequence-shard boundary.
+            selected = selected[
+                (selected > local_start) & (selected <= local_start + local_width)
+            ]
         target_end += len(selected)
         staging[token_end:target_end] = labels[selected]
         # Targets at contiguous positions can use a view of the preceding
         # hidden states. Other targets use explicit predictor positions.
         if len(selected) and selected[-1] - selected[0] + 1 == len(selected):
-            hidden_span = slice(int(selected[0]) - 1, int(selected[-1]))
+            hidden_span = slice(
+                int(selected[0]) - 1 - local_start, int(selected[-1]) - local_start
+            )
             end = target_end
         else:
             end = target_end + len(selected)
-            np.subtract(selected, 1, out=staging[target_end:end])
+            np.subtract(selected, 1 + local_start, out=staging[target_end:end])
     host = pinned[:end] if pinned is not None else torch.from_numpy(staging[:end])
     packed = host.to(device=device, non_blocking=True)
     tokens = packed[:token_end].view(token_planes, total)
-    batch = {"input_ids": tokens[:1], "position_ids": tokens[1:2]}
+    local = tokens[:, local_start : local_start + local_width]
+    batch = {"input_ids": local[:1], "position_ids": local[1:2]}
     if preselect_labels:
         batch["loss_hidden_positions"] = (
             hidden_span if hidden_span is not None else packed[target_end:]
@@ -361,6 +407,25 @@ def collate(
     if attention == FLEX_FA4:
         if empty_pack:
             batch["empty_pack"] = True
+        elif native_varlen:
+            bounds = tuple(boundaries)
+            geometry = None
+            if len(bounds) > 2:
+                host_bounds = torch.tensor(
+                    bounds, dtype=torch.int32, pin_memory=pin_memory
+                )
+                geometry = (host_bounds.to(device, non_blocking=True), maximum)
+            full = NativePackedMask(bounds, None, geometry)
+            batch["attention_mask"] = (
+                full
+                if sliding_window is None
+                else {
+                    "full_attention": full,
+                    "sliding_attention": NativePackedMask(
+                        bounds, sliding_window, geometry
+                    ),
+                }
+            )
         else:
             with torch.autograd.profiler.record_function("distill.fa4_block_mask"):
                 block_size = tuple(fa4_runtime(torch.device(device))["block_size"])

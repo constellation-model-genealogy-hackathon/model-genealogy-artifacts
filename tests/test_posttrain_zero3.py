@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,47 @@ from genealogy_artifacts.posttrain_recipe import read_posttrain_recipe, validate
 from genealogy_artifacts.posttrain_rollouts import Trajectory, trim_responses
 from genealogy_artifacts.posttrain_updates import group_advantages, token_logps
 from genealogy_artifacts.posttrain_weights import prepare
+
+
+def test_zero3_wire_precision_does_not_change_gradient_accumulation():
+    from genealogy_artifacts.posttrain_recipe import validate_stage
+    from genealogy_artifacts.posttrain_zero3 import engine_config
+
+    source = {"s": {"kind": "sft_jsonl"}}
+    spec = dict(
+        name="math",
+        kind="sft",
+        mix={"s": 1},
+        steps=3,
+        batch_size=2,
+        micro_batch_size=1,
+        context=128,
+        lr=1e-5,
+    )
+    default = validate_stage(spec, source)
+    assert engine_config(default, 4)["communication_data_type"] == "fp32"
+    chosen = validate_stage(
+        {
+            **spec,
+            "optimizer_offload_ratio": 0.25,
+            "gradient_communication_dtype": "bf16",
+        },
+        source,
+    )
+    config = engine_config(chosen, 4, "hybrid")
+    assert config["data_types"]["grad_accum_dtype"] == "fp32"
+    assert config["communication_data_type"] == "bf16"
+    assert config["zero_optimization"]["offload_optimizer"]["ratio"] == 0.25
+    with pytest.raises(ValueError, match="hybrid placement"):
+        validate_backend(
+            SimpleNamespace(stages=[chosen]), "zero3", optimizer_placement="gpu"
+        )
+    with pytest.raises(ValueError, match="optimizer_offload_ratio"):
+        validate_stage({**spec, "optimizer_offload_ratio": 1}, source)
+    with pytest.raises(ValueError, match="native_causal_fa4"):
+        validate_stage({**spec, "native_causal_fa4": "yes"}, source)
+    with pytest.raises(ValueError, match="gradient_communication_dtype"):
+        validate_stage({**spec, "gradient_communication_dtype": "fp8"}, source)
 
 
 @pytest.fixture
@@ -77,6 +119,15 @@ def tiny_gpt_oss(tmp_path):
     return path, model
 
 
+def test_native_causal_fa4_keeps_gpt_attention_sinks(tiny_gpt_oss):
+    from genealogy_artifacts.posttrain_updates import sft_attention
+
+    _, model = tiny_gpt_oss
+    with pytest.raises(ValueError, match="dense Apertus"):
+        with sft_attention(model, native_causal_fa4=True):
+            pass
+
+
 def test_zero3_validation_without_checkpoint(tmp_path):
     recipe = tmp_path / "recipe.yaml"
     recipe.write_text("""
@@ -126,6 +177,13 @@ def test_selected_gpt_oss_values_and_gradients(tiny_gpt_oss):
 
 
 def test_stream_mxfp4_conversion(tiny_gpt_oss, tmp_path):
+    from genealogy_artifacts.checkpoint_payload import model_schema
+    from genealogy_artifacts.posttrain_weights import (
+        TensorFiles,
+        read_config,
+        read_parameter,
+    )
+
     path, _ = tiny_gpt_oss
     config_file = path / "config.json"
     config = json.loads(config_file.read_text())
@@ -147,6 +205,17 @@ def test_stream_mxfp4_conversion(tiny_gpt_oss, tmp_path):
     prepare(path, out)
     model = AutoModelForCausalLM.from_pretrained(out)
     projection = dict(model.named_parameters())[name]
+    packed = TensorFiles(path, read_config(path, quantized=None))
+    assert read_config(out, quantized=None).model_type == "gpt_oss"
+    assert model_schema(path) == model_schema(out)
+    direct = read_parameter(
+        packed,
+        [name + "_blocks", name + "_scales"],
+        projection.shape,
+        projection.dtype,
+        device=torch.device("cpu"),
+    )
+    assert torch.equal(direct, projection)
     assert projection.dtype == torch.bfloat16
     torch.testing.assert_close(projection[:, ::2], torch.ones_like(projection[:, ::2]))
     torch.testing.assert_close(
@@ -1152,6 +1221,204 @@ def test_large_microbatch_uses_all_ranks():
         _, shards = sft_plan(batch, {"context": 8, "micro_batch_size": width}, 8)
         assert all(sum(map(len, rank)) == 4 for rank in shards)
         assert all(len(micro) <= width for rank in shards for micro in rank)
+
+
+@pytest.mark.parametrize("fill_idle", [False, True])
+def test_adaptive_sequence_lanes_cover_masks_once_on_threshold_boundaries(fill_idle):
+    from collections import Counter
+
+    from genealogy_artifacts.posttrain_zero3 import sft_plan
+
+    lengths = [22, 20, 19, 12, 12, 11, 9, 8, 7, 4, 3]
+    batch = [
+        ("s", SimpleNamespace(key=i, tokens=range(n), labels=[-100, *range(1, n)]))
+        for i, n in enumerate(lengths)
+    ]
+    spec = dict(
+        context=32,
+        pack_target_tokens=8,
+        packing="best_fit",
+        micro_batch_size=8,
+        sequence_parallel_size=4,
+        sequence_parallel_thresholds=[8, 12],
+        fill_idle_ranks=fill_idle,
+    )
+    (targets, _, metrics, inputs), lanes = sft_plan(batch, spec, 4)
+    seen = Counter()
+    for group_round in zip(*lanes, strict=True):
+        for rank, pack in enumerate(group_round):
+            if not pack:
+                continue
+            length = sum(len(row.tokens) for _, row in pack)
+            group_size = 1 if length <= 8 else 2 if length <= 12 else 4
+            if rank % group_size == 0:
+                assert all(
+                    peer == pack for peer in group_round[rank : rank + group_size]
+                )
+                seen.update(row.key for _, row in pack)
+    assert seen == Counter(range(len(lengths)))
+    assert inputs == sum(lengths) and targets == inputs - len(batch)
+    assert metrics["microbatch_rounds"] == len(lanes[0])
+
+
+def test_best_fit_keeps_rows_masks_and_exact_context():
+    from genealogy_artifacts.posttrain_zero3 import sft_plan
+
+    batch = [
+        ("s", SimpleNamespace(key=i, tokens=range(n), labels=[-100] + [1] * (n - 1)))
+        for i, n in enumerate([7, 7, 6, 6, 4, 4, 3, 3])
+    ]
+    spec = {"packing": "best_fit", "context": 10, "micro_batch_size": 2}
+    (targets, _, info, tokens), ranks = sft_plan(batch, spec, 2)
+    packs = [p for rank in ranks for p in rank]
+    assert (targets, tokens, info["microbatch_rounds"]) == (32, 40, 2)
+    assert sorted(r.key for p in packs for _, r in p) == list(range(8))
+    assert all(len(p) == 2 and sum(len(r.tokens) for _, r in p) == 10 for p in packs)
+
+
+def test_weights_only_stage_replay_and_atomic_exports(
+    tiny_gpt_oss, tmp_path, monkeypatch
+):
+    from genealogy_artifacts import posttrain_zero3 as z
+    from genealogy_artifacts.recipe import checksum, read_json, write_json
+
+    base, _ = tiny_gpt_oss
+    out = tmp_path / "training"
+    out.mkdir()
+    path = tmp_path / "r.yaml"
+    stage = dict(
+        kind="sft",
+        mix={"rows": 1.0},
+        steps=2,
+        batch_size=1,
+        micro_batch_size=1,
+        context=8,
+        lr=0.001,
+        checkpoint_every=1,
+    )
+    path.write_text(
+        json.dumps(
+            dict(
+                version=2,
+                model={"checkpoint": str(base)},
+                datasets={"rows": {"kind": "sft_jsonl", "path": "unused"}},
+                stages=[
+                    dict(stage, name="one"),
+                    dict(stage, name="two", export_at=[1]),
+                ],
+            )
+        )
+    )
+    recipe = read_posttrain_recipe(path)
+    sources = {"rows": [SimpleNamespace(key="x", tokens=[1, 2], labels=[-100, 2])]}
+
+    def direct(fn, *a, **kw):
+        return fn(*a, **kw)
+
+    mesh = SimpleNamespace(
+        rank=0,
+        world=1,
+        root=direct,
+        all=direct,
+        gather=lambda v: [v],
+        scatter=lambda v: v[0],
+    )
+    engine = SimpleNamespace(
+        module=SimpleNamespace(config=SimpleNamespace(model_type="llama")),
+        destroy=lambda: None,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "deepspeed",
+        SimpleNamespace(
+            init_distributed=lambda **_: None,
+            initialize=lambda **_: (engine, None, None, None),
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(z, "packed_attention_runtime", lambda *_: {})
+    monkeypatch.setattr(z, "preflight", lambda *a, **kw: ([], {"devices": []}))
+    monkeypatch.setattr(
+        z,
+        "sft_work",
+        lambda *_: dict(
+            decoder_linear_parameters=8,
+            lm_head_parameters=4,
+            full_attention_width=2,
+            sliding_attention_width=0,
+        ),
+    )
+    monkeypatch.setattr(z, "memory_metrics", lambda: {})
+    monkeypatch.setattr(
+        z,
+        "run_contract",
+        lambda *_: {"recipe": recipe.digest, "environment_workers": {}},
+    )
+    monkeypatch.setattr(z, "load_sources", lambda *_: sources)
+    loads = []
+
+    def load(source, *a, **kw):
+        loads.append(source)
+        return engine.module
+
+    monkeypatch.setattr(z, "load_sharded", load)
+    monkeypatch.setattr(z, "verify_layout", lambda *_: None)
+    monkeypatch.setattr(z, "set_lr", lambda *_: None)
+    monkeypatch.setattr(
+        z,
+        "update",
+        lambda *a, **kw: dict(
+            sources=a[-1][1], backward_seconds=1, optimizer_seconds=1
+        ),
+    )
+    monkeypatch.setattr(
+        z, "save_checkpoint", lambda *a, **kw: pytest.fail("Unexpected optimizer save")
+    )
+    monkeypatch.setattr(
+        z, "export_fingerprint", lambda p: checksum(Path(p) / "report.json")
+    )
+    exports = []
+
+    def export(dest, mesh, engine, tokenizer, report, provenance):
+        dest.mkdir(parents=True)
+        write_json(dest / "report.json", report)
+        fp = z.export_fingerprint(dest)
+        write_json(dest / "export-provenance.json", {**provenance, "fingerprint": fp})
+        exports.append(dest.name)
+        return fp
+
+    monkeypatch.setattr(z, "export", export)
+    publish = z.publish
+    faults = iter(["one", "midpoint", ""])
+    fault = next(faults)
+
+    def interrupt(directory, state):
+        nonlocal fault
+        if fault == "one" and state.get("pending_export"):
+            fault = next(faults)
+            publish(directory, state)
+            raise InterruptedError("before stage export")
+        if fault == "midpoint" and state["report"].get("intermediate_exports"):
+            fault = next(faults)
+            raise InterruptedError("after midpoint rename")
+        publish(directory, state)
+
+    monkeypatch.setattr(z, "publish", interrupt)
+    for resume in [False, True]:
+        with pytest.raises(InterruptedError):
+            z.run_locked(
+                recipe, out, mesh, resume, "cpu", None, stage_weights_only=True
+            )
+    z.run_locked(recipe, out, mesh, True, "cpu", None, stage_weights_only=True)
+    state = read_json(out / "resume-zero3.json")
+    assert state["stage"] == 2 and set(state["exports"]) == {"one", "two"}
+    assert list(state["report"]["intermediate_exports"]) == [
+        "intermediate-checkpoints/two/step-000001"
+    ]
+    assert exports == ["one", "step-000001", "two"]
+    assert loads == [str(base), str(base), str(out / "one"), str(out / "one")]
+    assert not (out / "zero-shards").exists()
 
 
 def test_cgroup_membership_relative_to_delegated_mount(tmp_path):

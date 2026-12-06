@@ -10,7 +10,8 @@ import resource
 import shutil
 import subprocess
 import uuid
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ import torch
 import torch.distributed as dist
 
 from .lora import base_identity
+from .packing import best_fit_packs
 from .posttrain import (
     aggregate,
     evaluate_cases,
@@ -55,11 +57,13 @@ from .posttrain_hybrid import (
     sync_file,
     verify_layout,
 )
+from .posttrain_mfu import dense_bf16_peak, sft_flops, sft_work
 from .posttrain_recipe import source_schedule, stage_draws
 from .posttrain_rollouts import environment_contracts, eos_ids, rollout, sample
 from .posttrain_updates import (
     group_advantages,
     packed_attention_runtime,
+    prepare_fused_sft,
     rl_minibatches,
     rl_objective,
     rollout_statistics,
@@ -85,14 +89,15 @@ from .tokenization import IGNORE
 
 
 def engine_config(stage, world, placement="cpu"):
-    return {
+    overlap = stage.get("overlap_comm", False)
+    config = {
         "train_micro_batch_size_per_gpu": 1,
         "gradient_accumulation_steps": 1,
         "train_batch_size": world,
         "gradient_clipping": stage["max_grad_norm"],
         "bf16": {"enabled": True},
         "data_types": {"grad_accum_dtype": "fp32"},
-        "communication_data_type": "fp32",
+        "communication_data_type": stage.get("gradient_communication_dtype", "fp32"),
         "optimizer": {
             "type": "AdamW",
             "params": {"lr": stage["lr"], "weight_decay": stage["weight_decay"]},
@@ -102,16 +107,28 @@ def engine_config(stage, world, placement="cpu"):
             "offload_optimizer": {
                 "device": "cpu",
                 "pin_memory": True,
-                "ratio": CPU_RATIO if placement == "hybrid" else 1.0,
+                "ratio": (
+                    stage.get("optimizer_offload_ratio", CPU_RATIO)
+                    if placement == "hybrid"
+                    else 1.0
+                ),
             },
             "reduce_bucket_size": 25_000_000,
             "sub_group_size": 250_000_000,
-            "stage3_prefetch_bucket_size": 0,
-            "stage3_param_persistence_threshold": 0,
-            "overlap_comm": False,
+            "stage3_prefetch_bucket_size": 50_000_000 if overlap else 0,
+            "stage3_param_persistence_threshold": 100_000 if overlap else 0,
+            "overlap_comm": overlap,
             "pipeline_loading_checkpoint": True,
         },
     }
+    if placement == "gpu":
+        del config["zero_optimization"]["offload_optimizer"]
+    if budget := stage.get("persistent_parameter_elements"):
+        config["zero_optimization"].update(
+            stage3_param_persistence_threshold=budget,
+            stage3_model_persistence_threshold=budget,
+        )
+    return config
 
 
 class Mesh:
@@ -122,6 +139,8 @@ class Mesh:
         self.control = dist.new_group(backend="gloo", timeout=timedelta(hours=2))
 
     def broadcast(self, value=None):
+        if self.world == 1:
+            return value
         data = [value]
         dist.broadcast_object_list(data, src=0, group=self.control)
         return data[0]
@@ -271,6 +290,8 @@ class CollectiveRollouts:
             return sft_metrics(tasks, loss.item(), tokens)
 
     def evaluate(self, recipe, sources, phase):
+        if not recipe.evaluations:
+            return {}
         python_rng = random.getstate()
         numpy_rng = np.random.get_state()
         try:
@@ -292,7 +313,7 @@ class CollectiveRollouts:
             np.random.set_state(numpy_rng)
 
 
-def sft_plan(batch, spec, world):
+def sft_plan(batch, spec, world, *, window=None):
     counts = {}
     targets = 0
     for source, row in batch:
@@ -300,31 +321,112 @@ def sft_plan(batch, spec, world):
             raise ValueError(
                 f"SFT example {source}/{row.key} exceeds configured context"
             )
-        count = sum(label != IGNORE for label in row.labels[1:])
+        count = int(np.count_nonzero(np.asarray(row.labels)[1:] != IGNORE))
         metrics = counts.setdefault(source, Counter())
         metrics.update(examples=1, input_tokens=len(row.tokens), target_tokens=count)
         targets += count
     width = spec["micro_batch_size"]
-    ordered = sorted(batch, key=lambda pair: len(pair[1].tokens), reverse=True)
-    local = [
-        list(
-            sft_minibatches(
-                ordered[i::world], width, spec["context"], example=lambda pair: pair[1]
-            )
+    if spec.get("packing") == "best_fit":
+        lengths = [len(row.tokens) for _, row in batch]
+        indices = best_fit_packs(
+            lengths,
+            spec.get("pack_target_tokens", spec["context"]),
+            window=len(batch),
+            max_examples=width,
         )
-        for i in range(world)
-    ]
+        packs = [[batch[j] for j in pack] for pack in indices]
+        packs.sort(
+            key=lambda p: sum(len(row.tokens) ** 2 for _, row in p), reverse=True
+        )
+        thresholds = spec.get("sequence_parallel_thresholds")
+        local = (
+            sequence_lanes(
+                packs,
+                thresholds,
+                world,
+                fill_idle_ranks=spec.get("fill_idle_ranks", False),
+            )
+            if thresholds
+            else [packs[i::world] for i in range(world)]
+        )
+    else:
+        ordered = sorted(batch, key=lambda pair: len(pair[1].tokens), reverse=True)
+        local = [
+            list(
+                sft_minibatches(
+                    ordered[i::world],
+                    width,
+                    spec["context"],
+                    example=lambda pair: pair[1],
+                )
+            )
+            for i in range(world)
+        ]
     if not targets:
         raise ValueError("Supervised batch has no next-token labels")
     longest_pack = max(
         sum(len(row.tokens) for _, row in pack) for rank in local for pack in rank
     )
+    lengths = [len(row.tokens) for _, row in batch]
+    pairs = sum(n * (n + 1) // 2 for n in lengths)
+    attention = {"causal_attention_pairs": pairs}
+    if window:
+        beyond = (n - window for n in lengths if n > window)
+        attention["sliding_attention_pairs"] = pairs - sum(
+            n * (n + 1) // 2 for n in beyond
+        )
     return (
         targets,
         counts,
-        {"max_pack_tokens": longest_pack},
+        {
+            "max_pack_tokens": longest_pack,
+            "microbatch_rounds": max(map(len, local)),
+            **attention,
+        },
         sum(item["input_tokens"] for item in counts.values()),
     ), local
+
+
+def sequence_lanes(packs, thresholds, world, *, fill_idle_ranks=False):
+    """Assign each pack to one contiguous power-of-two group of ranks."""
+    lanes = [[] for _ in range(world)]
+    by_size = {}
+    for pack in packs:
+        tokens = sum(len(row.tokens) for _, row in pack)
+        size = 1 << bisect_left(thresholds, tokens)
+        by_size.setdefault(size, deque()).append(pack)
+    sizes = sorted(by_size, reverse=True)
+    for index, size in enumerate(sizes):
+        while by_size[size]:
+            used = 0
+            for width in sizes[index:] if fill_idle_ranks else (size,):
+                queue = by_size[width]
+                for _ in range(min(len(queue), (world - used) // width)):
+                    # Fill a leftover subgroup with a shorter pack. Keep the
+                    # expensive small packs paired in their own normal rounds.
+                    pack = queue.popleft() if width == size else queue.pop()
+                    for lane in lanes[used : used + width]:
+                        lane.append(pack)
+                    used += width
+                if used == world:
+                    break
+            for lane in lanes[used:]:
+                lane.append([])
+    return lanes
+
+
+def sequence_subgroups(world, rank):
+    """Each rank creates subgroups in identical order and keeps its own."""
+    groups = {1: None, world: dist.group.WORLD}
+    size = 2
+    while size < world:
+        for start in range(0, world, size):
+            ranks = list(range(start, start + size))
+            group = dist.new_group(ranks)
+            if rank in ranks:
+                groups[size] = group
+        size *= 2
+    return groups
 
 
 def rl_plan(batch, trajectories, spec, world):
@@ -356,7 +458,7 @@ def rl_plan(batch, trajectories, spec, world):
     return (tokens, counts, dict(reasons), update_tokens), local
 
 
-def distribute_plan(mesh, planner, dummy):
+def distribute_plan(mesh, planner, dummy, *, shared_pack=False):
     shards = None
 
     def describe():
@@ -367,7 +469,11 @@ def distribute_plan(mesh, planner, dummy):
     tokens, counts, reasons, update_tokens, iterations, dummy_token = mesh.root(
         describe
     )
-    shard = mesh.scatter(shards)
+    shard = (
+        mesh.broadcast(shards[0] if mesh.rank == 0 else None)
+        if shared_pack
+        else mesh.scatter(shards)
+    )
     return shard, (tokens, counts, reasons, update_tokens, iterations, dummy_token)
 
 
@@ -386,14 +492,35 @@ def tool_seconds(sampler):
     return sampler.adapter.tool_seconds if sampler.adapter else 0.0
 
 
-def update(engine, mesh, tokenizer, stage, minibatches, info):
+def update(
+    engine,
+    mesh,
+    tokenizer,
+    stage,
+    minibatches,
+    info,
+    *,
+    sequence_group=None,
+    sequence_groups=None,
+):
     tokens, counts, reasons, update_tokens, iterations, dummy_token = info
     rl = stage["kind"] == "rl"
     model = engine.module
     losses, norms = [], []
     backward_seconds = optimizer_seconds = 0.0
     with (
-        nullcontext() if rl or not iterations else sft_attention(model, fused_loss=True)
+        nullcontext()
+        if rl or not iterations
+        else sft_attention(
+            model,
+            fused_loss=True,
+            fused_loss_chunk_multiplier=stage.get("fused_loss_chunk_multiplier", 1),
+            **{
+                key: True
+                for key in ("native_causal_fa4", "native_sink_fa4", "compile_rotary")
+                if stage.get(key)
+            },
+        )
     ):
         if iterations:
             if rl:
@@ -404,38 +531,63 @@ def update(engine, mesh, tokenizer, stage, minibatches, info):
             for _ in range(stage.get("update_epochs", 1)):
                 loss = torch.zeros((), device=model.device)
                 start = perf_counter()
-                for index in range(iterations):
-                    engine.set_gradient_accumulation_boundary(index == iterations - 1)
-                    if index >= len(minibatches):
-                        objective = (
-                            dummy_logps(model, tokenizer, dummy_token, engine).sum() * 0
-                            if rl
-                            else sft_loss_sum(
+                reduction = (
+                    engine.coalesce_grad_reduction()
+                    if stage.get("coalesce_grad_reduction")
+                    else nullcontext()
+                )
+                with reduction:
+                    for index in range(iterations):
+                        engine.set_gradient_accumulation_boundary(
+                            index == iterations - 1
+                        )
+                        if index >= len(minibatches):
+                            objective = (
+                                dummy_logps(model, tokenizer, dummy_token, engine).sum()
+                                * 0
+                                if rl
+                                else sft_loss_sum(
+                                    model,
+                                    tokenizer,
+                                    [],
+                                    forward=engine,
+                                    dummy_token=dummy_token,
+                                )
+                            )
+                        elif rl:
+                            objective, old[index] = rl_objective(
                                 model,
                                 tokenizer,
-                                [],
+                                stage,
+                                minibatches[index],
+                                old[index],
                                 forward=engine,
-                                dummy_token=dummy_token,
                             )
+                        else:
+                            rows = [row for _, row in minibatches[index]]
+                            group = sequence_group
+                            if sequence_groups is not None:
+                                tokens_in_pack = sum(len(row.tokens) for row in rows)
+                                size = 1 << bisect_left(
+                                    stage["sequence_parallel_thresholds"],
+                                    tokens_in_pack,
+                                )
+                                group = sequence_groups[size]
+                            objective = sft_loss_sum(
+                                model,
+                                tokenizer,
+                                rows,
+                                forward=engine,
+                                sequence_group=group,
+                            )
+                        engine.backward(
+                            objective * (mesh.world / tokens), scale_wrt_gas=False
                         )
-                    elif rl:
-                        objective, old[index] = rl_objective(
-                            model,
-                            tokenizer,
-                            stage,
-                            minibatches[index],
-                            old[index],
-                            forward=engine,
-                        )
-                    else:
-                        rows = [row for _, row in minibatches[index]]
-                        objective = sft_loss_sum(model, tokenizer, rows, forward=engine)
-                    engine.backward(
-                        objective * (mesh.world / tokens), scale_wrt_gas=False
-                    )
-                    loss += objective.detach() / tokens
+                        loss += objective.detach() / tokens
                 torch.cuda.synchronize()
                 backward_seconds += perf_counter() - start
+                if stage.get("coalesce_grad_reduction"):
+                    engine.set_gradient_accumulation_boundary(True)
                 start = perf_counter()
                 engine.step()
                 torch.cuda.synchronize()
@@ -489,6 +641,12 @@ def publish(path, state):
     sync_file(temporary)
     temporary.replace(path / "resume-zero3.json")
     sync_directory(path)
+
+
+def seed_rank(seed):
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)
 
 
 def checkpoint_paths(engine, folder, tag, rank):
@@ -814,10 +972,19 @@ def gpu_transient_bytes(model, world, bucket_elements):
 
 
 def preflight(
-    source, config, path, mesh, *, needs_restore, committed_bytes, extra_exports=0
+    source,
+    config,
+    path,
+    mesh,
+    *,
+    needs_restore,
+    committed_bytes,
+    extra_exports=0,
+    stage_weights_only=False,
+    sequence_stage=None,
 ):
     zero = config["zero_optimization"]
-    ratio = zero["offload_optimizer"]["ratio"]
+    ratio = zero.get("offload_optimizer", {}).get("ratio", 0.0)
 
     def inspect_layout():
         with torch.device("meta"):
@@ -826,16 +993,47 @@ def preflight(
         largest, transient = gpu_transient_bytes(
             model, mesh.world, zero["reduce_bucket_size"]
         )
-        return layout, largest, transient
+        if zero["overlap_comm"]:
+            # Allow a whole prefetched parameter and live gradient buffers.
+            transient += 4 * max(largest, zero["stage3_prefetch_bucket_size"])
+            transient += 8 * zero["reduce_bucket_size"]
+        # ZeRO keeps a complete BF16 copy on each rank in addition to its shard.
+        # Match its traversal and both element limits, including tied parameters.
+        retained = 0
+        budget = zero.get("stage3_model_persistence_threshold", 0)
+        if budget:
+            for param in model.parameters():
+                n = param.numel()
+                if (
+                    n <= zero["stage3_param_persistence_threshold"]
+                    and retained + n <= budget
+                ):
+                    retained += n
+            transient += 2 * retained
+        host_activations = 0
+        if (
+            sequence_stage
+            and model.config.model_type == "llama"
+            and sequence_stage.get("pack_target_tokens", sequence_stage["context"])
+            < sequence_stage["context"]
+        ):
+            tokens = -(-sequence_stage["context"] // mesh.world) * mesh.world
+            host_activations = (
+                4
+                * tokens
+                * model.config.intermediate_size
+                * model.config.num_hidden_layers
+            )
+        return layout, largest, transient, host_activations
 
-    layout, largest, gpu_transient = mesh.root(inspect_layout)
+    layout, largest, gpu_transient, host_activations = mesh.root(inspect_layout)
     devices = mesh.gather(mesh.all(device_resources))
 
     def check():
         host = host_resources(path)
         cpu = sum(group["elements"] for group in layout if group["placement"] == "cpu")
         gpu = sum(group["elements"] for group in layout if group["placement"] == "gpu")
-        if ratio < 1 and (not cpu or not gpu):
+        if 0 < ratio < 1 and (not cpu or not gpu):
             raise ValueError("Hybrid requires both CPU and GPU optimizer subgroups")
         total = cpu + gpu
         host_bytes = mesh.world * (4 * total + 16 * cpu)
@@ -844,16 +1042,19 @@ def preflight(
         # New checkpoint coexists with the committed one. Include the portable export
         # and room for serial native restore and CPU-side tensor/gather buffers.
         scratch = (
-            max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes)
-            + (1 + extra_exports) * mesh.world * 2 * total
+            0
+            if stage_weights_only
+            else max(checkpoint_bytes, 2 * checkpoint_bytes - committed_bytes)
+        ) + (1 + extra_exports) * mesh.world * 2 * total
+        host_peak = host_bytes + max(
+            2 * largest, 12 * total if needs_restore else 0, host_activations
         )
-        host_peak = host_bytes + max(2 * largest, 12 * total if needs_restore else 0)
         gpu_floor = gpu_bytes + gpu_transient
         large = total * mesh.world >= 100_000_000_000
         topology = gpu_topology(devices)
         if len(topology) != mesh.world:
             raise ValueError("ZeRO-3 ranks must use distinct GPUs")
-        if large and not committed_bytes:
+        if large and not committed_bytes and not stage_weights_only:
             scratch = max(scratch, 4_000_000_000_000)
         report = {
             **host,
@@ -863,6 +1064,7 @@ def preflight(
             "layout_sha256": identity(layout),
             "gpu_optimizer_fraction": gpu / total,
             "host_state_bytes": host_bytes,
+            "host_activation_bytes": host_activations,
             "gpu_state_bytes_per_rank": gpu_bytes,
             "gpu_collective_bytes_per_rank": gpu_transient,
             "host_bytes_required": host_peak,
@@ -877,7 +1079,7 @@ def preflight(
         )
         if (
             large
-            and ratio < 1
+            and 0 < ratio < 1
             and (
                 mesh.world != 8
                 or not all("B200" in item["name"] for item in devices)
@@ -926,7 +1128,9 @@ def clear_uncommitted(path, state, recipe):
                     shutil.rmtree(folder)
 
 
-def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
+def run_locked(
+    recipe, path, mesh, resume, optimizer_placement, sft_cache, stage_weights_only=False
+):
     import deepspeed
 
     started = perf_counter()
@@ -952,7 +1156,15 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 "Use --resume with an existing ZeRO-3 checkpoint or a new output"
             )
         if resume:
-            return read_json(pointer)
+            saved = read_json(pointer)
+            if stage_weights_only and saved.get("pending_export"):
+                name = recipe.stages[saved["stage"]]["name"]
+                if not (path / name).exists():
+                    # An interrupted atomic weights export leaves the preceding stage
+                    # boundary as the last usable initializer.
+                    saved.update(step=0, pending_export=False)
+                    saved["report"]["stages"].pop(name)
+            return saved
         if owner.is_file():
             owner_recipe = read_json(owner)["recipe"]
             if owner_recipe != recipe.digest:
@@ -992,6 +1204,8 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         sft_cache=None if cache is None else identity(cache),
         optimizer_placement=optimizer_placement,
     )
+    if stage_weights_only:
+        contract["checkpoint_mode"] = "stage_weights_only"
     if state is not None:
         if state["contract"] != contract:
             raise ValueError("ZeRO-3 resume contract differs")
@@ -1023,9 +1237,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
     mesh.root(check_committed_files)
     mesh.root(clear_uncommitted, path, state, recipe)
     report = state["report"]
-    random.seed(recipe.seed + mesh.rank)
-    np.random.seed((recipe.seed + mesh.rank) % 2**32)
-    torch.manual_seed(recipe.seed + mesh.rank)
+    seed_rank(recipe.seed + mesh.rank)
     base = recipe.model["checkpoint"]
     template_date = state["template_date"]
     sources = None
@@ -1043,6 +1255,14 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             elapsed = prior_elapsed + perf_counter() - started
             timing = report.setdefault("stage_active_seconds", {})
             timing[name] = elapsed - sum(timing.values())
+            stage_result = report["stages"][name]
+            if (peak := stage_result.get("dense_bf16_flops_per_second")) and all(
+                "useful_flops" in r for r in stage_result["steps"]
+            ):
+                flops = sum(r["useful_flops"] for r in stage_result["steps"])
+                report.setdefault("stage_end_to_end_mfu", {})[name] = flops / (
+                    peak * timing[name]
+                )
             publish_progress(path, state)
 
         mesh.root(commit)
@@ -1090,12 +1310,19 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         config = engine_config(stage, mesh.world, optimizer_placement)
         milestone_dir = path / "intermediate-checkpoints" / name
         milestones = stage.get("export_at", ())
+        sp_size = stage.get("sequence_parallel_size", 1)
+        if sp_size > 1 and sp_size != mesh.world:
+            raise ValueError(
+                f"This SFT stage requires {sp_size} sequence-parallel ranks"
+            )
         layout, resources = preflight(
             source,
             config,
             path,
             mesh,
             needs_restore=bool(start or state.get("initial_save")),
+            stage_weights_only=stage_weights_only,
+            sequence_stage=stage if sp_size > 1 else None,
             extra_exports=mesh.root(
                 lambda: sum(
                     step >= start and not (milestone_dir / f"step-{step:06d}").exists()
@@ -1111,20 +1338,68 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
         )
         stage_report.setdefault("preflight", resources)
         if stage["kind"] == "sft":
-            stage_report.setdefault("packed_attention", attention_runtime)
+            stage_runtime = attention_runtime
+            if stage.get("native_causal_fa4") or stage.get("native_sink_fa4"):
+                stage_runtime = {
+                    **attention_runtime,
+                    "implementation": "FlashAttention-4",
+                    "kernel_backend": (
+                        "native causal/varlen with learned sinks"
+                        if stage.get("native_sink_fa4")
+                        else "native causal/varlen"
+                    ),
+                }
+            stage_report.setdefault("packed_attention", stage_runtime)
+        if stage_weights_only:
+            seed_rank(recipe.seed + i * mesh.world + mesh.rank)
+        sequence_group = None
+        sequence_groups = None
         model = load_sharded(
             source,
             config,
             mesh=mesh,
             activation_checkpointing=recipe.model["activation_checkpointing"],
         )
+        if stage["kind"] == "sft":
+            work = sft_work(model)
+            window = getattr(model.config, "sliding_window", None)
+            peak = dense_bf16_peak(resources["devices"])
+            stage_report["work_model"] = work
+            if stage.get("fused_pointwise"):
+                prepare_fused_sft(model)
+                if stage.get("grouped_expert_bias"):
+                    from .gpt_grouped_experts import install_grouped_experts
+
+                    install_grouped_experts(
+                        model,
+                        fused_activation=stage.get("fused_expert_activation", False),
+                    )
+        if sp_size > 1:
+            if model.config.model_type == "llama":
+                from .posttrain_updates import prepare_sequence_llama
+
+                prepare_sequence_llama(
+                    model, sp_size, stage.get("pack_target_tokens", stage["context"])
+                )
+            elif model.config.num_attention_heads % sp_size:
+                raise ValueError("Sequence group size must divide the query head count")
+            stage_report["sequence_parallel_size"] = sp_size
+            if thresholds := stage.get("sequence_parallel_thresholds"):
+                sequence_groups = sequence_subgroups(mesh.world, mesh.rank)
+                stage_report["sequence_parallel_thresholds"] = thresholds
+            else:
+                sequence_group = dist.group.WORLD
         engine, _, _, _ = deepspeed.initialize(model=model, config=config)
+        if sp_size > 1 and engine.optimizer.sequence_parallel_size != 1:
+            raise ValueError(
+                "Sequence-sharded losses require world-average ZeRO gradient reduction"
+            )
         del model
         try:
             mesh.all(verify_layout, engine, layout)
             hybrid = (
                 HybridCheckpoint(engine, layout, mesh.rank)
-                if optimizer_placement == "hybrid"
+                if optimizer_placement == "hybrid" and not stage_weights_only
                 else None
             )
             sampler = CollectiveRollouts(mesh, engine.module, tokenizer, template_date)
@@ -1195,16 +1470,19 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 report["initial_evaluation"] = sampler.evaluate(
                     recipe, sources, "initial"
                 )
-                state["initial_save"] = True
-                save_checkpoint(
-                    path,
-                    mesh,
-                    engine,
-                    state,
-                    hybrid=hybrid,
-                    lr=stage["lr"],
-                    publish_state=publish_progress,
-                )
+                if stage_weights_only:
+                    mesh.root(publish_progress, path, state)
+                else:
+                    state["initial_save"] = True
+                    save_checkpoint(
+                        path,
+                        mesh,
+                        engine,
+                        state,
+                        hybrid=hybrid,
+                        lr=stage["lr"],
+                        publish_state=publish_progress,
+                    )
 
             batches = None
             if not pending_export:
@@ -1228,10 +1506,28 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
             for step in range(start, stage["steps"]):
                 if step in milestones:
                     destination = milestone_dir / f"step-{step:06d}"
-                    provenance = {"recipe": recipe.digest, "tag": state["tag"]}
-                    fingerprint = mesh.root(
-                        committed_export, destination, stage_report, provenance
-                    )
+                    provenance = {"recipe": recipe.digest, "tag": state.get("tag")}
+                    if stage_weights_only:
+                        provenance.update(stage=name, step=step)
+                    relative = str(destination.relative_to(path))
+                    intermediate = report.setdefault("intermediate_exports", {})
+
+                    def existing_milestone():
+                        expected = stage_report
+                        if stage_weights_only and destination.exists():
+                            # Replaying a stage changes the timing in its live report.
+                            expected = read_json(destination / "report.json")
+                        existing = committed_export(destination, expected, provenance)
+                        if (
+                            relative in intermediate
+                            and existing != intermediate[relative]
+                        ):
+                            raise ValueError(
+                                f"Committed milestone changed: {destination}"
+                            )
+                        return existing
+
+                    fingerprint = mesh.root(existing_milestone)
                     if fingerprint is None:
                         fingerprint = export(
                             destination,
@@ -1241,10 +1537,18 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                             stage_report,
                             provenance,
                         )
-                    report.setdefault("intermediate_exports", {})[
-                        str(destination.relative_to(path))
-                    ] = fingerprint
-                    mesh.root(publish_progress, path, state)
+                    intermediate[relative] = fingerprint
+                    if stage_weights_only:
+                        # Advertise weights to the uploader without advancing recovery
+                        # past the last stage boundary, where AdamW starts fresh.
+                        def commit_milestone():
+                            boundary = read_json(pointer)
+                            boundary["report"]["intermediate_exports"] = intermediate
+                            publish(path, boundary)
+
+                        mesh.root(commit_milestone)
+                    else:
+                        mesh.root(publish_progress, path, state)
                 torch.cuda.reset_peak_memory_stats()
                 step_start = perf_counter()
                 batch = next(batches) if mesh.rank == 0 else None
@@ -1284,12 +1588,27 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                         tool_seconds=tool_seconds(sampler) - before_tools,
                     )
                 else:
-                    planner = partial(sft_plan, batch, stage, mesh.world)
-                minibatches, plan = distribute_plan(mesh, planner, lambda: 0)
+                    replicas = 1 if sequence_group is not None else mesh.world
+                    planner = partial(sft_plan, batch, stage, replicas, window=window)
+                minibatches, plan = distribute_plan(
+                    mesh,
+                    planner,
+                    lambda: 0,
+                    shared_pack=sequence_group is not None,
+                )
                 if stage["kind"] == "rl":
                     metrics["generated_tokens_per_second"] = plan[0] / elapsed
                 metrics.update(
-                    update(engine, mesh, tokenizer, stage, minibatches, plan)
+                    update(
+                        engine,
+                        mesh,
+                        tokenizer,
+                        stage,
+                        minibatches,
+                        plan,
+                        sequence_group=sequence_group,
+                        sequence_groups=sequence_groups,
+                    )
                 )
                 if stage["kind"] == "sft":
                     seconds = metrics["backward_seconds"] + metrics["optimizer_seconds"]
@@ -1316,7 +1635,14 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                     )
                 interval = stage["checkpoint_every"]
                 record["step_seconds_before_checkpoint"] = perf_counter() - step_start
-                if (
+                if stage["kind"] == "sft":
+                    record["useful_flops"] = sft_flops(work, plan[3], plan[0], plan[2])
+                    if peak:
+                        record["useful_mfu"] = record["useful_flops"] / (
+                            peak * record["step_seconds_before_checkpoint"]
+                        )
+                        stage_report["dense_bf16_flops_per_second"] = peak
+                if not stage_weights_only and (
                     due
                     or step + 1 in milestones
                     or step + 1 == stage["steps"]
@@ -1373,7 +1699,7 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
                 engine,
                 tokenizer,
                 stage_report,
-                {"recipe": recipe.digest, "tag": state["tag"]},
+                {"recipe": recipe.digest, "tag": state.get("tag")},
             )
             finish_stage(i, name, fingerprint)
         finally:
@@ -1407,7 +1733,14 @@ def run_locked(recipe, path, mesh, resume, optimizer_placement, sft_cache):
 
 
 def run_zero3(
-    recipe, output, *, resume, device, optimizer_placement="cpu", sft_cache=None
+    recipe,
+    output,
+    *,
+    resume,
+    device,
+    optimizer_placement="cpu",
+    sft_cache=None,
+    stage_weights_only=False,
 ):
     if device != "cuda" or "LOCAL_RANK" not in os.environ:
         raise ValueError("ZeRO-3 requires torchrun with one process per CUDA GPU")
@@ -1432,7 +1765,13 @@ def run_zero3(
 
             mesh.root(lock)
             return run_locked(
-                recipe, path, mesh, resume, optimizer_placement, sft_cache
+                recipe,
+                path,
+                mesh,
+                resume,
+                optimizer_placement,
+                sft_cache,
+                stage_weights_only,
             )
     finally:
         dist.destroy_process_group()

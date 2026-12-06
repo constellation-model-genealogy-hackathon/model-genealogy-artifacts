@@ -1,0 +1,113 @@
+{
+  "evaluation": {
+    "manifest_sha256": "cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365",
+    "max_initial_prompt_tokens": {
+      "apertus-1.5-8b": 5625,
+      "gemma-4-12b-it": 5771,
+      "gemma-4-31b-it": 5771,
+      "gpt-oss-harmony": 4331,
+      "llama-3.1-70b-instruct": 5369
+    },
+    "over_context_with_1024_generation_tokens": {
+      "apertus-1.5-8b": 0,
+      "gemma-4-12b-it": 0,
+      "gemma-4-31b-it": 0,
+      "gpt-oss-harmony": 0,
+      "llama-3.1-70b-instruct": 0
+    },
+    "tasks": 299,
+    "worker_sha256": "44052552fd850d09933fb2f1c44fd94ddbf3a5daf88b7b228fa14069f502d773"
+  },
+  "method": {
+    "context": 16384,
+    "evaluated": "initial prompts from native reset with complete tool schemas; no student generation",
+    "generation_allowance": 1024,
+    "renderers": {
+      "posttrain_harmony.py": "2d2939c56135bbf674247fd7b672f8a989aeecabb652d64147d64a07bea852fc",
+      "posttrain_rollouts.py": "2f834b4fb5d82b9fdae175756ef16eee70fed1967fe3155ee97f298dc3cdcd1b"
+    },
+    "student_revisions": {
+      "google/gemma-4-12B-it": "43c9d014b231474fa7212dbb48a762566c2b255d",
+      "google/gemma-4-31B-it": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+      "meta-llama/Llama-3.1-70B-Instruct": "1605565b47bb9346c5515c34102e054115b4f98b",
+      "openai/gpt-oss-120b": "b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+      "openai/gpt-oss-20b": "6cee5e81ee83917806bbde320786a8fb61efebee",
+      "swiss-ai/Apertus-v1.5-8B": "1519de0ae7f3d114879291810a58259966f64c99"
+    },
+    "template_date_for_harmony": "2026-12-04"
+  },
+  "partition_overlap_counts": {
+    "environment_id": {
+      "distillation x envscaler-sft": 0,
+      "evaluation x distillation": 0,
+      "evaluation x envscaler-sft": 0,
+      "rl x distillation": 0,
+      "rl x envscaler-sft": 0,
+      "rl x evaluation": 0
+    },
+    "task_family_id": {
+      "distillation x envscaler-sft": 0,
+      "evaluation x distillation": 0,
+      "evaluation x envscaler-sft": 0,
+      "rl x distillation": 0,
+      "rl x envscaler-sft": 0,
+      "rl x evaluation": 0
+    },
+    "task_id": {
+      "distillation x envscaler-sft": 0,
+      "evaluation x distillation": 0,
+      "evaluation x envscaler-sft": 0,
+      "rl x distillation": 0,
+      "rl x envscaler-sft": 0,
+      "rl x evaluation": 0
+    }
+  },
+  "partitions": {
+    "distillation": {
+      "rows": 500,
+      "sha256": "1472bbafdab937b3c4f6085e8611c04c4f81170e16e158239c377a64d5845f6e"
+    },
+    "envscaler-sft": {
+      "rows": 4656,
+      "sha256": "e1b64bfe3ff015d7866d85e0529c82df3f98b094c58449183beb52f5ce319c98"
+    },
+    "evaluation": {
+      "rows": 299,
+      "sha256": "cde59f6af342802792e9003052ea3b6623dc36fe2b01832efa072836009bf365"
+    },
+    "rl": {
+      "rows": 1700,
+      "sha256": "f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2"
+    }
+  },
+  "rl": {
+    "manifest_sha256": "f4a34f2b2d24f084305566dea070ce54c74f315299c5aa5213febb56127c51b2",
+    "max_initial_prompt_tokens": {
+      "apertus-1.5-8b": 6127,
+      "gemma-4-12b-it": 6317,
+      "gemma-4-31b-it": 6317,
+      "gpt-oss-harmony": 4664,
+      "llama-3.1-70b-instruct": 5976
+    },
+    "over_context_with_1024_generation_tokens": {
+      "apertus-1.5-8b": 0,
+      "gemma-4-12b-it": 0,
+      "gemma-4-31b-it": 0,
+      "gpt-oss-harmony": 0,
+      "llama-3.1-70b-instruct": 0
+    },
+    "tasks": 1700,
+    "worker_sha256": "b1919a446fb6025370deeb46f967a154e173524b91779243a9936b95d24e7ea0"
+  },
+  "schedule": {
+    "groups": 2048,
+    "ordered_task_ids_sha256": "7431307b018846f5073ed60efa03200c5b118700c7e2bc5c8a5d9be222b90a42",
+    "rollouts": 16384,
+    "samples_per_group": 8,
+    "steps": 64,
+    "task_ids_disjoint_across_all_three_partitions": true,
+    "unique_scenarios": 1700,
+    "used_once": 1352,
+    "used_twice": 348
+  }
+}

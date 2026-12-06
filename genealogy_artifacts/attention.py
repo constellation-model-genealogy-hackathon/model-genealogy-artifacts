@@ -1,11 +1,22 @@
 """Compiled FlexAttention backends for packed text SFT."""
 
+import os
+from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import version
 
 import numpy as np
 
 FLEX_FA4 = "flex_fa4"
+
+
+@dataclass(frozen=True)
+class NativePackedMask:
+    """Document boundaries used directly by native variable-length FA4."""
+
+    pack_boundaries: tuple[int, ...]
+    pack_window: int | None
+    _native_causal_geometry: tuple | None
 
 
 @cache
@@ -116,13 +127,26 @@ def packed_block_mask(boundaries, device, block_size, *, pin_memory=False, windo
             allowed = allowed & (key > query - window)
         return allowed
 
-    return BlockMask((total, total), *parts[:-1], block_size, causal_document_mask)
+    mask = BlockMask((total, total), *parts[:-1], block_size, causal_document_mask)
+    if torch.are_deterministic_algorithms_enabled():
+        from torch.nn.attention.flex_attention import (
+            _compute_dq_write_order_from_block_mask,
+        )
+
+        # Match create_block_mask's descending KV schedule for deterministic FA4.
+        mask.dq_write_order, mask.dq_write_order_full = (
+            _compute_dq_write_order_from_block_mask(mask, dq_kv_order=True)
+        )
+        mask.dq_kv_order_spt = True
+    # A wide global head can fall back to per-document GEMMs using these same
+    # host boundaries, avoiding a GPU mask readback in every decoder layer.
+    mask.pack_boundaries = tuple(map(int, boundaries))
+    mask.pack_window = window
+    return mask
 
 
-@cache
-def compiled_fa4(backend="FLASH", *, probe=False):
-    """Give the synthetic preflight and the trainer independent Dynamo caches."""
-    import torch
+def packed_flex_kernel(query, key, value, mask, scale, gqa, lse, backend):
+    """Call the same FlexAttention kernel inside a layer or whole-model graph."""
     from torch.nn.attention.flex_attention import AuxRequest, flex_attention
 
     options = {"BACKEND": backend}
@@ -138,29 +162,42 @@ def compiled_fa4(backend="FLASH", *, probe=False):
             num_stages=1,
         )
 
+    return flex_attention(
+        query,
+        key,
+        value,
+        block_mask=mask,
+        scale=scale,
+        enable_gqa=gqa,
+        kernel_options=options,
+        return_aux=AuxRequest(lse=True) if lse else None,
+    )
+
+
+@cache
+def compiled_fa4(backend="FLASH", *, probe=False):
+    """Give the synthetic preflight and the trainer independent Dynamo caches."""
+    import torch
+
     @torch.compile(
         backend="inductor", fullgraph=True, dynamic=True, isolate_recompiles=True
     )
-    def flash(query, key, value, block_mask, scale, enable_gqa, return_lse):
+    def flash(query, key, value, mask, scale, gqa, lse):
         if not torch.compiler.is_compiling():
             raise RuntimeError("flex_fa4 requires torch.compile with Inductor enabled")
-        return flex_attention(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            scale=scale,
-            enable_gqa=enable_gqa,
-            kernel_options=options,
-            return_aux=AuxRequest(lse=True) if return_lse else None,
-        )
+        return packed_flex_kernel(query, key, value, mask, scale, gqa, lse, backend)
 
     return flash
 
 
-@cache
 def probe_gemma_layer(device, heads, kv_heads, width, window):
     """Select a packed training kernel on this rank, including GQA backward."""
+    bmm_mode = os.environ.get("GENEALOGY_EXPERIMENTAL_GEMMA_BMM")
+    return _probe_gemma_layer(device, heads, kv_heads, width, window, bmm_mode)
+
+
+@cache
+def _probe_gemma_layer(device, heads, kv_heads, width, window, bmm_mode):
     import torch
 
     tile = tuple(fa4_runtime(device)["block_size"])
@@ -205,11 +242,22 @@ def probe_gemma_layer(device, heads, kv_heads, width, window):
         ref = scores.softmax(-1) @ values
         refs = torch.autograd.grad(ref, (q, k, v), grad.float())
         failures = {}
-        for backend in ("FLASH", "TRITON"):
+        backends = ("FLASH", "TRITON")
+        if width == 512 and window is None:
+            if bmm_mode == "1":
+                backends += ("TRITON_BMM_BACKWARD",)
+            elif bmm_mode == "prefer":
+                backends = ("TRITON_BMM_BACKWARD", *backends)
+        for backend in backends:
             try:
-                result = compiled_fa4(backend, probe=True)(
-                    q, k, v, mask, 1.0, heads != kv_heads, False
-                )
+                if backend == "TRITON_BMM_BACKWARD":
+                    from .gemma_global_attention import packed_global_bmm_backward
+
+                    result = packed_global_bmm_backward(q, k, v, mask, 1.0)
+                else:
+                    result = compiled_fa4(backend, probe=True)(
+                        q, k, v, mask, 1.0, heads != kv_heads, False
+                    )
                 grads = torch.autograd.grad(result, (q, k, v), grad)
                 torch.testing.assert_close(result.float(), ref, atol=0.025, rtol=0.025)
                 for actual, expected in zip(grads, refs, strict=True):
@@ -251,6 +299,7 @@ def flex_fa4_forward(
     scaling=None,
     empty_pack=False,
     s_aux=None,
+    sequence_group=None,
     **kwargs,
 ):
     import torch
@@ -271,31 +320,173 @@ def flex_fa4_forward(
             zero = zero + s_aux[:0].sum().to(zero.dtype)
         output = value.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
         return (output + zero).transpose(1, 2).contiguous(), None
-    if not isinstance(attention_mask, BlockMask):
-        raise ValueError("flex_fa4 requires a packed BlockMask")
     backend = getattr(module, "_packed_backend", "FLASH")
-    scope = (
-        "distill.flex_fa4_attention"
-        if backend == "FLASH"
-        else "distill.flex_triton_attention"
-    )
+    if isinstance(attention_mask, NativePackedMask):
+        if (
+            backend not in {"VARLEN_FA4", "SINK_FA4"}
+            or sequence_group is not None
+            or attention_mask.pack_boundaries[-1] != query.size(-2)
+        ):
+            raise ValueError("Native FA4 boundaries require a complete unsharded pack")
+    elif not isinstance(attention_mask, BlockMask):
+        raise ValueError("flex_fa4 requires a packed BlockMask")
+    scope = {
+        "FLASH": "distill.flex_fa4_attention",
+        "VARLEN_FA4": "distill.native_causal_fa4",
+        "SINK_FA4": "distill.native_sink_fa4",
+        "TRITON": "distill.flex_triton_attention",
+        "TRITON_BMM_BACKWARD": "distill.gemma_global_bmm_backward",
+    }[backend]
     with torch.autograd.profiler.record_function(scope):
-        output = compiled_fa4(backend)(
-            query,
-            key,
-            value,
-            block_mask=attention_mask,
-            scale=scaling,
-            enable_gqa=query.shape[1] != key.shape[1],
-            return_lse=s_aux is not None,
+        if sequence_group is not None:
+            output = sequence_fa4(
+                query,
+                key,
+                value,
+                attention_mask,
+                scaling,
+                sequence_group,
+                backend=backend,
+                sinks=s_aux,
+            )
+            return output, None
+        output = packed_heads(
+            query, key, value, attention_mask, scaling, backend, s_aux
         )
-        if s_aux is not None:
-            values, aux = output
-            # The learned sink adds softmax mass with a zero value. Keep LSE
-            # differentiable so Q, K and the sink receive their full gradients.
-            mass = (aux.lse - s_aux.float()[None, :, None]).sigmoid()
-            output = (values.float() * mass[..., None]).to(values.dtype)
     return output.transpose(1, 2).contiguous(), None
+
+
+def packed_heads(query, key, value, mask, scale, backend, sinks):
+    import torch
+
+    if backend == "VARLEN_FA4":
+        if sinks is not None or mask.pack_window is not None:
+            raise ValueError("Native causal FA4 requires global attention and no sinks")
+        return native_causal_fa4(query, key, value, mask, scale)
+
+    if backend == "SINK_FA4":
+        if sinks is None:
+            raise ValueError("Native GPT-OSS FA4 requires learned attention sinks")
+        return native_causal_fa4(query, key, value, mask, scale, sinks=sinks)
+
+    if backend == "TRITON_BMM_BACKWARD":
+        from .gemma_global_attention import packed_global_bmm_backward
+
+        if sinks is not None:
+            raise ValueError("Gemma global attention does not support attention sinks")
+        return packed_global_bmm_backward(query, key, value, mask, scale)
+
+    args = (
+        query,
+        key,
+        value,
+        mask,
+        scale,
+        query.shape[1] != key.shape[1],
+        sinks is not None,
+    )
+    if torch.compiler.is_compiling():
+        output = packed_flex_kernel(*args, backend)
+    else:
+        output = compiled_fa4(backend)(*args)
+    if sinks is None:
+        return output
+    values, aux = output
+    # A zero-value learned sink contributes to the denominator. The LSE stays
+    # differentiable for the Q, K and per-head sink gradients.
+    mass = (aux.lse - sinks.float()[None, :, None]).sigmoid()
+    return (values.float() * mass[..., None]).to(values.dtype)
+
+
+def native_causal_fa4(query, key, value, mask, scale, sinks=None):
+    """Use FA4's causal or variable-length kernel on whole packed documents."""
+    import torch
+    from flash_attn.cute.interface import flash_attn_func, flash_attn_varlen_func
+
+    bounds = mask.pack_boundaries
+    q, k, v = (t.transpose(1, 2) for t in (query, key, value))
+    opts = dict(
+        causal=True,
+        softmax_scale=scale,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+    )
+    if sinks is not None:
+        window = mask.pack_window
+        opts["learnable_sink"] = sinks
+        opts["window_size"] = (None, None) if window is None else (window - 1, 0)
+    if len(bounds) == 2:
+        result = flash_attn_func(q, k, v, **opts)
+    else:
+        if not hasattr(mask, "_native_causal_geometry"):
+            mask._native_causal_geometry = (
+                torch.tensor(bounds, device=q.device, dtype=torch.int32),
+                max(end - start for start, end in zip(bounds, bounds[1:])),
+            )
+        cumulative, maximum = mask._native_causal_geometry
+        result = flash_attn_varlen_func(
+            q[0],
+            k[0],
+            v[0],
+            cu_seqlens_q=cumulative,
+            cu_seqlens_k=cumulative,
+            max_seqlen_q=maximum,
+            max_seqlen_k=maximum,
+            **opts,
+        )
+    output = result[0] if isinstance(result, tuple) else result
+    if len(bounds) > 2:
+        output = output.unsqueeze(0)
+    return output.transpose(1, 2)
+
+
+def sequence_fa4(
+    query, key, value, block_mask, scale, group, *, backend="FLASH", sinks=None
+):
+    """Ulysses with a single fused QKV exchange and an inverse output exchange."""
+    import torch
+    from torch.distributed.nn.functional import all_to_all_single
+
+    ranks = group.size()
+    _, heads, local_tokens, width = query.shape
+    kv = key.shape[1]
+    if heads % ranks or heads % kv:
+        raise ValueError("Ulysses requires evenly divisible query heads and GQA groups")
+    if kv % ranks:
+        from math import gcd
+
+        # For e.g. Gemma's single global KV head, give each contiguous group
+        # of query heads its KV head. Backward sums the replica gradients.
+        copies = ranks // gcd(kv, ranks)
+        key = key.repeat_interleave(copies, dim=1)
+        value = value.repeat_interleave(copies, dim=1)
+    head_counts = [t.shape[1] // ranks for t in (query, key, value)]
+    parts = [
+        t.reshape(ranks, count, local_tokens, width).transpose(1, 2)
+        for t, count in zip((query, key, value), head_counts, strict=True)
+    ]
+    outgoing = torch.cat(parts, dim=2).contiguous()
+    received = all_to_all_single(torch.empty_like(outgoing), outgoing, group=group)
+    # Each rank now owns complete sequences for its contiguous group of GQA heads.
+    q, k, v = received.flatten(0, 1).split(head_counts, dim=1)
+    if sinks is not None:
+        sinks = sinks.narrow(0, group.rank() * head_counts[0], head_counts[0])
+    context = packed_heads(
+        q.transpose(0, 1)[None],
+        k.transpose(0, 1)[None],
+        v.transpose(0, 1)[None],
+        block_mask,
+        scale,
+        backend,
+        sinks,
+    )
+    outgoing = (
+        context[0]
+        .transpose(0, 1)
+        .reshape(ranks, local_tokens, head_counts[0], width)
+        .contiguous()
+    )
+    received = all_to_all_single(torch.empty_like(outgoing), outgoing, group=group)
+    return received.transpose(0, 1).reshape(1, local_tokens, heads, width)
 
 
 def register_packed_attention(attention):

@@ -562,8 +562,27 @@ def run(
     backend="single",
     optimizer_placement="cpu",
     sft_cache=None,
+    stage_weights_only=False,
 ):
-    validate_backend(recipe, backend, optimizer_placement=optimizer_placement)
+    stage_weights_only = stage_weights_only or recipe.weights_only
+    validate_backend(
+        recipe,
+        backend,
+        optimizer_placement=optimizer_placement,
+        stage_weights_only=stage_weights_only,
+    )
+    if backend in ("pipeline", "tensor"):
+        from .posttrain_pipeline import run_pipeline
+
+        return run_pipeline(
+            recipe,
+            output,
+            device=device,
+            resume=resume,
+            sft_cache=sft_cache,
+            optimizer_placement=optimizer_placement,
+            backend=backend,
+        )
     if backend == "zero3":
         from .posttrain_zero3 import run_zero3
 
@@ -574,6 +593,7 @@ def run(
             device=str(device),
             optimizer_placement=optimizer_placement,
             sft_cache=sft_cache,
+            stage_weights_only=stage_weights_only,
         )
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -593,13 +613,20 @@ def main():
     parser.add_argument("recipe", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--backend", choices=("single", "zero3"), default="single")
+    parser.add_argument(
+        "--backend", choices=("single", "zero3", "pipeline", "tensor"), default="single"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate", action="store_true")
     mode.add_argument("--prepare-sft-cache", type=Path, metavar="DIR")
     parser.add_argument("--sft-cache", type=Path, metavar="DIR")
     parser.add_argument(
-        "--optimizer-placement", choices=("cpu", "hybrid"), default="cpu"
+        "--stage-weights-only",
+        action="store_true",
+        help="Save SFT weights and replay an interrupted stage from its start.",
+    )
+    parser.add_argument(
+        "--optimizer-placement", choices=("cpu", "hybrid", "gpu"), default="cpu"
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
@@ -615,7 +642,10 @@ def main():
         if args.sft_cache:
             open_cache(recipe, args.sft_cache, load_model_tokenizer(recipe.model))
         validate_backend(
-            recipe, args.backend, optimizer_placement=args.optimizer_placement
+            recipe,
+            args.backend,
+            optimizer_placement=args.optimizer_placement,
+            stage_weights_only=args.stage_weights_only,
         )
         validate_source_counts(recipe.datasets)
         print(recipe.digest)
@@ -628,6 +658,7 @@ def main():
             backend=args.backend,
             optimizer_placement=args.optimizer_placement,
             sft_cache=args.sft_cache,
+            stage_weights_only=args.stage_weights_only,
         )
     else:
         parser.error("--out is required unless using --validate")

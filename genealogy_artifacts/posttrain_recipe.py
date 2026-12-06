@@ -104,6 +104,10 @@ class PostTrainRecipe:
     evaluations: dict
 
     @property
+    def weights_only(self):
+        return all(s["checkpoint_every"] is None for s in self.stages)
+
+    @property
     def digest(self):
         # Mixture ordering affects ties and therefore belongs in the identity.
         stages = [{**step, "mix": list(step["mix"].items())} for step in self.stages]
@@ -135,7 +139,41 @@ def validate_stage(step, datasets):
         ),
         COMMON.keys()
         | {"evaluate_at", "export_at"}
-        | (RL.keys() if rl else {"batch_sizes", "final_draw_targets"}),
+        | (
+            RL.keys()
+            if rl
+            else {
+                "batch_sizes",
+                "final_draw_targets",
+                "packing",
+                "overlap_comm",
+                "coalesce_grad_reduction",
+                "gradient_communication_dtype",
+                "native_causal_fa4",
+                "native_sink_fa4",
+                "fill_idle_ranks",
+                "compile_rotary",
+                "optimizer_offload_ratio",
+                "fused_pointwise",
+                "tensor_parallel",
+                "pipeline_stage_ends",
+                "pipeline_live_tokens",
+                "pipeline_host_gib",
+                "pipeline_reserve_gib",
+                "grouped_expert_bias",
+                "fused_expert_activation",
+                "joined_qkv",
+                "quack_routed_experts",
+                "quack_hopper_tile",
+                "pipeline_fused_host_adam",
+                "pipeline_host_moment_dtype",
+                "fused_loss_chunk_multiplier",
+                "persistent_parameter_elements",
+                "sequence_parallel_size",
+                "sequence_parallel_thresholds",
+                "pack_target_tokens",
+            }
+        ),
         scope="stage",
     )
     if not isinstance(step["name"], str) or not NAME.fullmatch(step["name"]):
@@ -159,6 +197,132 @@ def validate_stage(step, datasets):
             raise ValueError("final_draw_targets must name SFT sources in the stage")
         for limit in limits.values():
             integer(limit, "final_draw_targets")
+    if step.get("packing", "sequential") not in ("sequential", "best_fit"):
+        raise ValueError("packing must be sequential or best_fit")
+    if "overlap_comm" in step and type(step["overlap_comm"]) is not bool:
+        raise ValueError("overlap_comm must be boolean")
+    if (
+        "coalesce_grad_reduction" in step
+        and type(step["coalesce_grad_reduction"]) is not bool
+    ):
+        raise ValueError("coalesce_grad_reduction must be boolean")
+    if "grouped_expert_bias" in step:
+        if type(step["grouped_expert_bias"]) is not bool:
+            raise ValueError("grouped_expert_bias must be boolean")
+        if step["grouped_expert_bias"] and not step.get("fused_pointwise"):
+            raise ValueError("grouped_expert_bias requires fused_pointwise")
+    pipeline_keys = {
+        "pipeline_stage_ends",
+        "pipeline_live_tokens",
+        "pipeline_host_gib",
+        "pipeline_reserve_gib",
+    }
+    if pipeline_keys.intersection(step):
+        if not pipeline_keys <= step.keys():
+            raise ValueError(
+                "Specify the complete pipeline partition and memory settings"
+            )
+        ends = step["pipeline_stage_ends"]
+        if (
+            not isinstance(ends, list)
+            or not ends
+            or any(type(n) is not int or n <= 0 for n in ends)
+            or sorted(set(ends)) != ends
+        ):
+            raise ValueError(
+                "Pipeline stage ends must be increasing positive layer indices"
+            )
+        if any(
+            type(step[key]) is not int or step[key] <= 0
+            for key in pipeline_keys - {"pipeline_stage_ends"}
+        ):
+            raise ValueError(
+                "Pipeline token and memory limits must be positive integers"
+            )
+    if "pipeline_fused_host_adam" in step:
+        if (
+            type(step["pipeline_fused_host_adam"]) is not bool
+            or "pipeline_stage_ends" not in step
+        ):
+            raise ValueError(
+                "pipeline_fused_host_adam needs a pipeline partition and boolean value"
+            )
+    if "pipeline_host_moment_dtype" in step and (
+        step["pipeline_host_moment_dtype"] not in ("fp32", "bf16")
+        or not step.get("pipeline_fused_host_adam")
+    ):
+        raise ValueError(
+            "pipeline_host_moment_dtype needs fused host AdamW and fp32 or bf16"
+        )
+    for key in ("joined_qkv", "quack_routed_experts"):
+        if key in step:
+            if type(step[key]) is not bool:
+                raise ValueError(f"{key} must be boolean")
+            if step[key] and not (
+                "pipeline_stage_ends" in step and step.get("native_sink_fa4")
+            ):
+                raise ValueError(f"{key} requires the GPT-OSS pipeline")
+    if "quack_hopper_tile" in step and (
+        not step.get("quack_routed_experts") or step["quack_hopper_tile"] != "128x160"
+    ):
+        raise ValueError("quack_hopper_tile requires routed QuACK experts and 128x160")
+    if "fused_expert_activation" in step:
+        if type(step["fused_expert_activation"]) is not bool:
+            raise ValueError("fused_expert_activation must be boolean")
+        if step["fused_expert_activation"] and not step.get("grouped_expert_bias"):
+            raise ValueError("fused_expert_activation requires grouped_expert_bias")
+    if step.get("gradient_communication_dtype", "fp32") not in ("fp32", "bf16"):
+        raise ValueError("gradient_communication_dtype must be fp32 or bf16")
+    for key in (
+        "native_causal_fa4",
+        "native_sink_fa4",
+        "fill_idle_ranks",
+        "compile_rotary",
+    ):
+        if key in step and type(step[key]) is not bool:
+            raise ValueError(f"{key} must be boolean")
+    if step.get("fill_idle_ranks") and not step.get("sequence_parallel_thresholds"):
+        raise ValueError("fill_idle_ranks requires adaptive sequence group thresholds")
+    if "optimizer_offload_ratio" in step:
+        ratio = step["optimizer_offload_ratio"]
+        number(ratio, "optimizer_offload_ratio", exclusive=True)
+        if ratio >= 1:
+            raise ValueError("optimizer_offload_ratio must be between zero and one")
+    if "fused_pointwise" in step and type(step["fused_pointwise"]) is not bool:
+        raise ValueError("fused_pointwise must be boolean")
+    if "fused_loss_chunk_multiplier" in step:
+        integer(step["fused_loss_chunk_multiplier"], "fused_loss_chunk_multiplier")
+    if "persistent_parameter_elements" in step:
+        integer(step["persistent_parameter_elements"], "persistent_parameter_elements")
+    if "sequence_parallel_size" in step:
+        integer(step["sequence_parallel_size"], "sequence_parallel_size")
+    if "pack_target_tokens" in step:
+        integer(step["pack_target_tokens"], "pack_target_tokens")
+        if (
+            step["pack_target_tokens"] > step["context"]
+            or step.get("packing") != "best_fit"
+        ):
+            raise ValueError(
+                "pack_target_tokens requires best_fit and cannot exceed context"
+            )
+    if "sequence_parallel_thresholds" in step:
+        thresholds = step["sequence_parallel_thresholds"]
+        size = step.get("sequence_parallel_size", 1)
+        if (
+            not isinstance(thresholds, list)
+            or not thresholds
+            or any(type(n) is not int or n <= 0 for n in thresholds)
+            or sorted(set(thresholds)) != thresholds
+            or 2 ** len(thresholds) != size
+            or "pack_target_tokens" not in step
+            or thresholds[0] < step["pack_target_tokens"]
+            or thresholds[-1] >= step["context"]
+        ):
+            raise ValueError(
+                "sequence_parallel_thresholds needs an increasing token limit per "
+                "doubling of sequence_parallel_size, starting at or above the "
+                "packing target and ending below context"
+            )
     if not math.isclose(sum(mix.values()), 1, rel_tol=0, abs_tol=1e-8):
         raise ValueError("Stage mixture portions must sum to 1")
     for key in ("steps", "batch_size", "micro_batch_size", "context"):
@@ -171,7 +335,8 @@ def validate_stage(step, datasets):
             integer(width, "batch_sizes")
         if max(widths) != step["batch_size"]:
             raise ValueError("batch_size must equal the maximum of batch_sizes")
-    integer(step["checkpoint_every"], "checkpoint_every", 0)
+    if rl or step["checkpoint_every"] is not None:
+        integer(step["checkpoint_every"], "checkpoint_every", 0)
     integer(step["warmup_steps"], "warmup_steps", 0)
     for action in ("evaluate_at", "export_at"):
         if action not in step:
@@ -351,6 +516,8 @@ def read_posttrain_recipe(path):
     if not isinstance(raw["stages"], list) or not raw["stages"]:
         raise ValueError("stages must be a nonempty ordered list")
     stages = [validate_stage(step, datasets) for step in raw["stages"]]
+    if len({s["checkpoint_every"] is None for s in stages}) > 1:
+        raise ValueError("Use a consistent checkpoint policy across stages")
     if len({step["name"] for step in stages}) != len(stages):
         raise ValueError("Stage names must be unique")
     if any(s.get("export_at") for s in stages) and any(
@@ -421,13 +588,176 @@ def source_schedule(mix, count, seed):
     return result
 
 
-def validate_backend(recipe, backend, *, optimizer_placement="cpu"):
-    if optimizer_placement not in {"cpu", "hybrid"}:
+def validate_backend(
+    recipe, backend, *, optimizer_placement="cpu", stage_weights_only=False
+):
+    if backend == "tensor":
+        if (
+            not (stage_weights_only or recipe.weights_only)
+            or recipe.model["lora"] is not None
+            or recipe.model["activation_checkpointing"]
+            or recipe.evaluations
+            or optimizer_placement not in ("cpu", "gpu")
+        ):
+            raise ValueError(
+                "Gemma tensor SFT requires full weights, no recomputation and "
+                "stage-weight exports"
+            )
+        for stage in recipe.stages:
+            settings = stage.get("tensor_parallel")
+            if (
+                stage["kind"] != "sft"
+                or not isinstance(settings, dict)
+                or stage.get("packing") != "best_fit"
+            ):
+                raise ValueError(
+                    "Gemma tensor SFT requires packed SFT and tensor_parallel "
+                    "settings on every stage"
+                )
+            keys = {
+                "size",
+                "loss_scale",
+                "activation_threshold",
+                "host_activation_gib",
+                "reserve_gib",
+                "vocab_chunk",
+            }
+            if set(settings) - {"projection_precision", "shard_optimizer"} != keys:
+                raise ValueError(f"tensor_parallel requires {sorted(keys)}")
+            if not isinstance(settings.get("shard_optimizer", False), bool) or (
+                settings.get("shard_optimizer", False) and optimizer_placement != "gpu"
+            ):
+                raise ValueError(
+                    "shard_optimizer requires a boolean and GPU AdamW placement"
+                )
+            if settings.get("projection_precision", "bf16") not in {
+                "bf16",
+                "fp8_gate_up",
+            }:
+                raise ValueError("Invalid Gemma gate/up projection precision")
+            for key in keys:
+                integer(
+                    settings[key],
+                    "tensor_parallel." + key,
+                    0 if key in ("activation_threshold", "host_activation_gib") else 1,
+                )
+            scale = settings["loss_scale"]
+            if settings["size"] not in (2, 4, 8) or scale & (scale - 1):
+                raise ValueError(
+                    "Gemma tensor SFT requires two, four or eight tensor ranks "
+                    "and a power-of-two loss scale"
+                )
+            if (
+                stage.get("sequence_parallel_size", 1) != 1
+                or stage.get("evaluate_at")
+                or any(
+                    stage.get(k)
+                    for k in (
+                        "pipeline_stage_ends",
+                        "optimizer_offload_ratio",
+                        "persistent_parameter_elements",
+                        "gradient_communication_dtype",
+                        "overlap_comm",
+                        "coalesce_grad_reduction",
+                        "native_sink_fa4",
+                        "native_causal_fa4",
+                        "fill_idle_ranks",
+                        "compile_rotary",
+                        "fused_loss_chunk_multiplier",
+                    )
+                )
+            ):
+                raise ValueError(
+                    "Incompatible parallelism or attention settings "
+                    "for Gemma tensor SFT"
+                )
+        return
+    if any("tensor_parallel" in s for s in recipe.stages):
+        raise ValueError("The recipe's tensor partition requires the tensor backend")
+    if backend == "pipeline":
+        if (
+            not (stage_weights_only or recipe.weights_only)
+            or recipe.model["lora"] is not None
+            or recipe.model["activation_checkpointing"]
+            or optimizer_placement not in ("cpu", "gpu")
+            or recipe.evaluations
+        ):
+            raise ValueError(
+                "Pipeline SFT needs full weights, CPU or GPU AdamW, "
+                "and stage-weight exports"
+            )
+        for stage in recipe.stages:
+            native_causal = bool(stage.get("native_causal_fa4"))
+            native_sinks = bool(stage.get("native_sink_fa4"))
+            if (
+                stage["kind"] != "sft"
+                or "pipeline_stage_ends" not in stage
+                or stage.get("packing") != "best_fit"
+                or native_causal == native_sinks
+                or not stage.get("fused_pointwise")
+                or stage.get("sequence_parallel_size", 1) != 1
+                or stage.get("evaluate_at")
+                or stage.get("compile_rotary")
+                or (
+                    stage.get("pipeline_fused_host_adam")
+                    and optimizer_placement != "cpu"
+                )
+                or stage.get("optimizer_offload_ratio")
+                or stage.get("persistent_parameter_elements")
+                or stage.get("overlap_comm")
+                or stage.get("coalesce_grad_reduction")
+                or stage.get("gradient_communication_dtype")
+                or bool(stage.get("grouped_expert_bias")) != native_sinks
+            ):
+                raise ValueError(
+                    "Use a packed, native FA4 Llama or GPT-OSS SFT stage "
+                    "with its pipeline partition"
+                )
+        return
+    if any("pipeline_stage_ends" in stage for stage in recipe.stages):
+        raise ValueError(
+            "The recipe's pipeline partition requires the pipeline backend"
+        )
+    if any("optimizer_offload_ratio" in stage for stage in recipe.stages) and (
+        backend != "zero3" or optimizer_placement != "hybrid"
+    ):
+        raise ValueError(
+            "optimizer_offload_ratio requires ZeRO-3 with hybrid placement"
+        )
+    if any(s.get("sequence_parallel_size", 1) > 1 for s in recipe.stages) and (
+        backend != "zero3" or recipe.evaluations
+    ):
+        raise ValueError(
+            "Sequence-parallel SFT requires ZeRO-3 with no evaluation workloads"
+        )
+    if backend != "zero3" and any(
+        stage.get("packing") == "best_fit"
+        or stage.get("overlap_comm")
+        or stage.get("coalesce_grad_reduction")
+        or "gradient_communication_dtype" in stage
+        or stage.get("native_causal_fa4")
+        or stage.get("native_sink_fa4")
+        or stage.get("compile_rotary")
+        or stage.get("fused_pointwise")
+        or stage.get("fused_loss_chunk_multiplier", 1) != 1
+        or stage.get("persistent_parameter_elements")
+        for stage in recipe.stages
+    ):
+        raise ValueError(
+            "The selected distributed packing or SFT kernel settings require ZeRO-3"
+        )
+    if (stage_weights_only or recipe.weights_only) and (
+        backend != "zero3" or any(stage["kind"] != "sft" for stage in recipe.stages)
+    ):
+        raise ValueError("--stage-weights-only requires a ZeRO-3 SFT-only recipe")
+    if optimizer_placement not in {"cpu", "hybrid", "gpu"}:
         raise ValueError(f"Unknown optimizer placement: {optimizer_placement}")
     if optimizer_placement == "hybrid" and (
         backend != "zero3" or any(stage["kind"] != "sft" for stage in recipe.stages)
     ):
         raise ValueError("Hybrid optimizer placement requires a ZeRO-3 SFT-only recipe")
+    if optimizer_placement == "gpu" and backend != "zero3":
+        raise ValueError("GPU optimizer placement requires the ZeRO-3 backend")
     if backend == "single":
         if any(
             stage.get("rollout_backend") == "gathered_transformers"

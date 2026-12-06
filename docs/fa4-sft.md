@@ -535,3 +535,138 @@ checkout. The H100 model-smoke records are in
 `outputs/packed-sft-models-20261201`.
 
 [PyTorch FlexAttention and FlashAttention-4](https://pytorch.org/blog/flexattention-flashattention-4-fast-and-flexible/)
+
+### Whole-model replay for Apertus
+
+The Apertus full-weight trainer accepts `--backend fsdp2 --static-model-replay
+--loss fused --attention flex_fa4 --xielu reference`. Each rank compiles the
+decoder, packed attention, selected vocabulary projection, and summed loss in
+one fixed-shape forward. AOTAutograd produces the backward graph. The root
+FSDP2 wrapper handles communication outside those graphs. Configuration and
+checkpoint provenance record the replay setting.
+
+Input packs include an isolated padding document. Ignored labels contribute
+zero loss, including on a rank with no examples in a final microbatch. Metrics
+count the original examples and supervised targets. The RMSNorm reduction uses
+the released model's FP32 reduction order. The summed vocabulary loss keeps
+Liger's chunking and BF16 output gradients, including when labels change
+between graph launches.
+
+This is an opt-in performance experiment. Check optimizer-inclusive throughput
+and gradients against the eager path on representative whole examples before
+selecting a production topology.
+
+### Adaptive sequence parallelism for packed SFT
+
+A four-GPU ZeRO-3 stage can set `packing: best_fit`, `pack_target_tokens: 8192`,
+`sequence_parallel_size: 4` and `sequence_parallel_thresholds: [8192, 24576]`.
+Each rank trains its short packs independently. Rows of 8,193–24,576 tokens use
+two adjacent ranks. Longer rows use all four. Each doubling of the group size
+takes one threshold. All ranks share one optimizer update. The planner counts
+each original assistant target once and keeps complete documents on the same
+sequence group.
+
+On one frozen Apertus math update, these settings used one, two and four GPUs
+for 274, 54 and 18 rows respectively. Two H200 pairs on the four-H200 NVLink
+node processed all 2,042,592 supervised targets in 75.02 seconds on the warm
+update, including packing and AdamW. A stage with different lengths can choose
+different thresholds.
+
+On four H200 NVL cards connected by PCIe, the following Apertus stage settings
+processed the same 346 complete rows in 40 accumulation rounds. With
+`--optimizer-placement hybrid`, two warm updates took 78.03 and 78.00 seconds,
+averaging 26,182 supervised tokens/s at 48.35% of dense BF16 peak. The longest
+row had 57,293 tokens. Activation checkpointing was disabled.
+
+```yaml
+packing: best_fit
+pack_target_tokens: 16384
+sequence_parallel_size: 4
+sequence_parallel_thresholds: [16384, 32768]
+persistent_parameter_elements: 8500000000
+coalesce_grad_reduction: true
+gradient_communication_dtype: bf16
+optimizer_offload_ratio: 0.5
+overlap_comm: true
+fused_pointwise: true
+fused_loss_chunk_multiplier: 8
+```
+
+The communication setting controls the dtype of the ZeRO gradient reduction.
+Gradient accumulation is configured as FP32. Hybrid placement uses the
+offload ratio to assign optimizer subgroups to host memory. Both settings are
+optional. Each bound recipe records the values supplied for its stage.
+
+The four-H200 NVL Apertus configuration uses GPU AdamW with FP32 gradient
+communication and accumulation. It packs to 14,336 tokens, uses two ranks
+above 14,336 and four above 30,720, and places short packs on idle ranks in
+the last partial group. Native causal FA4 handles single documents and its
+variable-length kernel handles multiple documents in a pack. The released
+rotary expression is compiled with BF16 rounding preserved. On the same frozen
+math update, the two warm steps took 74.91 and 75.87 seconds for 50.36% and
+49.72% MFU. Together they averaged 27,093 supervised tokens/s and 50.04% MFU.
+Use four ranks and `--optimizer-placement gpu` for these settings.
+[Student configuration](../configs/distillation/apertus-1.5-8b.yaml)
+
+GPT-OSS stages can select `grouped_expert_bias: true` together with
+`fused_pointwise: true`. This uses grouped matrix multiplications for the
+experts selected by the router and sums each expert's bias gradients over its
+routed tokens in FP32 on CUDA. The setting uses the released router, gate,
+expert biases and learned attention sinks. It is opt-in while the full-update
+timings are being compared.
+
+GPT-OSS stages can select `native_sink_fa4: true` to pass the learned sink
+for each query head directly to FA4. The collator supplies the packed document
+boundaries. Sliding layers use a causal window of 128 tokens, and global layers
+use the full document. On four H200 NVLs connected through PCIe, two complete
+warm updates of the frozen Beam math batch averaged 82.19 seconds with this
+setting and 84.14 seconds with the FlexAttention sink implementation. Each
+update supervised 1,964,074 assistant tokens.
+
+
+### Four-stage Llama pipeline
+
+The Llama 3.1 70B Instruct student config uses four H200 NVLs on one shared host.
+Bind the curriculum normally and launch it with the checkpoint publisher, or
+invoke the trainer directly on the node.
+
+```sh
+torchrun --standalone --nproc-per-node=4 --module genealogy_artifacts.posttrain \
+  "$BOUND_RECIPE" --out "$TRAINER_OUTPUT" --backend pipeline --stage-weights-only
+```
+
+The four ranks hold 20, 20, 21 and 19 layers. Each transfers activations and
+their gradients through separate neighbor channels. The planner preserves every
+example, packs toward 4,096 tokens, and schedules up to 49,152 input tokens
+at once. Variable-length causal FA4 isolates documents inside each pack.
+The fused vocabulary loss consumes only supervised next-token positions.
+
+Model weights and accumulated gradients use BF16. AdamW keeps FP32 masters
+and moments on the host. Saved BF16 activations can use block-scaled E4M3 and
+pinned host pages. Backward reads those saved tensors directly. The tested
+configuration reserves 27 GiB of device headroom and permits 130 GiB of pinned
+activations per rank. Host optimizer state needs additional memory.
+
+Each completed stage writes its original Hugging Face parameter names to shared
+scratch. The next stage loads those weights and starts a fresh AdamW and cosine
+schedule. The private run pointer, report and training sidecars stay on the
+organizer host. The existing checkpoint publisher observes atomic exports and
+applies the configured release policy.
+
+The same pipeline backend supports the untied GPT-OSS decoder with
+`--optimizer-placement gpu`. Set `native_sink_fa4`, `grouped_expert_bias`,
+`fused_expert_activation`, and `fused_pointwise` on each packed stage. Each
+layer selects its full or sliding document mask and passes its learned attention
+sinks to FA4. On four H200 NVLs, the resident BF16 benchmark used decoder
+boundaries `[6, 13, 20, 24]` and FP32 AdamW masters and moments on each rank.
+
+For GPT-OSS on a single H200 NVL, the same trainer accepts
+`pipeline_stage_ends: [24]`, `joined_qkv: true`, `quack_routed_experts: true`,
+`quack_hopper_tile: 128x160`, and `pipeline_fused_host_adam: true` with
+`--optimizer-placement cpu`. The measured setting packs toward 12,288 inputs,
+reserves 20 GiB of device headroom, allows 72 GiB of pinned activations and
+uses a fused-loss chunk multiplier of 64. The Hopper tile applies to the
+routed expert projections and gradients in that model. The optimizer overlaps
+BF16 transfers with a clipped FP32 AdamW update on the CPU. Three successive
+scheduled updates on an H200 matched the FP32 reference. The four-GPU variant
+uses resident GPU AdamW and can leave the expert tile at its default.

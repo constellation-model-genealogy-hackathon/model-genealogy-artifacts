@@ -4,10 +4,13 @@ import json
 import re
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 
 import requests
 import torch
 
+from . import apertus_rl_dialogue
+from .apertus_rl_action import ApertusAction
 from .posttrain_data import chat_ids
 from .recipe import identity
 
@@ -190,13 +193,16 @@ def environment_contracts(datasets, recorded=None):
     return workers
 
 
-def initial_trajectory(task, tokenizer, client, stack, seed):
+def initial_trajectory(task, tokenizer, client, stack, seed, *, apertus_native=False):
     if not task.agent:
         tokens = chat_ids(tokenizer, task.messages, generate=True)
         return Trajectory(task, tokens, [False] * len(tokens))
     initial = request_worker(client, task.agent, "reset", task_id=task.key, seed=seed)
     session = initial["session"]
     stack.callback(request_worker, client, task.agent, "close", session=session)
+    if apertus_native:
+        tokens = apertus_rl_dialogue.prompt_tokens(tokenizer, initial)
+        return Trajectory(task, tokens, [False] * len(tokens), session=session)
     prompt = (
         AGENT_INSTRUCTION
         + "\n\nEnvironment:\n"
@@ -233,7 +239,16 @@ def observation_tokens(tokenizer, text, max_tokens, stops, previous):
 
 
 def stop_or_advance(
-    trajectory, tokenizer, client, generated, truncated, turn, context, stops
+    trajectory,
+    tokenizer,
+    client,
+    generated,
+    truncated,
+    turn,
+    context,
+    stops,
+    *,
+    apertus_parser=None,
 ):
     trajectory.tokens.extend(generated)
     trajectory.mask.extend([True] * len(generated))
@@ -244,21 +259,29 @@ def stop_or_advance(
         trajectory.reward = trajectory.task.score(text)
         return True
     agent = trajectory.task.agent
+    action = None
     try:
-        fenced = re.fullmatch(
-            r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
-        )
-        action = json.loads(fenced[1] if fenced else text)
-        if (
-            not isinstance(action, dict)
-            or not isinstance(action.get("name"), str)
-            or not isinstance(action.get("arguments"), dict)
-        ):
-            raise ValueError("Expected an action object")
+        if apertus_parser is not None:
+            action = apertus_parser(generated, stops)
+        else:
+            fenced = re.fullmatch(
+                r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.I
+            )
+            action = json.loads(fenced[1] if fenced else text)
+            if (
+                not isinstance(action, dict)
+                or not isinstance(action.get("name"), str)
+                or not isinstance(action.get("arguments"), dict)
+            ):
+                raise ValueError("Expected an action object")
     except ValueError:
         result = {
             "done": False,
-            "observation": "Invalid action. Emit a single JSON object.",
+            "observation": (
+                "Invalid action. Make a single call to a declared tool."
+                if apertus_parser is not None
+                else "Invalid action. Emit a single JSON object."
+            ),
         }
     else:
         result = request_worker(
@@ -270,18 +293,21 @@ def stop_or_advance(
     if turn >= agent["max_turns"]:
         trajectory.truncated = True
         return True
-    continuation = observation_tokens(
-        tokenizer,
-        str(result["observation"]),
-        agent["max_observation_tokens"],
-        stops,
-        generated[-1],
-    )
+    text = str(result["observation"])
+    limit = agent["max_observation_tokens"]
+    if apertus_parser is not None:
+        continuation = apertus_rl_dialogue.feedback_tokens(tokenizer, text, limit)
+    else:
+        continuation = observation_tokens(tokenizer, text, limit, stops, generated[-1])
     if len(trajectory.tokens) + len(continuation) >= context:
         trajectory.truncated = True
         return True
     trajectory.tokens.extend(continuation)
     trajectory.mask.extend([False] * len(continuation))
+    if apertus_parser is not None:
+        apertus_rl_dialogue.record_turn(
+            trajectory, tokenizer, generated, continuation, action, result, turn
+        )
     return False
 
 
@@ -314,6 +340,13 @@ def rollout(
     stops = adapter.stops if adapter else eos_ids(model, tokenizer)
     initialize = adapter.initial if adapter else initial_trajectory
     advance = adapter.advance if adapter else stop_or_advance
+    if (
+        adapter is None
+        and getattr(getattr(model, "config", None), "model_type", None)
+        == "apertus1p5_text"
+    ):
+        initialize = partial(initial_trajectory, apertus_native=True)
+        advance = partial(stop_or_advance, apertus_parser=ApertusAction(tokenizer))
     context = spec["context"]
     result = [None] * len(tasks)
     with requests.Session() as client:

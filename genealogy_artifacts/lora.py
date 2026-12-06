@@ -1,6 +1,7 @@
 """Apertus LoRA modules and adapter-only checkpoint I/O."""
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -187,7 +188,10 @@ def base_identity(checkpoint):
         for shard in set(read_json(path / weights)["weight_map"].values()):
             relative = checkpoint_file(path, shard, (".safetensors",))
             files[relative.as_posix()] = path / relative
-    return {name: checksum(files[name]) for name in sorted(files)}
+    ordered = sorted(files)
+    with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as workers:
+        hashes = workers.map(checksum, (files[name] for name in ordered))
+        return dict(zip(ordered, hashes, strict=True))
 
 
 def save_adapter(model, directory, metadata):

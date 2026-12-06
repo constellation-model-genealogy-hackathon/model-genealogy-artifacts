@@ -305,14 +305,25 @@ def test_fa4_apertus_loss_adamw_and_resume_with_partial_batch(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "model_type,experts", [("llama", None), ("gpt_oss", 32), ("gpt_oss", 128)]
+    "model_type,experts,fused_pointwise,native_sink",
+    [
+        ("llama", None, False, False),
+        ("gpt_oss", 32, False, False),
+        ("gpt_oss", 128, False, False),
+        ("gpt_oss", 32, True, False),
+        ("gpt_oss", 128, True, False),
+        ("gpt_oss", 32, True, True),
+    ],
 )
-def test_posttrain_sft_uses_fa4_and_matches_unpacked(model_type, experts):
+def test_posttrain_sft_uses_fa4_and_matches_unpacked(
+    model_type, experts, fused_pointwise, native_sink
+):
     from types import SimpleNamespace
 
     from transformers import AutoModelForCausalLM, GptOssConfig, LlamaConfig
 
     from genealogy_artifacts.posttrain_updates import (
+        prepare_fused_sft,
         sft_attention,
         sft_nll,
         token_logps,
@@ -354,6 +365,12 @@ def test_posttrain_sft_uses_fa4_and_matches_unpacked(model_type, experts):
     ]
     tokenizer = SimpleNamespace(pad_token_id=0)
     reference = deepcopy(model)
+    if fused_pointwise:
+        prepare_fused_sft(model)
+    if native_sink:
+        from genealogy_artifacts.gpt_grouped_experts import install_grouped_experts
+
+        install_grouped_experts(model, fused_activation=True)
     count = sum(row["supervised_tokens"] for row in data.rows)
     expected = torch.cat(
         [
@@ -364,7 +381,12 @@ def test_posttrain_sft_uses_fa4_and_matches_unpacked(model_type, experts):
         ]
     )
     (expected.sum() / count).backward()
-    with sft_attention(model):
+    with sft_attention(model, native_sink_fa4=native_sink):
+        if native_sink:
+            assert all(
+                layer.self_attn._packed_backend == "SINK_FA4"
+                for layer in model.base_model.layers
+            )
         assert model.config._attn_implementation == FLEX_FA4
         actual = sft_nll(model, tokenizer, rows)
         (actual.sum() / count).backward()
@@ -427,7 +449,8 @@ def test_gemma_geometry_requires_causal_text(unified):
 
 
 @pytest.mark.parametrize("unified", [True, False], ids=["12B-geometry", "31B-geometry"])
-def test_gemma_packed_training_against_separate_examples(unified):
+@pytest.mark.parametrize("fused_pointwise", [False, True], ids=["native", "fused"])
+def test_gemma_packed_training_against_separate_examples(unified, fused_pointwise):
     from types import SimpleNamespace
 
     from transformers import (
@@ -438,6 +461,7 @@ def test_gemma_packed_training_against_separate_examples(unified):
 
     from genealogy_artifacts.posttrain_updates import (
         packed_sft_batch,
+        prepare_fused_sft,
         sft_attention,
         sft_loss_sum,
     )
@@ -474,6 +498,8 @@ def test_gemma_packed_training_against_separate_examples(unified):
         gradient_checkpointing_kwargs={"use_reentrant": False}
     )
     reference = deepcopy(model)
+    if fused_pointwise:
+        prepare_fused_sft(model)
     rows = []
     separate = []
     losses = []

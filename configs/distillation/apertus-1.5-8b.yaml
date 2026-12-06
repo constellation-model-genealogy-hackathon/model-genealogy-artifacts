@@ -1,0 +1,35 @@
+model_id: swiss-ai/Apertus-v1.5-8B
+revision: 1519de0ae7f3d114879291810a58259966f64c99
+preparation: extract_released_text_backbone
+template: apertus_native
+tokenizer_revision: 677d8585ec3bde6f9c0570755a6a6d2e1ffe8013
+model:
+  activation_checkpointing: false
+sft:
+  packing: best_fit
+  micro_batch_size: null
+  pack_target_tokens: 14336
+  sequence_parallel_size: 4
+  sequence_parallel_thresholds: [14336, 30720]
+  fill_idle_ranks: true
+  native_causal_fa4: true
+  compile_rotary: true
+  fused_pointwise: true
+  fused_loss_chunk_multiplier: 8
+  persistent_parameter_elements: 8500000000
+  coalesce_grad_reduction: true
+  gradient_communication_dtype: fp32
+  overlap_comm: true
+runs:
+  apertus-8b-large-50m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 50000000, large/reasoning: 50000000, large/agentic: 50000000, large/if: 50000000}
+  apertus-8b-large-100m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 100000000, large/reasoning: 100000000, large/agentic: 100000000, large/if: 100000000}
+  apertus-8b-large-250m-each:
+    stages:
+      - name: large-mixed
+        tokens: {large/math: 250000000, large/reasoning: 250000000, large/agentic: 250000000, large/if: 250000000}

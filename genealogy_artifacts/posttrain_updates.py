@@ -2,8 +2,10 @@
 
 import math
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import cache
 from time import perf_counter
+from types import MethodType
 
 import torch
 import torch.nn.functional as F
@@ -148,8 +150,71 @@ def packed_attention_runtime(config, device):
     }
 
 
+@cache
+def compiled_apertus_rotary():
+    from transformers.models.apertus1p5.modeling_apertus1p5 import apply_rotary_pos_emb
+
+    return torch.compile(
+        apply_rotary_pos_emb,
+        dynamic=True,
+        fullgraph=True,
+        options={"emulate_precision_casts": True},
+    )
+
+
+def apertus_attention_with_compiled_rotary(
+    module,
+    hidden_states,
+    position_embeddings,
+    attention_mask=None,
+    past_key_values=None,
+    **kwargs,
+):
+    """Keep Apertus projection modules and fuse the two rotary expressions."""
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from transformers.models.apertus1p5.modeling_apertus1p5 import (
+        eager_attention_forward,
+    )
+
+    shape = (*hidden_states.shape[:-1], -1, module.head_dim)
+    q = module.q_proj(hidden_states).view(shape).transpose(1, 2)
+    k = module.k_proj(hidden_states).view(shape).transpose(1, 2)
+    v = module.v_proj(hidden_states).view(shape).transpose(1, 2)
+    q, k = module.q_norm(q), module.k_norm(k)
+    q, k = compiled_apertus_rotary()(q, k, *position_embeddings)
+    if past_key_values is not None:
+        k, v = past_key_values.update(k, v, module.layer_idx)
+    attention = ALL_ATTENTION_FUNCTIONS.get_interface(
+        module.config._attn_implementation, eager_attention_forward
+    )
+    output, weights = attention(
+        module, q, k, v, attention_mask, dropout=0.0, scaling=module.scaling, **kwargs
+    )
+    output = output.reshape(*hidden_states.shape[:-1], -1).contiguous()
+    return module.o_proj(output), weights
+
+
 @contextmanager
-def sft_attention(model, *, fused_loss=False):
+def sft_attention(
+    model,
+    *,
+    fused_loss=False,
+    fused_loss_chunk_multiplier=1,
+    native_causal_fa4=False,
+    native_sink_fa4=False,
+    compile_rotary=False,
+):
+    if (native_causal_fa4 or compile_rotary) and (
+        model.config.model_type != "apertus1p5_text"
+        or packed_sft_window(model.config) is not None
+        or model.config.attention_dropout
+    ):
+        raise ValueError("Native causal FA4 requires dense Apertus with zero dropout")
+    if native_sink_fa4 and (
+        model.config.model_type != "gpt_oss"
+        or getattr(model.config, "attention_dropout", 0)
+    ):
+        raise ValueError("Native sink FA4 requires GPT-OSS with zero dropout")
     if model.device.type != "cuda":
         yield
         return
@@ -157,12 +222,24 @@ def sft_attention(model, *, fused_loss=False):
     register_packed_attention(FLEX_FA4)
     previous = model.config._attn_implementation
     original_forward = model.forward
+    previous_backends = {}
+    previous_attention = {}
     model.set_attn_implementation(FLEX_FA4)
     try:
         if model.config._attn_implementation != FLEX_FA4:
             raise RuntimeError("The model did not select packed FA4")
         if fused_loss:
-            patch_fused_loss(model)
+            patch_fused_loss(model, chunk_multiplier=fused_loss_chunk_multiplier)
+        if native_causal_fa4 or native_sink_fa4:
+            for layer in model.base_model.layers:
+                attn = layer.self_attn
+                previous_backends[attn] = getattr(attn, "_packed_backend", None)
+                attn._packed_backend = "SINK_FA4" if native_sink_fa4 else "VARLEN_FA4"
+        if compile_rotary:
+            for layer in model.base_model.layers:
+                attn = layer.self_attn
+                previous_attention[attn] = attn.forward
+                attn.forward = MethodType(apertus_attention_with_compiled_rotary, attn)
         if "layers" in runtime:
             model._packed_sliding_tile = tuple(
                 runtime["layers"]["sliding_attention"]["block_size"]
@@ -172,6 +249,13 @@ def sft_attention(model, *, fused_loss=False):
                 attn._packed_backend = runtime["layers"][attn.layer_type]["backend"]
         yield
     finally:
+        for attn, forward in previous_attention.items():
+            attn.forward = forward
+        for attn, backend in previous_backends.items():
+            if backend is None:
+                attn.__dict__.pop("_packed_backend", None)
+            else:
+                attn._packed_backend = backend
         if "layers" in runtime:
             model.__dict__.pop("_packed_sliding_tile", None)
             for layer in model.base_model.layers:
@@ -199,7 +283,15 @@ def sft_minibatches(rows, width, context, *, example):
         yield chunk
 
 
-def packed_sft_batch(model, rows, dummy_token):
+def packed_sft_batch(
+    model,
+    rows,
+    dummy_token,
+    sequence_group=None,
+    *,
+    native_varlen=False,
+    pin_memory=False,
+):
     if model.config._attn_implementation != FLEX_FA4:
         raise RuntimeError("CUDA SFT requires packed FA4 for forward and backward")
     tile = getattr(model, "_packed_sliding_tile", None)
@@ -221,7 +313,100 @@ def packed_sft_batch(model, rows, dummy_token):
         preselect_labels=True,
         sliding_window=packed_sft_window(model.config),
         sliding_block_size=tile,
+        native_varlen=native_varlen,
+        pin_memory=pin_memory,
+        sequence_size=sequence_group.size() if sequence_group is not None else 1,
+        sequence_rank=sequence_group.rank() if sequence_group is not None else 0,
     )
+
+
+def prepare_sequence_llama(model, size, pack_target):
+    """Fuse Llama's MLP and norms without replacing any ZeRO-managed parameters."""
+    from liger_kernel.transformers.functional import liger_rms_norm, liger_swiglu
+
+    cfg = model.config
+    if (
+        cfg.model_type != "llama"
+        or cfg.hidden_act != "silu"
+        or cfg.num_attention_heads % size
+        or cfg.num_key_value_heads % size
+    ):
+        raise ValueError(
+            "Ulysses requires Llama SwiGLU and evenly divisible Q and KV heads"
+        )
+
+    def norm(module, x):
+        return liger_rms_norm(x, module.weight, module.variance_epsilon, in_place=False)
+
+    def mlp(module, x):
+        gate, up = module.gate_proj(x), module.up_proj(x)
+        # Only outlier rows exceed the packing target. Save their two large
+        # SwiGLU inputs in host RAM for backward without a second forward pass.
+        offload = x.shape[1] * size > pack_target
+        with (
+            torch.autograd.graph.save_on_cpu(pin_memory=True)
+            if offload
+            else nullcontext()
+        ):
+            product = liger_swiglu(gate, up)
+        return module.down_proj(product)
+
+    backbone = model.base_model
+    backbone.norm.forward = MethodType(norm, backbone.norm)
+    for layer in backbone.layers:
+        layer.mlp.forward = MethodType(mlp, layer.mlp)
+        for module in (layer.input_layernorm, layer.post_attention_layernorm):
+            module.forward = MethodType(norm, module)
+
+
+@cache
+def _compiled_expert_gate():
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+
+    # Keep the released interleaving, clipping, offsets and BF16 casts.
+    return torch.compile(
+        GptOssExperts._apply_gate,
+        dynamic=True,
+        fullgraph=True,
+        options={"emulate_precision_casts": True},
+    )
+
+
+def prepare_fused_sft(model):
+    """Fuse elementwise operations without changing parameter or sharding hooks."""
+    from liger_kernel.transformers.functional import liger_geglu, liger_rms_norm
+
+    family = model.config.model_type
+    if family in GEMMA_TEXT:
+        if model.config.hidden_activation != "gelu_pytorch_tanh":
+            raise ValueError("Fused Gemma SFT requires tanh GELU")
+
+        def mlp(module, x):
+            return module.down_proj(liger_geglu(module.gate_proj(x), module.up_proj(x)))
+
+        for layer in model.base_model.layers:
+            layer.mlp.forward = MethodType(mlp, layer.mlp)
+    elif family == "gpt_oss":
+        for layer in model.base_model.layers:
+            experts = layer.mlp.experts
+            experts._apply_gate = MethodType(_compiled_expert_gate(), experts)
+    elif family == "apertus1p5_text":
+        from .xielu import assert_xielu
+
+        assert_xielu(model, "compiled")
+    else:
+        raise ValueError(f"Fused pointwise SFT is unsupported for {family}")
+
+    def norm(module, x):
+        gemma = family in GEMMA_TEXT
+        eps = module.eps if gemma else module.variance_epsilon
+        # GPT and Gemma multiply the weight in FP32; Apertus rounds first.
+        mode = "llama" if family == "apertus1p5_text" else "gemma"
+        return liger_rms_norm(x, module.weight, eps, casting_mode=mode, in_place=False)
+
+    for module in model.base_model.modules():
+        if type(module).__name__.endswith("RMSNorm") and hasattr(module, "weight"):
+            module.forward = MethodType(norm, module)
 
 
 def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None, dummy_token=0):
@@ -250,11 +435,15 @@ def sft_nll(model, tokenizer, rows, *, backend="dense", forward=None, dummy_toke
     return F.cross_entropy(logits[0].float(), targets, reduction="none")
 
 
-def sft_loss_sum(model, tokenizer, rows, *, forward=None, dummy_token=0):
+def sft_loss_sum(
+    model, tokenizer, rows, *, forward=None, dummy_token=0, sequence_group=None
+):
     if model.device.type != "cuda":
         return sft_nll(model, tokenizer, rows, forward=forward).sum()
     forward = model if forward is None else forward
-    batch = packed_sft_batch(model, rows, dummy_token)
+    batch = packed_sft_batch(model, rows, dummy_token, sequence_group)
+    if sequence_group is not None:
+        batch["sequence_group"] = sequence_group
     with torch.autocast("cuda", dtype=torch.bfloat16):
         return forward(**batch, use_cache=False, num_items_in_batch=1).loss
 

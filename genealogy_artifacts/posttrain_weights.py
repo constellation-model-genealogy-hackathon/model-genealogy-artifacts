@@ -65,6 +65,8 @@ class TensorFiles:
 def read_config(path, *, quantized=False):
     config = AutoConfig.from_pretrained(path, local_files_only=True)
     quantization = getattr(config, "quantization_config", None)
+    if quantized is None:
+        quantized = quantization is not None
     supported = (
         {"gpt_oss"}
         if quantized
@@ -129,7 +131,7 @@ def layout(model, files, *, quantized=False):
     return entries
 
 
-def read_parameter(files, names, shape, dtype=torch.bfloat16):
+def read_parameter(files, names, shape, dtype=torch.bfloat16, *, device=None):
     values = files.read(*names)
     if names[0].endswith("_blocks"):
         from transformers.integrations.mxfp4 import convert_moe_packed_tensors
@@ -137,6 +139,8 @@ def read_parameter(files, names, shape, dtype=torch.bfloat16):
         blocks, scales = values
         if blocks.dtype != torch.uint8 or scales.dtype != torch.uint8:
             raise ValueError(f"Invalid MXFP4 dtype for {names}")
+        if device is not None:
+            blocks, scales = blocks.to(device), scales.to(device)
         value = convert_moe_packed_tensors(blocks, scales, rows_per_chunk=131072)
     else:
         value = values[0]
@@ -164,9 +168,7 @@ class TensorWriter:
     def add(self, name, tensor):
         index = len(self.index) + 1
         shard = f"model-{index:05d}-of-{self.count:05d}.safetensors"
-        save_file(
-            {name: tensor.contiguous()}, self.path / shard, metadata={"format": "pt"}
-        )
+        save_file({name: tensor.contiguous()}, self.path / shard)
         self.total += tensor.numel() * tensor.element_size()
         self.index[name] = shard
 

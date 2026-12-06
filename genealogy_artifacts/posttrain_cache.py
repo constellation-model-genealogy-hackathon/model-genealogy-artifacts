@@ -274,6 +274,16 @@ def prepare_cache(recipe, output):
     return manifest
 
 
+def _copy_token_array(values):
+    # Arrow slices already expose the right offset through their NumPy view.
+    data = values.to_numpy()
+    result = array("i")
+    if data.dtype.isnative and data.itemsize == result.itemsize:
+        result.frombytes(memoryview(data).cast("B"))
+        return result
+    return array("i", data)
+
+
 class MappedExamples:
     def __init__(self, path, count):
         self.mapping = pa.memory_map(str(path), "r")
@@ -299,8 +309,8 @@ class MappedExamples:
         key, tokens, labels = (column[offset] for column in self.batch.columns)
         return Example(
             key.as_py(),
-            array("i", tokens.values.to_numpy()),
-            array("i", labels.values.to_numpy()),
+            _copy_token_array(tokens.values),
+            _copy_token_array(labels.values),
         )
 
 

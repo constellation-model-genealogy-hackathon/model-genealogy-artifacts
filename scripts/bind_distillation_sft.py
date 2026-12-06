@@ -129,9 +129,45 @@ def bind_stage(stage, rows, draws, limits, sft, seed, checkpoint_every, mileston
         steps=steps,
         batch_sizes=widths,
         batch_size=max(widths),
-        micro_batch_size=min(sft["micro_batch_size"], max(widths)),
+        micro_batch_size=min(sft["micro_batch_size"] or max(widths), max(widths)),
         checkpoint_every=checkpoint_every,
         warmup_steps=warmup,
+    )
+    native.update(
+        {
+            k: sft[k]
+            for k in (
+                "packing",
+                "overlap_comm",
+                "coalesce_grad_reduction",
+                "gradient_communication_dtype",
+                "native_causal_fa4",
+                "native_sink_fa4",
+                "fill_idle_ranks",
+                "compile_rotary",
+                "optimizer_offload_ratio",
+                "fused_pointwise",
+                "grouped_expert_bias",
+                "tensor_parallel",
+                "pipeline_stage_ends",
+                "pipeline_fused_host_adam",
+                "pipeline_host_moment_dtype",
+                "native_sink_fa4",
+                "joined_qkv",
+                "quack_routed_experts",
+                "quack_hopper_tile",
+                "pipeline_host_gib",
+                "pipeline_reserve_gib",
+                "pipeline_live_tokens",
+                "fused_expert_activation",
+                "fused_loss_chunk_multiplier",
+                "persistent_parameter_elements",
+                "sequence_parallel_size",
+                "sequence_parallel_thresholds",
+                "pack_target_tokens",
+            )
+            if k in sft
+        }
     )
     if limits:
         native["final_draw_targets"] = limits
@@ -186,12 +222,12 @@ def main():
     common = read_yaml(args.student.with_name("common.yaml"))
     student, binding = read_yaml(args.student), read_yaml(args.binding)
     first, selected = bound_stages(student, args.run, binding)
-    interval = binding["checkpoint_every"]
-    if type(interval) is not int or interval <= 0:
-        raise ValueError("checkpoint_every must be a positive interval")
+    sft = {**common["sft"], **student.get("sft", {})}
+    interval = sft["checkpoint_every"]
     base = args.binding.resolve().parent
     model = {
         **common["model"],
+        **student.get("model", {}),
         "checkpoint": str((base / binding["checkpoint"]).resolve()),
     }
     if "tokenizer" in binding:
@@ -257,7 +293,7 @@ def main():
             else None
         )
         native, counts = bind_stage(
-            stage, rows, draws, limits, common["sft"], seed, interval, milestone
+            stage, rows, draws, limits, sft, seed, interval, milestone
         )
         stages.append(native)
         print(
@@ -277,7 +313,7 @@ def main():
         yaml.safe_dump(recipe, draft, sort_keys=False)
         draft.flush()
         parsed = read_posttrain_recipe(draft.name)
-        validate_backend(parsed, common["sft"]["backend"])
+        validate_backend(parsed, sft["backend"])
         # Link the verified bytes atomically. Preserve any existing output.
         args.output.hardlink_to(draft.name)
     print(f"Recipe SHA-256 {parsed.digest}, YAML SHA-256 {checksum(args.output)}")

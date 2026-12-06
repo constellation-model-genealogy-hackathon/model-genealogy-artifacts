@@ -9,7 +9,7 @@ source:
 seed: 8102
 model:
   lora: null
-  activation_checkpointing: true
+  activation_checkpointing: false
 sft:
   backend: zero3
   attention: flex_fa4
@@ -17,7 +17,7 @@ sft:
   dtype: bfloat16
   batch_input_tokens: 2097152
   context: 65536
-  micro_batch_size: 8  # Example cap per pack, subject to the context cap and node qualification.
+  micro_batch_size: 8  # Default example cap per pack. A student can override it.
   lr: 0.00001
   optimizer: AdamW
   schedule: cosine
@@ -25,7 +25,7 @@ sft:
   reset_optimizer_and_schedule_each_stage: true
   weight_decay: 0.0
   max_grad_norm: 1.0
-  checkpoint_every: null  # Positive recovery interval chosen at binding.
+  checkpoint_every: null  # Production SFT retains portable weight exports.
   loss_mask: verified_assistant_targets_including_teacher_reasoning
   max_epochs: {math: 1, if: 1, reasoning: 1, agentic: 2}
   retain_portable_weights_after_each_stage: true
@@ -56,7 +56,7 @@ freeze:
   within_pool_weights: eligible_unique_student_supervised_tokens
   include_supplemental_verified_datasets: true
   exclusions: organizer_held_out_prompt_ids_and_families
-  if_slices: reserve_disjoint_prompt_families_across_students_before_selection
+  if_slices: reuse_eligible_prompt_families_across_students
   dose_slices: nested_by_supervised_tokens_within_student
   preserve: [teacher, source, request_id, prompt_id, family_id, grading_provenance, accepted_reasoning]
   audit: [rows, supervised_tokens, packed_input_tokens, over_context_rows, over_context_tokens, gap_per_component]
@@ -76,7 +76,16 @@ checkpoint_release:
   namespace: henryac
   scope: all_retained_checkpoints_including_controls
   temporary_public_llama_sft:
-    recipe_sha256: 8d4bddcf5667f3e90f742ff5dec81234c70095786bfd37527be83486ed0cf4b0
+    recipe_sha256: 8063d515a6f502cf6c7d63b2de0f884aebf308c0d61c8e41220c5eefa102628a
+    execution_recipe_sha256:
+      - 91bdc346661b0bee87038ef93ea6b4829913af07640603ef95e7b76210ba98ba
+      - d580b4140e4badcda49c7b5baefcf04fc88cc83efa6ddc7342ba80df99fe6d05
+      - ea9ceb4d157ba95e6d9dba9e273b1e4703c10b0a939cd7410cbe61521f2f53f2
+      - 18e45d3b2ddca04b75a71b8d234f2704c5d129f89516e57a466d2c9c788773ca
+      - ab7f83d90ef8f19031dcbba950ff582400262b27878f232ee717107c8954ced1
+      - 50f19886c30fa1f74cf605716199584331fb774bfce9b63c22ab33e653b466ae
+      - 2460b87984388aff7dfafab2b4b318385ab2184b4177837d5b6013292c15de2a
+      - c47bcfd89817ee52c65a7e4450f8464680dc9867c711c0c42ac43bb658a496ce
     stages: [inkling-if, large-math, beam-reasoning]
     rename_by_utc: "2026-12-11T05:24:00+00:00"
   families:

@@ -1,0 +1,23 @@
+model_id: openai/gpt-oss-20b
+revision: 6cee5e81ee83917806bbde320786a8fb61efebee
+preparation: official_mxfp4_to_bf16
+template: harmony
+preserve_attention_sinks: true
+require_all_stages_frozen_before_start: true
+sft:
+  packing: best_fit
+  micro_batch_size: null
+  pack_target_tokens: 8192
+  native_sink_fa4: true
+  fused_pointwise: true
+  grouped_expert_bias: true
+  fused_expert_activation: true
+  fused_loss_chunk_multiplier: 8
+runs:
+  gpt-oss-20b-curriculum:
+    stages:
+      - {name: beam-math, tokens: {beam/math: 100000000}}
+      # One pass over all 38,632 eligible rows in the reserved Harmony render.
+      - {name: ergo-if, tokens: {ergo/if: 96227146}}
+      - name: large-agentic
+        tokens: {large/agentic: 100000000}

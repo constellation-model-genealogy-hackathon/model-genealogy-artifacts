@@ -1,0 +1,27 @@
+model_id: meta-llama/Llama-3.1-70B-Instruct
+revision: 1605565b47bb9346c5515c34102e054115b4f98b
+performance_target:
+  useful_mfu: 0.50
+  dense_bf16_node_flops_per_second: 3342000000000000
+preparation: released_bf16
+template: released_instruct
+model:
+  activation_checkpointing: false
+sft:
+  backend: pipeline
+  packing: best_fit
+  micro_batch_size: null  # Bound by the packed-token and global update limits.
+  pack_target_tokens: 4096
+  pipeline_stage_ends: [20, 40, 61, 80]
+  pipeline_live_tokens: 49152
+  pipeline_reserve_gib: 27
+  pipeline_host_gib: 130
+  native_causal_fa4: true
+  fused_pointwise: true
+  fused_loss_chunk_multiplier: 8
+runs:
+  llama-3.1-70b-instruct-curriculum:
+    stages:
+      - {name: inkling-if, tokens: {inkling/if: 100000000}}
+      - {name: large-math, tokens: {large/math: 100000000}}
+      - {name: beam-reasoning, tokens: {beam/reasoning: 100000000}}

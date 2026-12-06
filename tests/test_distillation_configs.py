@@ -6,9 +6,57 @@ import pytest
 from genealogy_artifacts.distillation_pools import proportional_targets
 from genealogy_artifacts.posttrain_data import Example, stage_batches
 from genealogy_artifacts.posttrain_recipe import stage_draws, validate_stage
-from scripts.bind_distillation_sft import bind_stage, exposure, read_yaml
+from scripts.audit_distillation_pools import largest_if_doses
+from scripts.bind_distillation_sft import bind_stage, bound_stages, exposure, read_yaml
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs" / "distillation"
+
+
+def test_independent_if_runs_can_reuse_rows_but_inherit_parent_exposure():
+    runs = {
+        "small": {"stages": [{"tokens": {"large/if": 10}}]},
+        "parent": {
+            "stages": [{"tokens": {"large/if": 20, "large/math": 100}}],
+        },
+        "first": {
+            "parent": "parent",
+            "stages": [{"tokens": {"large/if": 7}}, {"tokens": {"large/if": 3}}],
+        },
+        "second": {"parent": "parent", "stages": [{"tokens": {"large/if": 4}}]},
+    }
+    assert largest_if_doses(runs) == {"large/if": 30}
+
+
+def test_cohort_if_audit_uses_largest_independent_lineage():
+    import json
+
+    audit = json.loads((CONFIGS / "pool-audit.json").read_text())
+    for pool in audit["reusable_if_pool_capacity"].values():
+        required = max(pool["largest_lineage_target_by_student"].values())
+        assert pool["largest_lineage_target"] == required
+        assert pool["gap"] == max(0, required - pool["unique_collection_tokens"])
+
+
+def test_cohort_endpoints_and_parent_checkpoints():
+    controls = set()
+    endpoints = parents = 0
+    for path in sorted(CONFIGS.glob("*.yaml")):
+        if path.name == "common.yaml":
+            continue
+        student = read_yaml(path)
+        for run in student["runs"].values():
+            assert all(
+                n > 0 for stage in run["stages"] for n in stage["tokens"].values()
+            )
+            if run.get("shared_parent"):
+                parents += 1
+            else:
+                endpoints += 1
+            if parent := run.get("parent"):
+                assert student["runs"][parent]["shared_parent"]
+        controls.update(control["model_id"] for control in student.get("controls", []))
+    assert (endpoints, parents) == (17, 2)
+    assert len(controls) == 4
 
 
 def test_token_budget_preserves_frozen_rows_and_resume():
@@ -37,6 +85,24 @@ def test_token_budget_preserves_frozen_rows_and_resume():
         assert list(stage_batches(spec, inputs, 123, start)) == batches[start:]
     with pytest.raises(ValueError, match="row count"):
         validate_stage({**spec, "batch_sizes": [1]}, datasets)
+
+
+def test_curriculum_start_hold_and_portable_continuation():
+    gpt = read_yaml(CONFIGS / "gpt-oss-20b.yaml")
+    binding = {
+        "stages": {"beam-math": {}},
+        "initialization": f"{gpt['model_id']}@{gpt['revision']}",
+    }
+    with pytest.raises(ValueError, match="Every stage"):
+        bound_stages(gpt, "gpt-oss-20b-curriculum", binding)
+    llama = read_yaml(CONFIGS / "llama-3.1-70b-instruct.yaml")
+    run_id = next(iter(llama["runs"]))
+    first, stages = bound_stages(
+        llama,
+        run_id,
+        {"stages": {"large-math": {}}, "initialization": f"{run_id}/inkling-if"},
+    )
+    assert (first, stages[0]["name"]) == (1, "large-math")
 
 
 def test_binding_reads_verified_labels_and_checks_component_quota(tmp_path):
