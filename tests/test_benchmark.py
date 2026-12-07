@@ -11,6 +11,48 @@ from genealogy_artifacts import benchmark, serving
 from genealogy_artifacts.distill import parser
 
 
+def test_bfcl_multi_turn_runs_with_its_own_task_parameters(capsys):
+    args = parser().parse_args(
+        [
+            "benchmark",
+            "ifbench",
+            "bfcl-multi-turn",
+            "gpqa-diamond",
+            "--model",
+            "openai/student",
+            "--log-dir",
+            "results",
+            "--gpqa-epochs",
+            "1",
+            "--dry-run",
+        ]
+    )
+    benchmark.run_benchmarks(args)
+    ifbench, gpqa, bfcl = capsys.readouterr().out.splitlines()
+    assert "@ifbench" in ifbench and "categories=" not in ifbench
+    assert "inspect_evals/gpqa_diamond" in gpqa and "--epochs 1" in gpqa
+    assert "inspect_evals/bfcl" in bfcl and "--epochs" not in bfcl
+    assert all(category in bfcl for category in benchmark.BFCL_MULTI_TURN_CATEGORIES)
+    assert "multi_turn_composite" not in bfcl
+
+
+def test_llama_tool_call_only_normalizes_declared_json_calls():
+    tools = [{"type": "function", "function": {"name": "get_record"}}]
+    call = serving.llama_tool_call(
+        '{"name":"get_record","parameters":{"id":5}}', tools, "request"
+    )
+    assert call == {
+        "id": "request_tool_call_0",
+        "type": "function",
+        "function": {"name": "get_record", "arguments": '{"id": 5}'},
+    }
+    unknown = '{"name":"other","parameters":{}}'
+    incomplete = '{"name":"get_record","parameters":'
+    assert serving.llama_tool_call(unknown, tools, "request") is None
+    assert serving.llama_tool_call(incomplete, tools, "request") is None
+    assert serving.llama_tool_call('{"answer":42}', tools, "request") is None
+
+
 @pytest.mark.parametrize(
     ("completion", "expected"),
     [

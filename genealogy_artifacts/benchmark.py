@@ -25,8 +25,15 @@ INSPECT_TASKS = {
     "ifbench": f"{TASK_FILE}@ifbench",
     "mmlu-pro": f"{TASK_FILE}@mmlu_pro",
     "gpqa-diamond": "inspect_evals/gpqa_diamond",
+    "bfcl-multi-turn": "inspect_evals/bfcl",
     "swe-bench-verified": f"{TASK_FILE}@swe_bench_verified",
 }
+BFCL_MULTI_TURN_CATEGORIES = (
+    "multi_turn_base",
+    "multi_turn_miss_func",
+    "multi_turn_miss_param",
+    "multi_turn_long_context",
+)
 INSPECT_NUMERIC_SUBSETS = {
     "mmlu-pro": r"0|[1-9][0-9]{0,8}",
     "omni-math": r"[1-9][0-9]{0,8}",
@@ -197,6 +204,8 @@ def inspect_command(args, tasks):
         command.append(f"--checkpoint={checkpoint}")
     if "gpqa-diamond" in tasks and args.gpqa_epochs is not None:
         command.extend(["--epochs", str(args.gpqa_epochs)])
+    if "bfcl-multi-turn" in tasks:
+        command.extend(["-T", f"categories={json.dumps(BFCL_MULTI_TURN_CATEGORIES)}"])
     if "omni-math" in tasks:
         if not args.omni_judge:
             raise ValueError("Omni-MATH requires an explicit --omni-judge")
@@ -233,6 +242,7 @@ def run_inspect(command, expected_logs):
             for log in failed
         )
         raise ValueError(f"Inspect evaluations did not succeed\n{details}")
+    return completed
 
 
 def tau_command(args):
@@ -794,14 +804,17 @@ def run_benchmarks(args):
         raise ValueError("--inspect-sandbox-prebuilt requires an Inspect benchmark")
     if getattr(args, "inspect_checkpoint", None) and not inspect_tasks:
         raise ValueError("--inspect-checkpoint requires an Inspect benchmark")
-    inspect_groups = [inspect_tasks]
+    separate = []
     if args.gpqa_epochs is not None:
         if "gpqa-diamond" not in inspect_tasks:
             raise ValueError("--gpqa-epochs requires the gpqa-diamond benchmark")
-        inspect_groups = [
-            [name for name in inspect_tasks if name != "gpqa-diamond"],
-            ["gpqa-diamond"],
-        ]
+        separate.append("gpqa-diamond")
+    if "bfcl-multi-turn" in inspect_tasks:
+        separate.append("bfcl-multi-turn")
+    inspect_groups = [
+        [name for name in inspect_tasks if name not in separate],
+        *([name] for name in separate),
+    ]
     for group in inspect_groups:
         if group:
             runs.append((inspect_command(args, group), None, len(group)))
