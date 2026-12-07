@@ -2388,6 +2388,58 @@ check when the candidate and baseline answer files are available.
 [τ-bench text-v1](https://github.com/sierra-research/tau2-bench/blob/c06b07dd7c4d4ec61ba6ff9bcdf0b15dd7ef36d4/docs/running-the-benchmark.md) ·
 [Arena-Hard-Auto](https://github.com/lmarena/arena-hard-auto/tree/196f6b826783b3da7310e361a805fa36f0be83f3)
 
+### Transfer evaluations across student checkpoints
+
+The transfer runner uses BFCL multi-turn (800 cases), IFBench (300 cases), and
+one pass of GPQA Diamond (198 cases). It pins the revisions listed in the
+challenge and non-challenge Hugging Face collections, including the two
+challenge subcollections. It uses greedy decoding and a 4,096-token generation
+limit and checks that every model sees the same case IDs. BFCL uses the four
+standard multi-turn categories in [Inspect Evals](https://inspect.aisi.org.uk/evals/).
+
+```sh
+evaluator="$HOME/.cache/model-genealogy-transfer/evaluator"
+uv venv --python 3.11 "$evaluator"
+uv pip install --python "$evaluator/bin/python" \
+  inspect-ai==0.3.295 'inspect-evals[bfcl]==0.30.0' 'openai>=2,<4' \
+  'ifbench @ https://github.com/allenai/IFBench/archive/488918665d53f867fa908a293769ec6e71e74aec.tar.gz'
+uv sync --locked --inexact --extra serving
+
+transfer_root=/scratch/genealogy-transfer
+uv run --no-sync python -m scripts.evaluate_transfer --root "$transfer_root" plan
+jq -r '.models | keys_unsorted[]' "$transfer_root/models.json"
+```
+
+The plan reads metadata only. Use a new manifest path with `--manifest` to
+refresh the collection at a later date. `prepare` uses the revisions from that
+manifest and links existing safetensors into a loadable checkpoint without
+copying the weights. Weights-only Gemma, Apertus, and Llama releases use
+compatible pinned tokenizer and model metadata. The Llama metadata requires
+Hugging Face access to the pinned Meta release. The local server supports
+Llama's JSON function calls on the non-streaming Chat Completions path used by
+BFCL.
+
+Use `--only LABEL` on both commands to stage and evaluate selected models on
+scratch. Repeat it to compare several models, or omit it for the whole manifest.
+The server loads one model at a time. Use `--device auto` when a model needs
+multiple GPUs. Each run records Inspect logs and a matched `summary.json`.
+Pass `--smoke` to score one case per benchmark in a separate output directory.
+
+```sh
+transfer_label=$(jq -r '.models | keys_unsorted[0]' "$transfer_root/models.json")
+uv run --no-sync python -m scripts.evaluate_transfer --root "$transfer_root" \
+  prepare --only "$transfer_label"
+uv run --no-sync python -m scripts.evaluate_transfer --root "$transfer_root" \
+  run --only "$transfer_label" --inspect "$evaluator/bin/inspect" \
+  --out outputs/transfer-smoke --smoke
+```
+
+To plan a custom roster, provide one or more `--model LABEL=SOURCE` entries
+with local checkpoint paths or Hugging Face identifiers such as
+`owner/repo@revision`. `--collection SLUG` selects one or more custom collections.
+For other weights-only exports, use `--metadata LABEL=SOURCE` to supply the
+compatible model configuration and tokenizer.
+
 ## Agentic distillation
 
 The offline qualification starts with one logged Dolci call and one native

@@ -128,6 +128,29 @@ def shared_batch_settings(config):
     return settings
 
 
+def llama_tool_call(content, tools, request_id):
+    """Parse Llama 3.1's JSON for a declared function in Chat Completions."""
+    if not isinstance(content, str):
+        return None
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(result, dict) or not isinstance(result.get("parameters"), dict):
+        return None
+    name = result.get("name")
+    if not isinstance(name, str) or not any(
+        tool.get("type") == "function" and tool["function"]["name"] == name
+        for tool in tools
+    ):
+        return None
+    return {
+        "id": f"{request_id}_tool_call_0",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(result["parameters"])},
+    }
+
+
 async def finish_chat_stream(events):
     async with aclosing(events):
         async for event in events:
@@ -141,6 +164,7 @@ def configure_server(
     # Register only in the dedicated serving process. The stock server still
     # owns model loading, generation, batching and the OpenAI wire protocol.
     from fastapi import HTTPException
+    from fastapi.responses import JSONResponse
     from transformers import AutoTokenizer
     from transformers.cli.serving import chat_completion, model_manager, response, utils
     from transformers.utils.chat_parsing.content_parsers import CONTENT_PARSERS
@@ -315,7 +339,22 @@ def configure_server(
     ):
         async def handle_request(self, body, request_id):
             if not body.get("stream"):
-                return await super().handle_request(body, request_id)
+                result = await super().handle_request(body, request_id)
+                if self.model_type != "llama" or not body.get("tools"):
+                    return result
+                payload = json.loads(result.body)
+                choice = payload["choices"][0]
+                message = choice["message"]
+                if message.get("tool_calls"):
+                    return result
+                call = llama_tool_call(
+                    message.get("content"), body["tools"], request_id
+                )
+                if call is None:
+                    return result
+                choice["finish_reason"] = "tool_calls"
+                message.update(content=None, tool_calls=[call])
+                return JSONResponse(payload)
             # The native handler builds chunks lazily after it returns the
             # response. Keep stream options on a request-local handler.
             request = copy(self)
